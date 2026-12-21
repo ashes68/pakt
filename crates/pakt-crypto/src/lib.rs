@@ -12,3 +12,4 @@ pub mod derive;
 pub mod hash;
 pub mod kdf;
 pub mod keyslot;
+pub mod merkle;

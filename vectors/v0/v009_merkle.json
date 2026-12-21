@@ -1,0 +1,8 @@
+{
+  "vector_set": "v0",
+  "id": "V0.09",
+  "description": "Merkle root over the two V0.08 bricks",
+  "leaf_0": "a3f87d78e10317ebd30fbff71347b70a29589960de7651797b4c0b3e4dd80192",
+  "leaf_1": "028ea933a097f913054a63af2a6b107df9bd46361702183820b4531693b964c2",
+  "root": "a6da6c5f6a3c1bc0dbd829eef291fa2fbd73874c6a1e384abca20424ce07e213"
+}

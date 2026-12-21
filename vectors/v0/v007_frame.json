@@ -1,0 +1,11 @@
+{
+  "vector_set": "v0",
+  "id": "V0.07",
+  "description": "M0 STORE FrameHeader bytes",
+  "cases": [
+    {"name": "store_hello", "raw_len": 5, "frame_header_hex": "000000000505"},
+    {"name": "store_manifest_84b", "raw_len": 84, "frame_header_hex": "000000005454"}
+  ],
+  "minimal_manifest_len": 84,
+  "minimal_manifest_hex": "012e00112233445566778899aabbccddeeff00002a36fe9c97170770616b742d6d300000001000000060000000000001021b010105612e747874a40100002a36fe9c971705000000000000000003050100000005"
+}

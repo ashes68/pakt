@@ -1,0 +1,10 @@
+//! Fixed M0 golden-vector inputs and minimal archive generator.
+//!
+//! All outputs are deterministic for `vector_set = v0`; do not use these
+//! fixed seeds or fixed salts in production.
+
+#![forbid(unsafe_code)]
+
+pub mod archive;
+pub mod hexutil;
+pub mod vectors;
