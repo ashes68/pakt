@@ -1,0 +1,315 @@
+{
+  "meta": {
+    "date_local": "2026-12-22 00:14:14 +0800",
+    "host_os": "Windows-10-10.0.19045-SP0",
+    "machine": "AMD64",
+    "python": "3.15.3",
+    "pakt_binary": "C:\\Users\\ashes68\\Desktop\\pakt\\target\\release\\pakt.exe",
+    "pakt_sha256": "063ce9620678686d1c9771b04078482882a0babee0b2dde0b1a4681fd5ed2dfc",
+    "pakt_version": "pakt 0.0.0-m0 (PAKT-1)",
+    "runs_per_category": 5,
+    "warmup": "1 ignored run before the 5 measured runs per category",
+    "cache_state": "warm (temp workdir on system temp filesystem)",
+    "input_size_bytes": 8388608,
+    "input_sha256": "0395499606e1a19ef26ce738564e06ef280934ec4aeddd6918e251c288e0ef03",
+    "plain_archive_size_bytes": 8397983,
+    "policy": "M0 gate applies to 8 MiB plaintext decode peak RSS <= 24576 KiB"
+  },
+  "summary": {
+    "plain_pack_8mib": {
+      "runs": 5,
+      "elapsed_ms_median": 47.944,
+      "elapsed_ms_min": 47.177,
+      "elapsed_ms_max": 51.746,
+      "peak_rss_kib_median": 38960.0,
+      "peak_rss_kib_max": 38972.0,
+      "throughput_mib_s_median": 166.861
+    },
+    "plain_verify_8mib": {
+      "runs": 5,
+      "elapsed_ms_median": 35.04,
+      "elapsed_ms_min": 34.13,
+      "elapsed_ms_max": 35.614,
+      "peak_rss_kib_median": 22616.0,
+      "peak_rss_kib_max": 22628.0,
+      "throughput_mib_s_median": 228.311
+    },
+    "plain_extract_8mib": {
+      "runs": 5,
+      "elapsed_ms_median": 43.692,
+      "elapsed_ms_min": 42.769,
+      "elapsed_ms_max": 44.509,
+      "peak_rss_kib_median": 22732.0,
+      "peak_rss_kib_max": 22752.0,
+      "throughput_mib_s_median": 183.1
+    },
+    "argon2_pack_hello": {
+      "runs": 5,
+      "elapsed_ms_median": 104.983,
+      "elapsed_ms_min": 103.964,
+      "elapsed_ms_max": 105.284,
+      "peak_rss_kib_median": 71624.0,
+      "peak_rss_kib_max": 71636.0
+    },
+    "argon2_verify_hello": {
+      "runs": 5,
+      "elapsed_ms_median": 101.58,
+      "elapsed_ms_min": 100.644,
+      "elapsed_ms_max": 107.282,
+      "peak_rss_kib_median": 71588.0,
+      "peak_rss_kib_max": 71616.0
+    }
+  },
+  "results": {
+    "plain_pack_8mib": [
+      {
+        "elapsed_ms": 83.127,
+        "peak_rss_bytes": 39895040,
+        "peak_rss_kib": 38960.0,
+        "exit_code": 0,
+        "stdout_last_line": "packed C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\payload_plain.pakt (8397983 bytes)",
+        "warmup": true
+      },
+      {
+        "elapsed_ms": 48.489,
+        "peak_rss_bytes": 39895040,
+        "peak_rss_kib": 38960.0,
+        "exit_code": 0,
+        "stdout_last_line": "packed C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\payload_plain.pakt (8397983 bytes)",
+        "run": 1
+      },
+      {
+        "elapsed_ms": 47.944,
+        "peak_rss_bytes": 39895040,
+        "peak_rss_kib": 38960.0,
+        "exit_code": 0,
+        "stdout_last_line": "packed C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\payload_plain.pakt (8397983 bytes)",
+        "run": 2
+      },
+      {
+        "elapsed_ms": 47.177,
+        "peak_rss_bytes": 39890944,
+        "peak_rss_kib": 38956.0,
+        "exit_code": 0,
+        "stdout_last_line": "packed C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\payload_plain.pakt (8397983 bytes)",
+        "run": 3
+      },
+      {
+        "elapsed_ms": 51.746,
+        "peak_rss_bytes": 39907328,
+        "peak_rss_kib": 38972.0,
+        "exit_code": 0,
+        "stdout_last_line": "packed C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\payload_plain.pakt (8397983 bytes)",
+        "run": 4
+      },
+      {
+        "elapsed_ms": 47.828,
+        "peak_rss_bytes": 39903232,
+        "peak_rss_kib": 38968.0,
+        "exit_code": 0,
+        "stdout_last_line": "packed C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\payload_plain.pakt (8397983 bytes)",
+        "run": 5
+      }
+    ],
+    "plain_verify_8mib": [
+      {
+        "elapsed_ms": 34.682,
+        "peak_rss_bytes": 23162880,
+        "peak_rss_kib": 22620.0,
+        "exit_code": 0,
+        "stdout_last_line": "file: payload.bin (8388608 bytes)",
+        "warmup": true
+      },
+      {
+        "elapsed_ms": 35.04,
+        "peak_rss_bytes": 23150592,
+        "peak_rss_kib": 22608.0,
+        "exit_code": 0,
+        "stdout_last_line": "file: payload.bin (8388608 bytes)",
+        "run": 1
+      },
+      {
+        "elapsed_ms": 35.282,
+        "peak_rss_bytes": 23158784,
+        "peak_rss_kib": 22616.0,
+        "exit_code": 0,
+        "stdout_last_line": "file: payload.bin (8388608 bytes)",
+        "run": 2
+      },
+      {
+        "elapsed_ms": 34.13,
+        "peak_rss_bytes": 23150592,
+        "peak_rss_kib": 22608.0,
+        "exit_code": 0,
+        "stdout_last_line": "file: payload.bin (8388608 bytes)",
+        "run": 3
+      },
+      {
+        "elapsed_ms": 34.46,
+        "peak_rss_bytes": 23166976,
+        "peak_rss_kib": 22624.0,
+        "exit_code": 0,
+        "stdout_last_line": "file: payload.bin (8388608 bytes)",
+        "run": 4
+      },
+      {
+        "elapsed_ms": 35.614,
+        "peak_rss_bytes": 23171072,
+        "peak_rss_kib": 22628.0,
+        "exit_code": 0,
+        "stdout_last_line": "file: payload.bin (8388608 bytes)",
+        "run": 5
+      }
+    ],
+    "plain_extract_8mib": [
+      {
+        "elapsed_ms": 42.634,
+        "peak_rss_bytes": 23285760,
+        "peak_rss_kib": 22740.0,
+        "exit_code": 0,
+        "stdout_last_line": "extracted C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\extract_warm\\payload.bin (8388608 bytes)",
+        "warmup": true
+      },
+      {
+        "elapsed_ms": 44.509,
+        "peak_rss_bytes": 23298048,
+        "peak_rss_kib": 22752.0,
+        "exit_code": 0,
+        "stdout_last_line": "extracted C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\extract_1\\payload.bin (8388608 bytes)",
+        "run": 1
+      },
+      {
+        "elapsed_ms": 43.184,
+        "peak_rss_bytes": 23269376,
+        "peak_rss_kib": 22724.0,
+        "exit_code": 0,
+        "stdout_last_line": "extracted C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\extract_2\\payload.bin (8388608 bytes)",
+        "run": 2
+      },
+      {
+        "elapsed_ms": 43.692,
+        "peak_rss_bytes": 23277568,
+        "peak_rss_kib": 22732.0,
+        "exit_code": 0,
+        "stdout_last_line": "extracted C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\extract_3\\payload.bin (8388608 bytes)",
+        "run": 3
+      },
+      {
+        "elapsed_ms": 43.826,
+        "peak_rss_bytes": 23281664,
+        "peak_rss_kib": 22736.0,
+        "exit_code": 0,
+        "stdout_last_line": "extracted C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\extract_4\\payload.bin (8388608 bytes)",
+        "run": 4
+      },
+      {
+        "elapsed_ms": 42.769,
+        "peak_rss_bytes": 23269376,
+        "peak_rss_kib": 22724.0,
+        "exit_code": 0,
+        "stdout_last_line": "extracted C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\extract_5\\payload.bin (8388608 bytes)",
+        "run": 5
+      }
+    ],
+    "argon2_pack_hello": [
+      {
+        "elapsed_ms": 106.333,
+        "peak_rss_bytes": 73330688,
+        "peak_rss_kib": 71612.0,
+        "exit_code": 0,
+        "stdout_last_line": "packed C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\hello_pw.pakt (9426 bytes)",
+        "warmup": true
+      },
+      {
+        "elapsed_ms": 105.087,
+        "peak_rss_bytes": 73342976,
+        "peak_rss_kib": 71624.0,
+        "exit_code": 0,
+        "stdout_last_line": "packed C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\hello_pw.pakt (9426 bytes)",
+        "run": 1
+      },
+      {
+        "elapsed_ms": 104.983,
+        "peak_rss_bytes": 73347072,
+        "peak_rss_kib": 71628.0,
+        "exit_code": 0,
+        "stdout_last_line": "packed C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\hello_pw.pakt (9426 bytes)",
+        "run": 2
+      },
+      {
+        "elapsed_ms": 104.675,
+        "peak_rss_bytes": 73342976,
+        "peak_rss_kib": 71624.0,
+        "exit_code": 0,
+        "stdout_last_line": "packed C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\hello_pw.pakt (9426 bytes)",
+        "run": 3
+      },
+      {
+        "elapsed_ms": 103.964,
+        "peak_rss_bytes": 73355264,
+        "peak_rss_kib": 71636.0,
+        "exit_code": 0,
+        "stdout_last_line": "packed C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\hello_pw.pakt (9426 bytes)",
+        "run": 4
+      },
+      {
+        "elapsed_ms": 105.284,
+        "peak_rss_bytes": 73342976,
+        "peak_rss_kib": 71624.0,
+        "exit_code": 0,
+        "stdout_last_line": "packed C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-bench-0b590m0b\\hello_pw.pakt (9426 bytes)",
+        "run": 5
+      }
+    ],
+    "argon2_verify_hello": [
+      {
+        "elapsed_ms": 105.53,
+        "peak_rss_bytes": 73285632,
+        "peak_rss_kib": 71568.0,
+        "exit_code": 0,
+        "stdout_last_line": "file: hello.txt (5 bytes)",
+        "warmup": true
+      },
+      {
+        "elapsed_ms": 107.282,
+        "peak_rss_bytes": 73334784,
+        "peak_rss_kib": 71616.0,
+        "exit_code": 0,
+        "stdout_last_line": "file: hello.txt (5 bytes)",
+        "run": 1
+      },
+      {
+        "elapsed_ms": 100.644,
+        "peak_rss_bytes": 73310208,
+        "peak_rss_kib": 71592.0,
+        "exit_code": 0,
+        "stdout_last_line": "file: hello.txt (5 bytes)",
+        "run": 2
+      },
+      {
+        "elapsed_ms": 104.5,
+        "peak_rss_bytes": 73277440,
+        "peak_rss_kib": 71560.0,
+        "exit_code": 0,
+        "stdout_last_line": "file: hello.txt (5 bytes)",
+        "run": 3
+      },
+      {
+        "elapsed_ms": 101.58,
+        "peak_rss_bytes": 73261056,
+        "peak_rss_kib": 71544.0,
+        "exit_code": 0,
+        "stdout_last_line": "file: hello.txt (5 bytes)",
+        "run": 4
+      },
+      {
+        "elapsed_ms": 100.826,
+        "peak_rss_bytes": 73306112,
+        "peak_rss_kib": 71588.0,
+        "exit_code": 0,
+        "stdout_last_line": "file: hello.txt (5 bytes)",
+        "run": 5
+      }
+    ]
+  }
+}

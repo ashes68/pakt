@@ -94,6 +94,42 @@ fn cli_plaintext_pack_inspect_verify_extract() {
         .expect("merkle_root line")
         .to_string();
     assert_eq!(root.len(), 64);
+    assert!(!text.contains("prev_superblock:"), "{text}");
+
+    let out = run(&["inspect", archive_s, "--all-fields"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let all = stdout(&out);
+    for field in [
+        "magic: PAKTARCH",
+        "format_version: 1",
+        "suite_id: 1",
+        "flags: 0x8",
+        "total_bricks: 2",
+        "manifest_brick: 1",
+        "manifest_brick_count: 1",
+        "pad_unit: 4096",
+        "prev_superblock: 0",
+        "generation: 1",
+        "key_slot_count: 1",
+        "reserved1: 0",
+        "max_decoder_mem_kib: 24576",
+        "max_frame_raw: 8388608",
+        "fec_table_offset: 0",
+        "fec_table_len: 0",
+        "signature_offset: 0",
+        "signature_len: 0",
+        "brick_dir_hash: ",
+        "fec_table_hash: 0000000000000000000000000000000000000000000000000000000000000000",
+        "key_slots_hash: ",
+        "sb_mac: ",
+        "reserved: all_zero (232 bytes)",
+        "trailer_magic: PAKTSB01",
+    ] {
+        assert!(all.contains(field), "missing {field} in:\n{all}");
+    }
+    assert_eq!(all.matches("generation: ").count(), 1, "{all}");
+    assert_eq!(all.matches("merkle_root: ").count(), 1, "{all}");
+    assert_eq!(all.matches("total_bricks: ").count(), 1, "{all}");
 
     let out = run(
         &["verify", archive_s, "--plaintext", "--expect-root", &root],

@@ -7,7 +7,7 @@ pub const USAGE: &str = "\
 usage:
   pakt pack    -o out.pakt (--plaintext | -p PASS | --password-file F) INPUTFILE
   pakt extract ARCHIVE -C DIR (--plaintext | -p PASS | --password-file F)
-  pakt inspect ARCHIVE
+  pakt inspect ARCHIVE [--all-fields]
   pakt verify  ARCHIVE (--plaintext | -p PASS | --password-file F) [--expect-root HEX]
   pakt --help | --version
 
