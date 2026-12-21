@@ -3,15 +3,20 @@
 
 //! PAKT-1 byte-level specification primitives.
 //!
-//! M0 scope only: frozen constants, error codes, canonical varint.
+//! M0 scope: frozen constants, error codes, canonical varint, CRC32C,
+//! and minimal frame/brick/directory/manifest byte codecs.
 //! Cryptographic primitives live in `pakt-crypto` and are not pulled in here.
 
 #[cfg(test)]
 extern crate std;
 
+pub mod brick;
 pub mod consts;
 pub mod crc32c;
+pub mod directory;
 pub mod error;
+pub mod frame;
+pub mod manifest;
 pub mod varint;
 
 pub use crc32c::crc32c;

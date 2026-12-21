@@ -2,6 +2,16 @@ use crate::error::{ErrorCode, PaktError};
 
 pub const MAX_VARINT_LEN: usize = 10;
 
+/// Number of bytes the canonical encoding of `value` will occupy.
+pub const fn encoded_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
 /// Encode a u64 as canonical unsigned LEB128 (1..=10 bytes).
 ///
 /// On error the output buffer is left untouched.
@@ -162,5 +172,13 @@ mod tests {
         let (value, used) = decode(&[0xac, 0x02, 0xde, 0xad]).expect("decode");
         assert_eq!(value, 300);
         assert_eq!(used, 2);
+    }
+
+    #[test]
+    fn encoded_len_matches_encode_output() {
+        for value in [0u64, 127, 128, 300, 16383, 16384, 1u64 << 32, u64::MAX] {
+            let (_, len) = enc(value);
+            assert_eq!(encoded_len(value), len, "value {value}");
+        }
     }
 }
