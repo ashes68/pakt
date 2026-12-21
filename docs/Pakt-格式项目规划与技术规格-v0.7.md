@@ -1,10 +1,10 @@
-# 契包 Pakt（`.pakt`）格式项目规划与技术规格
+# Pakt（`.pakt`）格式项目规划与技术规格
 
 > 文档版本：v0.7（草案 · 技术决策与可行性收敛版） · 2026-12-21
 > 阶段：立项规划 + 规格骨架，供评审与迭代，**未冻结**
-> 命名说明：本版按 2026-12-21 定名统一为中文名「**契包**」、英文名「**Pakt**」、后缀「`.pakt`」、规范代号「**PAKT-1**」。契包 / Pakt 为项目拟定名，公开发布前仍需完成扩展名、包名与商标查重
+> 命名说明：项目统一使用名称「**Pakt**」、后缀「`.pakt`」、规范代号「**PAKT-1**」，不设中文名（2026-12-22 定稿）。Pakt 为项目拟定名，公开发布前仍需完成扩展名、包名与商标查重
 
-> **v0.7 说明（技术选型与未决问题收敛，目标：可行性优先、平衡效果与开发时间）**：本版基于《契包 Pakt 技术选型与未决问题评估 v1》的决定，做 7 处收敛，**不改密码原语与压缩层以外的主体架构**：
+> **v0.7 说明（技术选型与未决问题收敛，目标：可行性优先、平衡效果与开发时间）**：本版基于《Pakt 技术选型与未决问题评估 v1》的决定，做 7 处收敛，**不改密码原语与压缩层以外的主体架构**：
 > ① **超块镜像（Q9）**：文件末尾固定 1024 B = `[主 Superblock 512 B][镜像 Superblock 512 B]`，两份逐字节相同；文件尾偏移由 `file_len−512` 改为 `file_len−1024`；追加世代起点由 `prev_superblock + 512` 改为 `prev_superblock + 1024`；M0 最小归档 **8863 B → 9375 B**（按 M0 字节表实算：砖0 4128 + 砖1 4128 + 目录 32 + KeySlot 63 + 主超块 512 = 8863，加镜像 512 = 9375；v0.2/v0.3 文档写的 8864 B 与 83 B 清单系手算误差，实际清单 85 B，砖 1 仍填充到 4096 B，故文件总长为 8863；M0 v0.4 已修正）。
 > ② **0x11 升为必选解码并写死为 `XZ-PASSTHRU`（Q11/H1）**：载荷 = 单流 XZ 容器（仅 LZMA2 filter，禁多流串联/非 LZMA2 filter），`codec_params` 为空；1.0 必选解码集 = {STORE, PaktLZ, PaktLZ-HC, ZSTD-PASSTHRU, XZ-PASSTHRU}；BALANCED 1.0 默认先用 XZ-PASSTHRU，PaktLZ-HC 编码器为可选，仅在实测同时胜出体积与吞吐后切换默认。
 > ③ **`--isolate` 隔离三禁（Q12/H3）**：不同信任域不进同一固实组、不共享归档内字典、不做跨域去重；`--isolate` 与 `--dedupe` 同用报 `E_ARG`。
@@ -13,8 +13,8 @@
 > ⑥ **默认策略**：去重默认关（M3 起 `--dedupe` 显式）；归档内字典默认关（`--dict auto` 显式，M2）；suite 2 可选且官方 CLI 默认不得产出（需 `--suite aes` 显式）；Argon2id 参数先保持现状，M1 用目标机实测后标定；许可定为规范文本 CC-BY-4.0 + 参考实现 MIT OR Apache-2.0（Q6）。
 > ⑦ **里程碑不膨胀**：Windows ARM64 纳入 1.0 必发构建（交叉编译 + 冒烟）；M2 吸收 keygen/收件人槽，同时 PaktLZ-HC 编码器降为可选，工作量相抵；PaktCM、多卷、目录加密、Authenticode/商店上架不阻塞 1.0。
 
-> **v0.6 说明（品牌重命名，不改技术方案）**：全文由 HiveArchive 更名为**契包（Pakt）**，仅涉及与品牌绑定的名称与常量，字节布局、算法、参数与验收口径与 v0.5 一致：
-> ① 文档/品牌：HiveArchive → **契包（Pakt）**；规范代号 HVA-1 → **PAKT-1**；文件后缀 `.hva` → **`.pakt`**；CLI/二进制 `hva` → **`pakt`**；crate 前缀 `hva-*` → **`pakt-*`**；环境变量 `HVA_PASS` → **`PAKT_PASS`**；bech32 公钥前缀 `hva1…` → **`pakt1…`**；临时文件 `~hva_*.tmp` / `*.hva-part` → `~pakt_*.tmp` / `*.pakt-part`；压缩器名 HiveLZ / HiveLZ-HC / HiveCM → **PaktLZ / PaktLZ-HC / PaktCM**。
+> **v0.6 说明（品牌重命名，不改技术方案）**：全文由 HiveArchive 更名为**Pakt**，仅涉及与品牌绑定的名称与常量，字节布局、算法、参数与验收口径与 v0.5 一致：
+> ① 文档/品牌：HiveArchive → **Pakt**；规范代号 HVA-1 → **PAKT-1**；文件后缀 `.hva` → **`.pakt`**；CLI/二进制 `hva` → **`pakt`**；crate 前缀 `hva-*` → **`pakt-*`**；环境变量 `HVA_PASS` → **`PAKT_PASS`**；bech32 公钥前缀 `hva1…` → **`pakt1…`**；临时文件 `~hva_*.tmp` / `*.hva-part` → `~pakt_*.tmp` / `*.pakt-part`；压缩器名 HiveLZ / HiveLZ-HC / HiveCM → **PaktLZ / PaktLZ-HC / PaktCM**。
 > ② 格式常量（均为定长 8 B，不改变任何偏移/长度）：文件 magic `HVARCHIV` → **`PAKTARCH`**；超块尾 magic `HVASB001` → **`PAKTSB01`**。
 > ③ 域分离标签前缀 `hva/` → `pakt/`（ASCII 长度 +1 B，仅参与 KDF/AAD 字节串，不写入归档；各标签新长度：`pakt/brick/v1` 13、`pakt/keyslot/v1` 15、`pakt/kek/v1` 11、`pakt/keyfile/v1` 15、`pakt/recipient-kek/v1` 21、`pakt/chunk-id/v1` 16、`pakt/file-hash/v1` 17、`pakt/sb-mac/v1` 14、`pakt/fec/v1` 11 B）。**由此派生的密钥、AAD、`sb_mac` 与黄金向量必须按新标签重算**（M0 v0.3 已同步长度表；V0.03–V0.10 期望值以生成器重生成结果为准，旧向量不得沿用）。
 > ④ 历史章节（附录 A–D）中的旧品牌标识符已同步替换为新名，技术结论与修订编号不变；独立审查报告 v1 仍沿用旧名，属历史文档。
@@ -49,7 +49,7 @@
 
 ## 1. 问题定义：现有归档格式的六个缺口
 
-| 缺口 | 现状 | 契包 Pakt 的回应 |
+| 缺口 | 现状 | Pakt 的回应 |
 |------|------|-----------|
 | ① 压缩率与随机访问不可兼得 | 7z/rar 的固实（solid）模式体积小，但解压单文件要解开大段数据、内存随字典增大 | 帧级独立 + 固实组按帧切分 + 解码内存封顶 |
 | ② 密码学陈旧 | zip 的 ZipCrypto 可被已知明文攻击；7z 的 AES 密钥派生是 SHA-256 迭代 2^19 次，几乎没有内存成本，GPU/ASIC 并行友好 | Argon2id（内存硬）+ 每砖子密钥 + AEAD + AAD 绑定全部参数 |
@@ -888,7 +888,7 @@ pakt pack    -o out.pakt [--isolate] [--dict auto] [--dedupe] [--loose-names] [-
 
 ## 15. 已收敛的技术决策与剩余验证项（v0.7）
 
-> v0.6 的 17 项待决问题在 v0.7 全部完成评估并拍板（依据《契包 Pakt 技术选型与未决问题评估 v1》；原则：可行性优先、平衡效果与开发时间）。下表为定案摘要；未列入"剩余验证项"的事项不再重复讨论。
+> v0.6 的 17 项待决问题在 v0.7 全部完成评估并拍板（依据《Pakt 技术选型与未决问题评估 v1》；原则：可行性优先、平衡效果与开发时间）。下表为定案摘要；未列入"剩余验证项"的事项不再重复讨论。
 
 | 原编号 | 事项 | v0.7 决定 |
 |---|---|---|
@@ -1084,4 +1084,4 @@ pakt pack    -o out.pakt [--isolate] [--dict auto] [--dedupe] [--loose-names] [-
 
 ---
 
-*— 契包 Pakt · PAKT-1 v0.7 草案完 —*
+*— Pakt · PAKT-1 v0.7 草案完 —*

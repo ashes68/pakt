@@ -1,4 +1,4 @@
-# 契包 Pakt — M0 依赖许可证与漏洞审计记录
+# Pakt — M0 依赖许可证与漏洞审计记录
 
 日期：2026-12-22（UTC+8）
 范围：`Cargo.lock` 锁定的 43 个包（38 个 crates.io 依赖 + 5 个 workspace 成员），全部 source 为 `registry+https://github.com/rust-lang/crates.io-index`。

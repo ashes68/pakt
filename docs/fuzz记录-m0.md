@@ -1,4 +1,4 @@
-# 契包 Pakt — M0 fuzz 记录（M0-S9b）
+# Pakt — M0 fuzz 记录（M0-S9b）
 
 日期：2026-12-21
 执行环境：Windows（`x86_64-pc-windows-gnu`，`rustc 1.100.0`，stable 工具链）

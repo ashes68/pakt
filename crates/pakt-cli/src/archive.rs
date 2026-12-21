@@ -3,7 +3,7 @@
 //! Non-empty files use the M0 v0.4 §2.7 two-brick layout: brick 0 data,
 //! brick 1 manifest, then directory, key slot, superblock + mirror.
 //! Empty files use the documented 1-brick layout (manifest brick only), see
-//! `docs/契包Pakt-M0-勘误-v0.4.2.md`.
+//! `docs/Pakt-M0-勘误-v0.4.2.md`.
 
 use pakt_crypto::brick::{open_brick, seal_brick};
 use pakt_crypto::derive;

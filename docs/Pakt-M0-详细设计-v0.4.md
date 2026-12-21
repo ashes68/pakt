@@ -1,7 +1,7 @@
-# 契包 Pakt M0 详细设计（规格骨架 + 密码层）
+# Pakt M0 详细设计（规格骨架 + 密码层）
 
 > 版本：v0.4（M0 任务书，已同步规格 v0.7） · 2026-12-21
-> 上游：`契包Pakt-格式项目规划与技术规格-v0.7.md` §11（M0 里程碑：3 人周）与 §4–§5
+> 上游：`Pakt-格式项目规划与技术规格-v0.7.md` §11（M0 里程碑：3 人周）与 §4–§5
 > **v0.3→v0.4 同步项（规格 v0.7 超块镜像等决议）**：① 文件末尾由单份 512 B 超块改为 **1024 B = 主 Superblock（512 B）+ SuperblockMirror（镜像，512 B，与主份逐字节相同）**；② **修正手算误差**：按 §2 字节表实算，v0.1–v0.3 的最小归档应为 **8863 B**（不是 v0.2/v0.3 写的 8864 B；清单应为 **85 B** 而不是 83 B——v0.2 加 `name_policy`、v0.3 把 generator 从 7 B 改为 8 B，但砖 1 始终填充到 4096 B，故文件总长不变）；v0.4 加 512 B 镜像后总长 **9375 B**（主超块偏移 8351、镜像偏移 8863）；③ `inspect`/`verify`/向量生成器按镜像规则读取与校验；④ V0.03/V0.07/V0.10/V0.11/V0.12 同步镜像语义与 85 B 清单（仅当坏份被 CRC `[0,140)`、CRC 字段 `[140,144)` 或 trailer `[504,512)` 的校验检出时由另一份自愈；若坏份落在 `[144,504)`，两份都过 CRC 但字节不同 → `E_FORMAT`）；⑤ 0x11 已定为 XZ-PASSTHRU、`pakt keygen`/收件人槽排 M2，均不进入 M0 实现范围。
 > **v0.2→v0.3 同步项（品牌重命名）**：随 Pakt 改名同步所有标识符——`docs/spec-pakt-1.md`、crate/CLI/二进制 `pakt` 与 `pakt-*`；文件 magic `PAKTARCH`、尾 magic `PAKTSB01`（均 8 B，不变）；域分离标签 `hva/*`→`pakt/*`，长度各 +1 B（§2.1/§2.3/§2.5 已更新）；测试串改为 `pakt-test-password`（18 B）、`pakt-test-keyfile`（17 B）、generator `pakt-m0`；**黄金向量须按新标签重生成**（V0.03 标签长度、V0.04/V0.05/V0.06/V0.08–V0.10 期望值均受影响），旧标签向量作废。
 > **v0.1→v0.2 同步项**：META 末尾新增 `name_policy` u8（v0.3）；超块偏移 36 由 `reserved0=0` 改为 `pad_unit=4096`（v0.5）；KeySlot 按 v0.5 每类槽合法字段表（kind 3 salt 随机是合法例外）；错误码补 `0x15 E_LOCAL_BUDGET`、`0x16 E_SIGNATURE`；新增 64 位编译期守卫；新增向量 V0.13/V0.14；引用版本号更新
@@ -403,4 +403,4 @@ pakt verify  ARCHIVE (--plaintext | -p PASS | --password-file F) [--expect-root 
 
 ---
 
-*— 契包 Pakt M0 任务书 v0.4 完 —*
+*— Pakt M0 任务书 v0.4 完 —*
