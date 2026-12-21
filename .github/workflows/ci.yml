@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100.0"
+  PYTHON_VERSION: "3.13"
+
+jobs:
+  gate:
+    name: gate (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+      - name: Golden vectors (Rust)
+        run: cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v0
+
+      - name: Build release CLI
+        run: cargo build --release --locked -p pakt-cli
+
+      - name: CLI smoke (pack → inspect → verify → extract)
+        run: |
+          BIN=target/release/pakt
+          if [ "$RUNNER_OS" = "Windows" ]; then BIN=target/release/pakt.exe; fi
+          rm -rf ci-smoke
+          mkdir -p ci-smoke
+          printf 'hello from ci\n' > ci-smoke/hello.txt
+          "$BIN" pack -o ci-smoke/hello.pakt --plaintext ci-smoke/hello.txt
+          "$BIN" inspect ci-smoke/hello.pakt --all-fields > ci-smoke/inspect.txt
+          grep -q '^magic: PAKTARCH$' ci-smoke/inspect.txt
+          "$BIN" verify ci-smoke/hello.pakt --plaintext
+          "$BIN" extract ci-smoke/hello.pakt -C ci-smoke/out --plaintext
+          cmp ci-smoke/hello.txt ci-smoke/out/hello.txt
+
+      - name: Setup Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Independent Python vector verifier (clean venv)
+        run: |
+          python -m venv .venv-verify
+          if [ "$RUNNER_OS" = "Windows" ]; then PY=".venv-verify/Scripts/python.exe"; else PY=".venv-verify/bin/python"; fi
+          "$PY" -m pip install --disable-pip-version-check --quiet -r tools/requirements.txt
+          "$PY" tools/verify_vectors.py
+
+  supply-chain:
+    name: supply-chain
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install pinned cargo-deny and cargo-audit
+        uses: taiki-e/install-action@v2.91.6
+        with:
+          tool: cargo-deny@0.22.3,cargo-audit@0.23.0
+
+      - name: cargo-deny check
+        run: cargo deny check
+
+      - name: cargo-audit (deny warnings)
+        run: cargo audit --deny warnings

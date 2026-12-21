@@ -3,3 +3,5 @@
 *.pdb
 .vscode/
 .idea/
+/.venv-verify/
+/ci-smoke/

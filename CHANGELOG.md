@@ -2,6 +2,16 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## M1（2026-12-22 ~ ）— 可用归档 MVP
+
+### M1-S0 范围冻结与 CI
+
+- 新增 `docs/M1范围冻结-v1.md`：范围决定 D-M1-01..10、冻结验收表 M1-A1..A12、小步拆分 M1-S0..S6、非目标与风险。
+- 新增 `docs/Pakt-M1-勘误-v0.1.md`：多砖清单、BrickDirectory 位置读/静态校验、多帧与 EXTENTS、zstd/XZ 参数子集与拒绝路径、NFC/大小写折叠、世代链只读、边界与依赖固定。
+- 新增 `docs/backlog.md`：暂缓项与归属。
+- 新增 `.github/workflows/ci.yml`：ubuntu-latest + windows-latest 矩阵（fmt、clippy `-D warnings`、test `--locked`、`pakt-vectors check`、release CLI 构建 + 冒烟、干净 venv 独立 Python 复现）+ supply-chain job（cargo-deny 0.22.3、cargo-audit 0.23.0 `--deny warnings`）；固定 rustc 1.100.0、Python 3.13 与各 action 版本。
+- 不涉及格式字节、错误码、向量或 crate 依赖变化；测试仍为 100 passed。
+
 ## M0（2026-12-21 ~ 2026-12-22）— 首版规格骨架与最小闭环
 
 ### Added

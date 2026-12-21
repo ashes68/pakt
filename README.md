@@ -4,7 +4,7 @@
 
 Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：目标是把压缩、认证加密、收件人加密、签名、可验证完整性与自愈条带放进同一个离线容器，后缀 `.pakt`。
 
-**当前状态：M0 完成（本地自检签核）**——PAKT-1 最小规格已冻结，已实现单文件明文/口令归档的密码层、一致性向量与最小 CLI；多文件、多砖清单、zstd/XZ 透传等进入 M1（见 `docs/M1交接清单-v1.md`）。
+**当前状态：M0 完成；M1-S0 完成（范围冻结 + 双平台 CI）**——PAKT-1 最小规格已冻结，已实现单文件明文/口令归档的密码层、一致性向量与最小 CLI；M1 推进多文件、多砖清单、多帧、随机访问、路径安全与 zstd/XZ 透传（见 `docs/M1范围冻结-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`）。
 
 ## M0 已实现
 
@@ -33,13 +33,24 @@ target\release\pakt.exe verify secret.pakt -p "your-passphrase"
 
 ## 质量门禁
 
+本地与 CI（`.github/workflows/ci.yml`：ubuntu-latest + windows-latest + supply-chain）同口径：
+
 ```powershell
 cargo fmt --all -- --check
-cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v0
+cargo build --release --locked -p pakt-cli
+# 独立 Python 复现（干净 venv）
+py -m venv .venv-verify; .venv-verify\Scripts\python.exe -m pip install -r tools\requirements.txt
+.venv-verify\Scripts\python.exe tools\verify_vectors.py
+# 供应链
 cargo-deny check
-cargo-audit audit
+cargo-audit audit --deny warnings
 ```
+
+- 工具固定：Rust `1.100.0`（rustfmt + clippy）、Python `3.13`、cargo-deny `0.22.3`、cargo-audit `0.23.0`；GitHub Actions 固定到具体版本标签。
+- CI 额外跑 release CLI 冒烟（pack → inspect → verify → extract → cmp）。
 
 ## 目录
 
@@ -52,6 +63,8 @@ cargo-audit audit
 - `tools/`：独立 Python 复现、篡改审计、基准、fuzz 种子生成
 - `docs/spec-pakt-1.md`：**M0 冻结规范草案（PAKT-1）**
 - `docs/M0签核记录-v1.md` / `docs/M1交接清单-v1.md`：M0 签核与 M1 输入
+- `docs/M1范围冻结-v1.md` / `docs/Pakt-M1-勘误-v0.1.md` / `docs/backlog.md`：M1 范围与验收表、M1 字节级口径、暂缓项
+- `.github/workflows/ci.yml`：双平台 CI 与供应链门禁
 - `docs/工程质量标准-v1.md` / `docs/开发节奏与实施计划-v1.md` / `docs/开发进度.md`：质量门禁、节奏与进度
 - `docs/m0-bench.md` / `docs/m0-deps-audit.md` / `docs/fuzz记录-m0.md`：M0 基准、依赖审计、fuzz 记录
 - `CHANGELOG.md`：版本变更摘要
