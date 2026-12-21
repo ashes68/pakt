@@ -1,0 +1,9 @@
+[package]
+name = "pakt-spec"
+description = "PAKT-1 byte-level specification primitives (M0)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
