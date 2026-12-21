@@ -10,6 +10,7 @@
 - 新增 `docs/Pakt-M1-勘误-v0.1.md`：多砖清单、BrickDirectory 位置读/静态校验、多帧与 EXTENTS、zstd/XZ 参数子集与拒绝路径、NFC/大小写折叠、世代链只读、边界与依赖固定。
 - 新增 `docs/backlog.md`：暂缓项与归属。
 - 新增 `.github/workflows/ci.yml`：ubuntu-latest + windows-latest 矩阵（fmt、clippy `-D warnings`、test `--locked`、`pakt-vectors check`、release CLI 构建 + 冒烟、干净 venv 独立 Python 复现）+ supply-chain job（cargo-deny 0.22.3、cargo-audit 0.23.0 `--deny warnings`）；固定 rustc 1.100.0、Python 3.13 与各 action 版本。
+- 新增 `.gitattributes`（`* text=auto eol=lf`）：修复 Windows runner CRLF 检出导致 `vectors/v0` 逐字节校验失败；CI run `50926196535` 三作业全绿。
 - 不涉及格式字节、错误码、向量或 crate 依赖变化；测试仍为 100 passed。
 
 ## M0（2026-12-21 ~ 2026-12-22）— 首版规格骨架与最小闭环
