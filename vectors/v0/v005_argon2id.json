@@ -1,0 +1,28 @@
+{
+  "vector_set": "v0",
+  "id": "V0.05",
+  "description": "Argon2id v0x13: RFC 9106 vector, Pakt password vector, KeySlot KEK",
+  "rfc9106": {
+    "password_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+    "salt_hex": "02020202020202020202020202020202",
+    "secret_hex": "0303030303030303",
+    "ad_hex": "040404040404040404040404",
+    "m_kib": 32,
+    "t": 3,
+    "p": 4,
+    "out_len": 32,
+    "version": 19,
+    "output_hex": "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+  },
+  "pakt": {
+    "password": "pakt-test-password",
+    "salt_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+    "m_kib": 65536,
+    "t": 2,
+    "p": 1,
+    "out_len": 32,
+    "output_hex": "0a49b0e0d1ab047f9242e5ef71b17867b1722108aef6793295d14880612fe8cb",
+    "keyslot_kek_info_hex": "70616b742f6b656b2f7631",
+    "keyslot_kek_hex": "83db3a9e7a58aea2d7e9f7a36f527900049ab4ac7439d55a532b65e8912b930d"
+  }
+}

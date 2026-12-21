@@ -7,4 +7,5 @@
 
 pub mod archive;
 pub mod hexutil;
+pub mod rs;
 pub mod vectors;

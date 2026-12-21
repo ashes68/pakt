@@ -1,0 +1,17 @@
+{
+  "vector_set": "v0",
+  "id": "V0.14",
+  "description": "RS(GF(256)) parity vectors and erasure recovery (poly 0x11D, alpha=2)",
+  "primitive_poly": 285,
+  "alpha": 2,
+  "cases": [
+    {"name": "rs_k4r2_case1", "k": 4, "r": 2, "data_hex": "01020304", "parity_hex": "d636"},
+    {"name": "rs_k4r2_case2", "k": 4, "r": 2, "data_hex": "ff00aa55", "parity_hex": "58bd"}
+  ],
+  "erasure_cases": [
+    {"name": "erase_0_1", "data_hex": "01020304", "parity_hex": "d636", "missing": [0, 1]},
+    {"name": "erase_1_4", "data_hex": "01020304", "parity_hex": "d636", "missing": [1, 4]},
+    {"name": "erase_2_3", "data_hex": "01020304", "parity_hex": "d636", "missing": [2, 3]},
+    {"name": "erase_0_5", "data_hex": "01020304", "parity_hex": "d636", "missing": [0, 5]}
+  ]
+}

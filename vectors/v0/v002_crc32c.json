@@ -1,0 +1,10 @@
+{
+  "vector_set": "v0",
+  "id": "V0.02",
+  "description": "CRC32C Castagnoli (reflected poly 0x82F63B78, init/xorout 0xFFFFFFFF)",
+  "cases": [
+    {"name": "empty", "input_hex": "", "crc32c_hex": "00000000"},
+    {"name": "123456789", "input_hex": "313233343536373839", "crc32c_hex": "e3069283"},
+    {"name": "hello", "input_hex": "68656c6c6f", "crc32c_hex": "9a71bb4c"}
+  ]
+}

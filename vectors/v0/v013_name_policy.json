@@ -1,0 +1,19 @@
+{
+  "vector_set": "v0",
+  "id": "V0.13",
+  "description": "name_policy=1 rejects CON.txt, COM¹, A.txt+a.txt, non-UTF-8; name_policy=0 permits case collision",
+  "names_hex": {"CON.txt": "434f4e2e747874", "COM¹": "434f4dc2b9", "A.txt": "412e747874", "a.txt": "612e747874"},
+  "policy_1_cases": [
+    {"name": "windows_reserved_extension", "paths_hex": ["434f4e2e747874"], "expected_error": "E_PATH"},
+    {"name": "windows_reserved_superscript", "paths_hex": ["434f4dc2b9"], "expected_error": "E_PATH"},
+    {"name": "case_collision", "paths_hex": ["412e747874", "612e747874"], "expected_error": "E_PATH"},
+    {"name": "non_utf8", "paths_hex": ["ff2e747874"], "expected_error": "E_PATH"},
+    {"name": "valid", "paths_hex": ["612e747874"], "expected_error": null}
+  ],
+  "policy_0_cases": [
+    {"name": "case_collision_allowed", "paths_hex": ["412e747874", "612e747874"], "expected_error": null, "name_policy_byte": 0}
+  ],
+  "loose_manifest_len": 106,
+  "loose_name_policy_byte": 0,
+  "loose_manifest_hex": "012e00112233445566778899aabbccddeeff00002a36fe9c97170770616b742d6d3000000010000000600000000000000235020105412e747874a40100002a36fe9c97170000000000000000000105612e747874a40100002a36fe9c9717000000000000000000030100"
+}

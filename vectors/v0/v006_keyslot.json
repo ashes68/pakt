@@ -1,0 +1,69 @@
+{
+  "vector_set": "v0",
+  "id": "V0.06",
+  "description": "KeySlot kinds 0-3 records, AAD and wrapped DEK payloads",
+  "cases": [
+    {
+      "kind": 0,
+      "name": "plain",
+      "label": "plain",
+      "slot_hex": "3f00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000500706c61696e0000",
+      "aad_hex": "70616b742f6b6579736c6f742f76313f00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000500706c61696e0000",
+      "payload_hex": "",
+      "unwrapped_dek_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "kind": 1,
+      "name": "password",
+      "label": "password",
+      "password": "pakt-test-password",
+      "salt_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "m_kib": 65536,
+      "t": 2,
+      "p": 1,
+      "argon2_output_hex": "0a49b0e0d1ab047f9242e5ef71b17867b1722108aef6793295d14880612fe8cb",
+      "kek_hex": "83db3a9e7a58aea2d7e9f7a36f527900049ab4ac7439d55a532b65e8912b930d",
+      "slot_hex": "72000101010000000100020000000100000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf080070617373776f72643000f9b8ecd6943be6e9b05600085c0c97dce62c9ec5a04fbc70aa2841deef4cc43ed81eb899660787523d5dfee4a63c1859",
+      "aad_hex": "70616b742f6b6579736c6f742f763172000101010000000100020000000100000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf080070617373776f72643000",
+      "payload_hex": "f9b8ecd6943be6e9b05600085c0c97dce62c9ec5a04fbc70aa2841deef4cc43ed81eb899660787523d5dfee4a63c1859",
+      "unwrapped_dek_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    },
+    {
+      "kind": 2,
+      "name": "pw+keyfile",
+      "label": "pw+keyfile",
+      "password": "pakt-test-password",
+      "keyfile_hex": "70616b742d746573742d6b657966696c65",
+      "salt_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "m_kib": 65536,
+      "t": 2,
+      "p": 1,
+      "argon2_output_hex": "0a49b0e0d1ab047f9242e5ef71b17867b1722108aef6793295d14880612fe8cb",
+      "keyfile_key_hex": "56e75ec40324ea6e4e2b0bb39097583d76747f2c515b7e34903e92e6ccb703b3",
+      "kek_hex": "34b0b34fc1fa00bbb2f18736f5ac407d2ada6bfffa6c3f1590bb27a81a1edfa7",
+      "slot_hex": "74000201010000000100020000000100000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf0a0070772b6b657966696c653000fc260ee64564ff221d2813b669e5e1bdcc453a02faa2d39c2630c1406da28367260fda717ef5a7a75ade30e226b7c953",
+      "aad_hex": "70616b742f6b6579736c6f742f763174000201010000000100020000000100000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf0a0070772b6b657966696c653000",
+      "payload_hex": "fc260ee64564ff221d2813b669e5e1bdcc453a02faa2d39c2630c1406da28367260fda717ef5a7a75ade30e226b7c953",
+      "unwrapped_dek_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    },
+    {
+      "kind": 3,
+      "name": "keyfile",
+      "label": "keyfile",
+      "keyfile_hex": "70616b742d746573742d6b657966696c65",
+      "salt_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "keyfile_key_hex": "56e75ec40324ea6e4e2b0bb39097583d76747f2c515b7e34903e92e6ccb703b3",
+      "kek_hex": "72801c0012dc39965b801b51c2ad40e88222163f567fe08710cda868360459a2",
+      "slot_hex": "71000300010000000000000000000000000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf07006b657966696c65300005be75769191bc78865a0d808b2905738859888faadf26fdfb82120c7cf908f926d91c929b75db9e8bf8c2a9420d31d1",
+      "aad_hex": "70616b742f6b6579736c6f742f763171000300010000000000000000000000000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf07006b657966696c653000",
+      "payload_hex": "05be75769191bc78865a0d808b2905738859888faadf26fdfb82120c7cf908f926d91c929b75db9e8bf8c2a9420d31d1",
+      "unwrapped_dek_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    }
+  ],
+  "invalid_cases": [
+    {"name": "m_below_min", "slot_kind": 1, "m_kib": 65535, "t": 2, "p": 1, "wrap_id": 1, "expected_error": "E_KDF_RANGE"},
+    {"name": "t_below_min", "slot_kind": 1, "m_kib": 65536, "t": 1, "p": 1, "wrap_id": 1, "expected_error": "E_KDF_RANGE"},
+    {"name": "p_below_min", "slot_kind": 1, "m_kib": 65536, "t": 2, "p": 0, "wrap_id": 1, "expected_error": "E_KDF_RANGE"},
+    {"name": "kind0_with_wrap", "slot_kind": 0, "m_kib": 0, "t": 0, "p": 0, "wrap_id": 1, "expected_error": "E_FORMAT"}
+  ]
+}

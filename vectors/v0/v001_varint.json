@@ -1,0 +1,22 @@
+{
+  "vector_set": "v0",
+  "id": "V0.01",
+  "description": "Canonical unsigned LEB128 varint vectors",
+  "valid": [
+    {"value": "0", "hex": "00"},
+    {"value": "127", "hex": "7f"},
+    {"value": "128", "hex": "8001"},
+    {"value": "300", "hex": "ac02"},
+    {"value": "16383", "hex": "ff7f"},
+    {"value": "16384", "hex": "808001"},
+    {"value": "4294967296", "hex": "8080808010"},
+    {"value": "18446744073709551615", "hex": "ffffffffffffffffff01"}
+  ],
+  "invalid": [
+    {"hex": "8000", "expected_error": "E_CANON"},
+    {"hex": "80", "expected_error": "E_TRUNCATED"},
+    {"hex": "ffffffffffffffffff02", "expected_error": "E_FORMAT"},
+    {"hex": "ffffffffffffffffff81", "expected_error": "E_FORMAT"},
+    {"hex": "ffffffffffffffffff00", "expected_error": "E_CANON"}
+  ]
+}
