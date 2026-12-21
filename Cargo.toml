@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/pakt-spec", "crates/pakt-crypto", "crates/pakt-conformance"]
+members = [
+    "crates/pakt-spec",
+    "crates/pakt-crypto",
+    "crates/pakt-conformance",
+    "crates/pakt-cli",
+]
 
 [workspace.package]
 version = "0.0.0"

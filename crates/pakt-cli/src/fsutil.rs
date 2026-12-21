@@ -1,0 +1,125 @@
+//! Filesystem helpers: bounded reads, timestamps, atomic two-phase writes.
+
+use crate::error::CliError;
+use pakt_spec::error::{ErrorCode, PaktError};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// M0 CLI reads the whole archive into memory; cap it well above the largest
+/// two-brick M0 archive (~16.4 MiB) to reject hostile sizes early.
+pub const MAX_ARCHIVE_READ: u64 = 64 * 1024 * 1024;
+
+pub fn system_time_to_ns(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i64::try_from(dur.as_nanos()).unwrap_or(0),
+        Err(err) => {
+            let dur = err.duration();
+            let nanos = i128::from(dur.as_secs()) * 1_000_000_000 + i128::from(dur.subsec_nanos());
+            if nanos > i128::from(i64::MAX) {
+                0
+            } else {
+                -(nanos as i64)
+            }
+        }
+    }
+}
+
+pub fn now_ns() -> i64 {
+    system_time_to_ns(SystemTime::now())
+}
+
+pub fn random_bytes<const N: usize>() -> Result<[u8; N], CliError> {
+    let mut buf = [0u8; N];
+    getrandom::getrandom(&mut buf)
+        .map_err(|e| CliError::message(2, format!("OS CSPRNG unavailable: {e}")))?;
+    Ok(buf)
+}
+
+pub fn read_archive_file(path: &Path) -> Result<Vec<u8>, CliError> {
+    let meta = fs::metadata(path).map_err(|e| CliError::io("read archive metadata", e))?;
+    if !meta.is_file() {
+        return Err(CliError::arg("archive path is not a regular file"));
+    }
+    if meta.len() > MAX_ARCHIVE_READ {
+        return Err(CliError::from(PaktError::new(
+            ErrorCode::Quota,
+            "archive exceeds 64 MiB CLI read cap",
+        )));
+    }
+    let mut file = File::open(path).map_err(|e| CliError::io("open archive", e))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.read_to_end(&mut bytes)
+        .map_err(|e| CliError::io("read archive", e))?;
+    Ok(bytes)
+}
+
+struct TempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Write `data` to a new file `dest` in two phases: create a unique temp file
+/// in the same directory, write/sync it, then rename into place. Existing
+/// destinations are refused (no silent overwrite).
+pub fn write_new_atomic(dest: &Path, data: &[u8]) -> Result<(), CliError> {
+    match fs::symlink_metadata(dest) {
+        Ok(_) => {
+            return Err(CliError::from(PaktError::new(
+                ErrorCode::Path,
+                "destination already exists",
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(CliError::io("stat destination", err)),
+    }
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+    let mut created: Option<(File, PathBuf, TempGuard)> = None;
+    for _ in 0..8 {
+        let rnd: [u8; 8] = random_bytes()?;
+        let name = format!(".pakt-tmp-{pid}-{}", crate::hexutil::encode(&rnd));
+        let tmp_path = parent.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                created = Some((
+                    file,
+                    tmp_path.clone(),
+                    TempGuard {
+                        path: tmp_path,
+                        armed: true,
+                    },
+                ));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(CliError::io("create temporary file", err)),
+        }
+    }
+    let (mut file, tmp_path, mut guard) = created
+        .ok_or_else(|| CliError::message(2, "could not allocate a unique temporary file"))?;
+    file.write_all(data)
+        .map_err(|e| CliError::io("write temporary file", e))?;
+    file.sync_all()
+        .map_err(|e| CliError::io("sync temporary file", e))?;
+    drop(file);
+    fs::rename(&tmp_path, dest).map_err(|e| CliError::io("rename temporary file into place", e))?;
+    guard.armed = false;
+    Ok(())
+}
