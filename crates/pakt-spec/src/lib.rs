@@ -16,6 +16,7 @@ pub mod crc32c;
 pub mod directory;
 pub mod error;
 pub mod frame;
+pub mod keyslot;
 pub mod manifest;
 pub mod varint;
 
