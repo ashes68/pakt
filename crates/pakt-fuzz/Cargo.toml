@@ -1,0 +1,27 @@
+[package]
+name = "pakt-fuzz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+pakt-spec = { path = "../pakt-spec" }
+pakt-crypto = { path = "../pakt-crypto" }
+
+[[bin]]
+name = "fuzz-superblock"
+path = "src/bin/fuzz_superblock.rs"
+
+[[bin]]
+name = "fuzz-keyslot"
+path = "src/bin/fuzz_keyslot.rs"
+
+[[bin]]
+name = "fuzz-brick-frame"
+path = "src/bin/fuzz_brick_frame.rs"
+
+[[bin]]
+name = "fuzz-manifest-directory"
+path = "src/bin/fuzz_manifest_directory.rs"

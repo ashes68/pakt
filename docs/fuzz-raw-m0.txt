@@ -1,0 +1,20 @@
+# Pakt M0-S9b fuzz raw log
+# date_local: 2026-12-21 23:59:36 +08:00
+# profile: fuzz (release opt-level=2 + debug-assertions + overflow-checks)
+# workspace: C:\Users\ashes68\Desktop\pakt
+
+PS> .\target\fuzz\fuzz-superblock.exe 1000000 0x50414b5400000001
+target=superblock iterations=1000000 seed=0x50414b5400000001 elapsed_ms=1478 max_len=1024 status=ok
+exit_code=0
+
+PS> .\target\fuzz\fuzz-keyslot.exe 1000000 0x50414b5400000002
+target=keyslot iterations=1000000 seed=0x50414b5400000002 elapsed_ms=363 max_len=2048 status=ok
+exit_code=0
+
+PS> .\target\fuzz\fuzz-brick-frame.exe 1000000 0x50414b5400000003
+target=brick-frame iterations=1000000 seed=0x50414b5400000003 elapsed_ms=2967 max_len=8192 status=ok
+exit_code=0
+
+PS> .\target\fuzz\fuzz-manifest-directory.exe 1000000 0x50414b5400000004
+target=manifest-directory iterations=1000000 seed=0x50414b5400000004 elapsed_ms=407 max_len=4096 status=ok
+exit_code=0

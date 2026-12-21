@@ -5,6 +5,7 @@ members = [
     "crates/pakt-crypto",
     "crates/pakt-conformance",
     "crates/pakt-cli",
+    "crates/pakt-fuzz",
 ]
 
 [workspace.package]
@@ -12,3 +13,9 @@ version = "0.0.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
+
+[profile.fuzz]
+inherits = "release"
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
