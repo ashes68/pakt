@@ -18,6 +18,7 @@ pub mod error;
 pub mod frame;
 pub mod keyslot;
 pub mod manifest;
+pub mod superblock;
 pub mod varint;
 
 pub use crc32c::crc32c;
