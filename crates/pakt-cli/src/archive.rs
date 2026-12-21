@@ -208,6 +208,16 @@ pub fn build_archive(input: &PackInput<'_>) -> Result<Vec<u8>, PaktError> {
     } else {
         vec![build_frame_plaintext(input.data)?, manifest_frame]
     };
+    build_archive_with_frames(input, &frames)
+}
+
+fn build_archive_with_frames(
+    input: &PackInput<'_>,
+    frames: &[Vec<u8>],
+) -> Result<Vec<u8>, PaktError> {
+    if frames.is_empty() {
+        return Err(format_err("archive must contain at least one frame"));
+    }
     let total_bricks = frames.len();
     let manifest_brick = (total_bricks - 1) as u64;
 
@@ -385,6 +395,14 @@ pub fn verify_and_open(
     let selected = select_from_tail(tail)?;
     let sb = selected.superblock;
     let used_mirror = selected.used_mirror;
+    // Spec v0.7 §6.5: the unauthenticated max_decoder_mem_kib hint may be
+    // rejected by the local budget before any KDF or allocation work.
+    if sb.max_decoder_mem_kib > M0_MAX_DECODER_MEM_KIB {
+        return Err(err(
+            ErrorCode::LocalBudget,
+            "archive max_decoder_mem_kib exceeds local budget",
+        ));
+    }
     let sb_bytes = if used_mirror {
         slice_range(
             tail,
@@ -777,6 +795,7 @@ pub fn inspect_archive(bytes: &[u8]) -> Result<InspectInfo, PaktError> {
 mod tests {
     use super::*;
     use crate::hexutil;
+    use pakt_spec::crc32c::crc32c;
     use sha2::{Digest, Sha256};
 
     const UUID_VEC: [u8; 16] = [
@@ -1065,6 +1084,57 @@ mod tests {
         assert_eq!(build_archive(&input).unwrap_err().code, ErrorCode::Quota);
         let input = fixed_input("a.txt", data, Secret::Password(""));
         assert_eq!(build_archive(&input).unwrap_err().code, ErrorCode::Arg);
+    }
+
+    fn plaintext_two_brick_archive_with_data_frame(data_frame: Vec<u8>) -> Vec<u8> {
+        let input = fixed_input("a.txt", b"hello", Secret::Plaintext);
+        let manifest = build_manifest(&input, input.data.len()).unwrap();
+        let manifest_frame = build_frame_plaintext(&manifest).unwrap();
+        assert_eq!(data_frame.len(), M0_PAD_UNIT as usize);
+        build_archive_with_frames(&input, &[data_frame, manifest_frame]).unwrap()
+    }
+
+    #[test]
+    fn negative_frame_errors_map_to_expected_codes() {
+        // Unknown codec in a validly sealed data frame -> E_CODEC.
+        let mut bad_codec = build_frame_plaintext(b"hello").unwrap();
+        bad_codec[0] = 0x01;
+        let archive = plaintext_two_brick_archive_with_data_frame(bad_codec);
+        assert_eq!(
+            verify_and_open(&archive, Secret::Plaintext, None)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+
+        // Non-zero padding after a valid STORE frame -> E_RAW_LEN.
+        let mut bad_padding = build_frame_plaintext(b"hello").unwrap();
+        bad_padding[6 + 5] = 0x01;
+        let archive = plaintext_two_brick_archive_with_data_frame(bad_padding);
+        assert_eq!(
+            verify_and_open(&archive, Secret::Plaintext, None)
+                .unwrap_err()
+                .code,
+            ErrorCode::RawLen
+        );
+    }
+
+    #[test]
+    fn local_decoder_memory_budget_is_enforced_before_unlock() {
+        let mut archive =
+            build_archive(&fixed_input("a.txt", b"hello", Secret::Plaintext)).unwrap();
+        let over = M0_MAX_DECODER_MEM_KIB + 1;
+        for base in [8351usize, 8863usize] {
+            archive[base + 108..base + 112].copy_from_slice(&over.to_le_bytes());
+            let crc = crc32c(&archive[base..base + 140]);
+            archive[base + 140..base + 144].copy_from_slice(&crc.to_le_bytes());
+        }
+        assert_eq!(
+            verify_and_open(&archive, Secret::Plaintext, None)
+                .unwrap_err()
+                .code,
+            ErrorCode::LocalBudget
+        );
     }
 
     #[test]
