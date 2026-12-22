@@ -129,7 +129,7 @@ cargo-audit audit --deny warnings
 - `docs/bench-results/m2/`：`m2-codec-v1` 清单、7z 基线、G1 原始 JSON 与 PaktLZ 解码内存探针证据
 - `docs/spec-pakt-1.md`：**M0 冻结规范草案（PAKT-1）**
 - `docs/M0签核记录-v1.md` / `docs/M1交接清单-v1.md` / `docs/M1签核记录-v1.md` / `docs/M2交接清单-v1.md`：阶段签核与交接
-- `docs/M1范围冻结-v1.md` / `docs/Pakt-M1-勘误-v0.1.md` / `docs/M2范围冻结-v1.md` / `docs/Pakt-M2-勘误-v0.2.md` / `docs/M2-S7多线程设计-v1.md` / `docs/backlog.md`：M1/M2 范围与验收表、字节级口径、M2-S7 多线程与可移植性设计、暂缓项
+- `docs/M1范围冻结-v1.md` / `docs/Pakt-M1-勘误-v0.1.md` / `docs/M2范围冻结-v1.md` / `docs/Pakt-M2-勘误-v0.2.md` / `docs/M2-S7多线程设计-v1.md` / `docs/M2-S7多线程设计审查与定调报告-v1.md` / `docs/backlog.md`：M1/M2 范围与验收表、字节级口径、M2-S7 多线程与可移植性设计及审查定调、暂缓项
 - `.github/workflows/ci.yml`：双平台 CI 与供应链门禁
 - `docs/工程质量标准-v1.md` / `docs/开发节奏与实施计划-v1.md` / `docs/开发进度.md`：质量门禁、节奏与进度
 - `docs/m0-bench.md` / `docs/m0-deps-audit.md` / `docs/fuzz记录-m0.md`：M0 基准、依赖审计、fuzz 记录

@@ -1,7 +1,7 @@
 # Pakt — M2 勘误与实施约定 v0.2
 
 日期：2026-12-22
-状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1；M2-S3 冻结并本地实现五个必选过滤器与帧头过滤链；M2-S4 落地 PaktLZ 0x01 FAST 编码器、CLI `--codec paktlz`/`bench codec` 与 G1 基准证据；M2-S5 落地 DICTS/SOLID、帧 `dict_ref`/原始字典、`--dict auto`/`--isolate`/`--dedupe` 与 `vectors/v3`；M2-S6 落地帧级竞争编码、`content_hash` 默认开启与 `--no-content-hash`、整砖解码内存预算、KDF 默认重标定与 `vectors/v6`；M2-S7 设计冻结多线程读取与可移植性约束，纯文档）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
+状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1；M2-S3 冻结并本地实现五个必选过滤器与帧头过滤链；M2-S4 落地 PaktLZ 0x01 FAST 编码器、CLI `--codec paktlz`/`bench codec` 与 G1 基准证据；M2-S5 落地 DICTS/SOLID、帧 `dict_ref`/原始字典、`--dict auto`/`--isolate`/`--dedupe` 与 `vectors/v3`；M2-S6 落地帧级竞争编码、`content_hash` 默认开启与 `--no-content-hash`、整砖解码内存预算、KDF 默认重标定与 `vectors/v6`；M2-S7 设计冻结多线程读取与可移植性约束并完成设计审查定调，纯文档）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M2范围冻结-v1.md`、`docs/M1签核记录-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`
 
 ## 0. 变更记录
@@ -14,6 +14,7 @@
 - 2026-12-22 M2-S5：按 E-M2-12 落地 DICTS/SOLID 清单节与跨表校验、帧 `codec_params[0]` → `dict_ref`、PaktLZ/ZSTD 原始内容字典、固实组每帧独占一砖、`--dict auto` 阈值/回退、`--isolate` 三禁与 `--dedupe` 冲突、`vectors/v3`（V3.00–V3.02）、独立 `tools/verify_vectors_v3.py` 与 `fuzz-dict-solid`/扩展 `fuzz-paktlz`/`fuzz-manifest-multibrick`。为不改冻结 `vectors/v5`，`FrameHeader::decode_m1` 保持旧严格语义，新增 `decode_m1_with_dict` 供 M2-S5 解析使用。本轮未改 PZL1 位流、`docs/spec-pakt-1.md` 与 `vectors/v0`、`v1`、`v2`、`v4`、`v5`。
 - 2026-12-22 M2-S6：落地 E-M2-04.1 帧级竞争编码（固定元数据下逐字节复现、`META.tier_id=2` 记录策略）与整砖解码内存预算；按 D-M2-09 将 `content_hash` 改为官方编码器默认写出、新增 `--no-content-hash` 显式退出，新增 `vectors/v6`（V6.00 默认写出/V6.01 显式退出）与独立 `tools/verify_vectors_v6.py`；按 D-M2-12 决定调参而非降低目标，将 `bench kdf` desktop 档与 `pack` 默认口令槽统一为 256 MiB/t4/p2，官方 5 次中位 669.161 ms 落入 [500,1000] ms；M0 v0.10b 金标构造器保留 64 MiB/t2/p1 原字节。本轮未改 `docs/spec-pakt-1.md` 与 `vectors/v0`、`v1`、`v2`、`v4`、`v5` 的冻结字节，未改 PZL1 位流。
 - 2026-12-22 M2-S7 设计冻结（纯文档）：新增 `docs/M2-S7多线程设计-v1.md`，扩展 E-M2-07 冻结按砖有序滑窗、运行期 `ReadOptions { threads, max_inflight_mem_kib }`、桌面 CLI 显式多线程 96 MiB 窗口预算、确定性错误顺序与 Windows/Linux/Android/macOS/iOS 可移植性约束；未实现代码、未改规范/向量/依赖，Android/macOS/iOS 仍为未验证目标。
+- 2026-12-22 M2-S7 设计审查定调（纯文档）：新增 `docs/M2-S7多线程设计审查与定调报告-v1.md`，修正设计中的错误优先级泛化、取消/异常回收协议、窗口内存与 RSS 口径、提取预取范围、内容哈希串行风险、fuzz/worker 资源与可移植性验证边界；设计总体有条件通过，按报告修订后进入 S7a，未改代码/规范/向量/依赖。
 
 ## 1. 基线与适用范围
 
@@ -278,6 +279,12 @@ M1 最终提交 `33102e3` 已于 2026-12-22 推送，用户确认 GitHub Actions
   - **内存**：`max_decoder_mem_kib` 仍是单砖契约并沿用 E-M2-08 预检；调度核心只接受运行期 `ReadOptions { threads, max_inflight_mem_kib }`，不得写死桌面预算。每槽预留 `reserve = effective_mem_limit(sb.max_decoder_mem_kib)`，`W = max(1, min(threads, total_bricks, 64, floor(max_inflight_mem_kib / reserve)))`；M2 CLI 显式多线程桌面默认窗口预算 96 MiB（98,304 KiB，仅本地策略），默认 `threads=1`；后续移动端宿主可传更小预算。并发峰值 RSS/堆与单砖工作集分列。
   - **确定性**：错误按最小砖号优先，砖内沿用现有顺序；砖循环后的 Merkle → extent/SOLID → `content_hash` → `--expect-root` 顺序不变；`--threads` 不改变归档字节、输出内容、stdout 顺序、退出码或错误码。提取保持清单顺序单线程落盘；单遍 `content_hash` 由协调线程按砖顺序更新，交错布局回退路径 S7 不承诺并行。
   - **可移植性**：调度只用 Rust `std` 线程/同步原语，不调用平台专属线程或文件 API；文件读取只经 `BrickSource::read_at`（Unix `pread`、Windows `seek_read`，无共享游标、无全局锁）；不假设核数、页大小、栈大小或 `available_parallelism`。默认 `threads=1` 且不自适应并发/QoS；移动端预算与 SAF/文档选择器 FD 接入由宿主后续提供（可增 `FileSource::from_file` 类入口，S7 不实现）。仅 64 位目标，WASM 不在范围。当前仅 Windows/Linux 有 CI 与门禁；Android/macOS/iOS 仅确认源级可行，均未编译验证或签核，文档不得宣称已支持。
+  - **M2-S7 设计审查定调（2026-12-22，纯文档）**：审查报告见 `docs/M2-S7多线程设计审查与定调报告-v1.md`，设计经修订后**有条件通过，同意进入 S7a**；以下为对前述冻结条目的修订/补强：
+    - **错误优先级分阶段**：解锁/清单/DICTS 前置加载与后置 Merkle→extent/SOLID→`content_hash`→`--expect-root` 保持现有顺序，不承诺全局最小砖号；仅全档校验砖扫描阶段按砖号递增消费、最小砖号优先；`ArchiveReader::stream_file`/按成员提取按 manifest extent 顺序（连续同砖段）消费，预取错误不得越过更早 extent。
+    - **取消与异常**：调度采用 W 槽位状态机，worker 将结果写入自己槽位并短临界区通知，禁止使用可能阻塞发送的结果通道；出错停止派发、关闭队列、等待已派发任务并全部 join 后才能返回。worker panic 须由 `catch_unwind`/Drop guard 标记失败并按确定顺序 fail-closed；使用 `Builder::spawn_scoped` 处理线程创建失败（S7a 前确认错误码，建议 `E_LOCAL_BUDGET`）。`W <= 1` 或解码段数 `<= 1` 必须内联不建 worker。
+    - **内存与锁口径**：无全局锁指无跨调用全局数据锁、无序列化 `read_at`/解码的锁；调度簿记短时锁不覆盖数据路径。`W × reserve` 是砖槽位预留上界而非进程 RSS 上限；共享 DICTS 每槽保守重复计入、实际只分配一次，进程基线/清单/worker 栈/分配器保留不在窗口预算内，证据须分列并记录 `threads_requested`、`effective_slots`、`single_brick_limit_kib`、`window_budget_kib`、RSS/堆峰值及线程栈配置。24 MiB 档、96 MiB 窗口预算下有效槽数最多 4；窗口预算小于单砖预留时退化为 1 槽不代表单砖可低于 `reserve` 运行，移动端宿主后续需另加本地单砖上限/拒绝策略。
+    - **提取与哈希**：S7b 预取调度单位限定为成员内最大连续同砖 extent 段（decode run），全量提取仍先并行校验再按清单顺序单线程落盘，不承诺跨文件预取或单砖成员提取加速；单遍 `content_hash` S7 保持协调线程串行更新，S7c 用默认哈希与 `--no-content-hash` 诊断 A/B 量化串行影响，未来可评估 worker 单砖哈希或 `blake3::hazmat` 子树合并（独立评审，不进 S7 验收）。
+    - **测试与 fuzz**：保留单线程 `fuzz-manifest-multibrick` 10^6 回归；新增槽位/取消/panic/线程创建失败/顺序消费确定性测试、带同步屏障的延迟故障 `BrickSource` 顺序测试与 extent 非砖号顺序夹具；端到端多线程 fuzz 记录受限迭代数，不虚报 10^6 多线程覆盖。线程栈与 worker 创建失败处理在 S7a 实测。
 
 ### E-M2-08 `content_hash` 默认与预算/默认档收口
 
