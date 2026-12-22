@@ -1,7 +1,7 @@
 # Pakt — M2 勘误与实施约定 v0.2
 
 日期：2026-12-22
-状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1；M2-S3 冻结并本地实现五个必选过滤器与帧头过滤链；M2-S4 落地 PaktLZ 0x01 FAST 编码器、CLI `--codec paktlz`/`bench codec` 与 G1 基准证据；M2-S5 落地 DICTS/SOLID、帧 `dict_ref`/原始字典、`--dict auto`/`--isolate`/`--dedupe` 与 `vectors/v3`；M2-S6 落地帧级竞争编码、`content_hash` 默认开启与 `--no-content-hash`、整砖解码内存预算、KDF 默认重标定与 `vectors/v6`）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
+状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1；M2-S3 冻结并本地实现五个必选过滤器与帧头过滤链；M2-S4 落地 PaktLZ 0x01 FAST 编码器、CLI `--codec paktlz`/`bench codec` 与 G1 基准证据；M2-S5 落地 DICTS/SOLID、帧 `dict_ref`/原始字典、`--dict auto`/`--isolate`/`--dedupe` 与 `vectors/v3`；M2-S6 落地帧级竞争编码、`content_hash` 默认开启与 `--no-content-hash`、整砖解码内存预算、KDF 默认重标定与 `vectors/v6`；M2-S7 设计冻结多线程读取与可移植性约束，纯文档）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M2范围冻结-v1.md`、`docs/M1签核记录-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`
 
 ## 0. 变更记录
@@ -13,6 +13,7 @@
 - 2026-12-22 M2-S4：按 E-M2-11 落地 PaktLZ 0x01 FAST 确定性编码器、CLI `pack --codec paktlz` 与 `bench codec`、固定语料 `m2-codec-v1`/7z 基线/G1 原始 JSON 与解码内存探针；随后完成热路径优化复测，最终 G1 PASS（解码 5 次中位 **583.480 MB/s**，体积 **1.072553×7z**）；落实记录、优化与边界见 E-M2-11 末尾。本轮未改 E-M2-02 冻结的 PZL1 位流、`vectors/v0`、`v1`、`v2`、`v4`、`v5` 或依赖。
 - 2026-12-22 M2-S5：按 E-M2-12 落地 DICTS/SOLID 清单节与跨表校验、帧 `codec_params[0]` → `dict_ref`、PaktLZ/ZSTD 原始内容字典、固实组每帧独占一砖、`--dict auto` 阈值/回退、`--isolate` 三禁与 `--dedupe` 冲突、`vectors/v3`（V3.00–V3.02）、独立 `tools/verify_vectors_v3.py` 与 `fuzz-dict-solid`/扩展 `fuzz-paktlz`/`fuzz-manifest-multibrick`。为不改冻结 `vectors/v5`，`FrameHeader::decode_m1` 保持旧严格语义，新增 `decode_m1_with_dict` 供 M2-S5 解析使用。本轮未改 PZL1 位流、`docs/spec-pakt-1.md` 与 `vectors/v0`、`v1`、`v2`、`v4`、`v5`。
 - 2026-12-22 M2-S6：落地 E-M2-04.1 帧级竞争编码（固定元数据下逐字节复现、`META.tier_id=2` 记录策略）与整砖解码内存预算；按 D-M2-09 将 `content_hash` 改为官方编码器默认写出、新增 `--no-content-hash` 显式退出，新增 `vectors/v6`（V6.00 默认写出/V6.01 显式退出）与独立 `tools/verify_vectors_v6.py`；按 D-M2-12 决定调参而非降低目标，将 `bench kdf` desktop 档与 `pack` 默认口令槽统一为 256 MiB/t4/p2，官方 5 次中位 669.161 ms 落入 [500,1000] ms；M0 v0.10b 金标构造器保留 64 MiB/t2/p1 原字节。本轮未改 `docs/spec-pakt-1.md` 与 `vectors/v0`、`v1`、`v2`、`v4`、`v5` 的冻结字节，未改 PZL1 位流。
+- 2026-12-22 M2-S7 设计冻结（纯文档）：新增 `docs/M2-S7多线程设计-v1.md`，扩展 E-M2-07 冻结按砖有序滑窗、运行期 `ReadOptions { threads, max_inflight_mem_kib }`、桌面 CLI 显式多线程 96 MiB 窗口预算、确定性错误顺序与 Windows/Linux/Android/macOS/iOS 可移植性约束；未实现代码、未改规范/向量/依赖，Android/macOS/iOS 仍为未验证目标。
 
 ## 1. 基线与适用范围
 
@@ -271,6 +272,12 @@ M1 最终提交 `33102e3` 已于 2026-12-22 推送，用户确认 GitHub Actions
 - CLI 增加 `--threads <N>`（N≥1）；M2 默认 `1`（显式多线程）；读取只用 `BrickSource::read_at`/既有位置读接口，不使用共享 seek 游标、不引入全局锁。工作队列并发数受内存预算限制（单砖峰值×队列 ≤ 本地配置/声明预算），额外并发 RSS 作为单独指标记录。
 - 同一归档单线程与 N 线程解出内容/校验结果必须逐字节一致；线程数不得改变归档字节、Merkle 校验结果或错误码（错误按确定性顺序返回/聚合）。若顺序不确定，按首次发现错误的砖号/错误码优先级固定并测试。
 - 默认值改动（如 1.0 前启用自动线程数）须记录到勘误/签核并重跑内存与确定性证据。
+- **M2-S7 设计冻结（2026-12-22，纯文档）**：完整设计见 `docs/M2-S7多线程设计-v1.md`；实施必须遵守以下已冻结约束：
+  - **范围与参数**：`--threads <N>` 只接入 `verify`、`list`、`extract`；`pack`/`inspect`/`bench`/`keygen` 不接受该参数；旧 `verify_and_open_source` 与 `verify_archive_source_observed` 在 S7 保持单线程。非法/缺值/重复 `--threads` 报 `E_ARG`；N 表示并发上限，实际槽数可因预算、砖数与上限 64 更小，须在证据 JSON 记 `effective_slots`。
+  - **调度**：任务粒度为完整砖；`std::thread::scope` 生命周期内 worker 共享只读 `BrickSource` 与元数据，调度簿记锁不得覆盖读砖/解封/解码/过滤；使用容量为 `W` 的槽位窗口，槽从派发到按砖号顺序消费释放只承载一个砖任务，禁止“运行队列 + 结果队列”双倍占用。`threads == 1` 不建 worker、内联执行。
+  - **内存**：`max_decoder_mem_kib` 仍是单砖契约并沿用 E-M2-08 预检；调度核心只接受运行期 `ReadOptions { threads, max_inflight_mem_kib }`，不得写死桌面预算。每槽预留 `reserve = effective_mem_limit(sb.max_decoder_mem_kib)`，`W = max(1, min(threads, total_bricks, 64, floor(max_inflight_mem_kib / reserve)))`；M2 CLI 显式多线程桌面默认窗口预算 96 MiB（98,304 KiB，仅本地策略），默认 `threads=1`；后续移动端宿主可传更小预算。并发峰值 RSS/堆与单砖工作集分列。
+  - **确定性**：错误按最小砖号优先，砖内沿用现有顺序；砖循环后的 Merkle → extent/SOLID → `content_hash` → `--expect-root` 顺序不变；`--threads` 不改变归档字节、输出内容、stdout 顺序、退出码或错误码。提取保持清单顺序单线程落盘；单遍 `content_hash` 由协调线程按砖顺序更新，交错布局回退路径 S7 不承诺并行。
+  - **可移植性**：调度只用 Rust `std` 线程/同步原语，不调用平台专属线程或文件 API；文件读取只经 `BrickSource::read_at`（Unix `pread`、Windows `seek_read`，无共享游标、无全局锁）；不假设核数、页大小、栈大小或 `available_parallelism`。默认 `threads=1` 且不自适应并发/QoS；移动端预算与 SAF/文档选择器 FD 接入由宿主后续提供（可增 `FileSource::from_file` 类入口，S7 不实现）。仅 64 位目标，WASM 不在范围。当前仅 Windows/Linux 有 CI 与门禁；Android/macOS/iOS 仅确认源级可行，均未编译验证或签核，文档不得宣称已支持。
 
 ### E-M2-08 `content_hash` 默认与预算/默认档收口
 
