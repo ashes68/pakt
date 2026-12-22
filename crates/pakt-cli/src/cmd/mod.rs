@@ -3,12 +3,14 @@
 pub mod bench;
 pub mod extract;
 pub mod inspect;
+pub mod keygen;
 pub mod list;
 pub mod pack;
 pub mod verify;
 
 use crate::archive::Secret;
 use crate::error::CliError;
+use pakt_crypto::identity::{decode_public_key_bech32, Identity, PUBLIC_KEY_LEN};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -17,6 +19,8 @@ use zeroize::Zeroizing;
 pub(crate) enum ParsedSecret {
     Plaintext,
     Password(Zeroizing<String>),
+    Identity(Box<Identity>),
+    RecipientPublicKeys(Vec<[u8; PUBLIC_KEY_LEN]>),
 }
 
 impl ParsedSecret {
@@ -24,23 +28,45 @@ impl ParsedSecret {
         match self {
             Self::Plaintext => Secret::Plaintext,
             Self::Password(pw) => Secret::Password(pw.as_str()),
+            Self::Identity(identity) => Secret::Identity(identity.as_ref()),
+            Self::RecipientPublicKeys(recipients) => {
+                Secret::RecipientPublicKeys(recipients.as_slice())
+            }
         }
     }
 }
 
 /// Resolve exactly one secret source: `--plaintext`, `-p/--password`,
-/// `--password-file`, or `PAKT_PASSWORD` when no flag was supplied.
+/// `--password-file`, `--identity FILE`, `--recipient BE CH32...`, or
+/// `PAKT_PASSWORD` when no flag was supplied.
 pub(crate) fn resolve_secret(
     plaintext: bool,
     password: Option<String>,
     password_file: Option<String>,
+    identity_file: Option<String>,
+    recipients: &[String],
 ) -> Result<ParsedSecret, CliError> {
-    let count =
-        u8::from(plaintext) + u8::from(password.is_some()) + u8::from(password_file.is_some());
+    let count = u8::from(plaintext)
+        + u8::from(password.is_some())
+        + u8::from(password_file.is_some())
+        + u8::from(identity_file.is_some())
+        + u8::from(!recipients.is_empty());
     if count > 1 {
         return Err(CliError::arg(
-            "choose exactly one of --plaintext, -p/--password, --password-file",
+            "choose exactly one of --plaintext, -p/--password, --password-file, --identity, --recipient",
         ));
+    }
+    if !recipients.is_empty() {
+        let mut keys = Vec::with_capacity(recipients.len());
+        for text in recipients {
+            keys.push(decode_public_key_bech32(text)?);
+        }
+        return Ok(ParsedSecret::RecipientPublicKeys(keys));
+    }
+    if let Some(path) = identity_file {
+        return Ok(ParsedSecret::Identity(Box::new(read_identity_file(
+            Path::new(&path),
+        )?)));
     }
     if count == 0 {
         match env::var("PAKT_PASSWORD") {
@@ -52,7 +78,7 @@ pub(crate) fn resolve_secret(
             }
             Err(env::VarError::NotPresent) => {
                 return Err(CliError::arg(
-                    "password mode required: use --plaintext, -p PASS, --password-file F, or PAKT_PASSWORD",
+                    "secret required: use --plaintext, -p PASS, --password-file F, --identity KEYFILE, --recipient pakt1..., or PAKT_PASSWORD",
                 ));
             }
             Err(env::VarError::NotUnicode(_)) => {
@@ -74,6 +100,18 @@ pub(crate) fn resolve_secret(
         return Err(CliError::arg("password must not be empty"));
     }
     Ok(ParsedSecret::Password(Zeroizing::new(password)))
+}
+
+fn read_identity_file(path: &Path) -> Result<Identity, CliError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| CliError::io("stat identity file", e))?;
+    if meta.file_type().is_symlink() {
+        return Err(CliError::arg("identity file must not be a symlink"));
+    }
+    if !meta.is_file() {
+        return Err(CliError::arg("identity path is not a regular file"));
+    }
+    let bytes = fs::read(path).map_err(|e| CliError::io("read identity file", e))?;
+    Ok(Identity::from_file_bytes(&bytes)?)
 }
 
 fn read_password_file(path: &Path) -> Result<String, CliError> {

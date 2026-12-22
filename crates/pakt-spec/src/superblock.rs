@@ -141,7 +141,7 @@ impl Superblock {
             if self.fec_table_len != 0 {
                 return Err(format_err("fec_table_len must be 0 without FEC"));
             }
-        } else if self.fec_table_len < 64 || self.fec_table_len % 64 != 0 {
+        } else if self.fec_table_len < 64 || !self.fec_table_len.is_multiple_of(64) {
             return Err(format_err(
                 "fec_table_len must be a non-zero multiple of 64",
             ));

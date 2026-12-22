@@ -278,7 +278,7 @@ pub fn validate_generation_chain<S: BrickSource + ?Sized>(
 /// `pad_unit`.
 pub fn decode_single_frame_raw(opened: &[u8], sb: &Superblock) -> Result<Vec<u8>, PaktError> {
     let pad = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
-    if pad == 0 || opened.len() % pad != 0 {
+    if pad == 0 || !opened.len().is_multiple_of(pad) {
         return Err(err(
             ErrorCode::RawLen,
             "brick plaintext length is not pad_unit aligned",
@@ -333,7 +333,7 @@ pub struct ParsedBrick {
 /// padding is zero and shorter than `pad_unit`; at least one frame is required.
 pub fn parse_brick_frames(opened: &[u8], sb: &Superblock) -> Result<ParsedBrick, PaktError> {
     let pad = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
-    if pad == 0 || opened.len() % pad != 0 {
+    if pad == 0 || !opened.len().is_multiple_of(pad) {
         return Err(err(
             ErrorCode::RawLen,
             "brick plaintext length is not pad_unit aligned",

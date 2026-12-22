@@ -17,13 +17,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str =
-    "usage: pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F)";
+    "usage: pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F | --identity KEYFILE)";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut directory: Option<String> = None;
     let mut plaintext = false;
     let mut password: Option<String> = None;
     let mut password_file: Option<String> = None;
+    let mut identity: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
@@ -59,6 +60,13 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::arg("missing value for --password-file"))?;
                 set_once(&mut password_file, value.clone(), "--password-file")?;
             }
+            "--identity" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --identity"))?;
+                set_once(&mut identity, value.clone(), "--identity")?;
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::arg(format!("unknown option {other}")));
             }
@@ -70,7 +78,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         return Err(CliError::arg(USAGE));
     }
     let directory = directory.ok_or_else(|| CliError::arg("missing -C/--directory"))?;
-    let secret = resolve_secret(plaintext, password, password_file)?;
+    let secret = resolve_secret(plaintext, password, password_file, identity, &[])?;
     let archive_path = Path::new(&positionals[0]);
     let requested_members = &positionals[1..];
 

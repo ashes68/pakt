@@ -34,7 +34,7 @@ fn main() {
                 }
             }
 
-            for chunk in input.chunks_exact(16).take(16) {
+            for chunk in input.as_chunks::<16>().0.iter().take(16) {
                 if let Ok(entry) = DirectoryEntry::decode(chunk) {
                     let mut encoded = [0u8; 16];
                     let _ = entry.encode(&mut encoded);

@@ -7,12 +7,13 @@ use crate::stream::{open_archive_source, verify_archive_source_full};
 use std::path::Path;
 
 const USAGE: &str =
-    "usage: pakt verify ARCHIVE (--plaintext | -p PASS | --password-file F) [--expect-root HEX]";
+    "usage: pakt verify ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--expect-root HEX]";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut plaintext = false;
     let mut password: Option<String> = None;
     let mut password_file: Option<String> = None;
+    let mut identity: Option<String> = None;
     let mut expect_root: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0usize;
@@ -42,6 +43,13 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::arg("missing value for --password-file"))?;
                 set_once(&mut password_file, value.clone(), "--password-file")?;
             }
+            "--identity" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --identity"))?;
+                set_once(&mut identity, value.clone(), "--identity")?;
+            }
             "--expect-root" => {
                 i += 1;
                 let value = args
@@ -66,7 +74,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         ),
         None => None,
     };
-    let secret = resolve_secret(plaintext, password, password_file)?;
+    let secret = resolve_secret(plaintext, password, password_file, identity, &[])?;
     let source = open_archive_source(Path::new(&positionals[0]))?;
     let verified = verify_archive_source_full(&source, source.len(), secret.as_secret(), expected)?;
     println!("OK");

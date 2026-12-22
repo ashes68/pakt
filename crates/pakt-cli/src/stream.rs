@@ -8,8 +8,8 @@
 //! (M1-E10 in `docs/Pakt-M1-勘误-v0.1.md`).
 
 use crate::archive::{
-    build_m1_brick_plaintext, encode_m1_frame, padded_len, secret_material, InspectInfo,
-    M1PackOptions, Secret, M1_GENERATOR, M1_MAX_DECODER_MEM_KIB,
+    build_m1_brick_plaintext, encode_m1_frame, padded_len, secret_material, unlock_slots,
+    InspectInfo, M1PackOptions, Secret, SecretMaterial, M1_GENERATOR, M1_MAX_DECODER_MEM_KIB,
 };
 use crate::codec::M1Codec;
 use crate::layout::{
@@ -20,15 +20,13 @@ use crate::source::{BrickSource, FileSource};
 use pakt_crypto::brick::{open_brick, seal_brick};
 use pakt_crypto::derive;
 use pakt_crypto::hash::{blake3_hash, sb_mac, KeyedHasher};
-use pakt_crypto::keyslot::{unwrap_slot, SlotSecret};
 use pakt_crypto::merkle::{leaf_hash, merkle_root};
 use pakt_spec::consts::{
-    SlotKind, BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, FORMAT_VERSION, KEYSLOT_FIXED_LEN,
-    MAX_BRICK_STORED, SUITE_ID_XCHACHA20_POLY1305, SUPERBLOCK_LEN, SUPERBLOCK_TAIL_LEN,
+    BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, FORMAT_VERSION, KEYSLOT_FIXED_LEN, MAX_BRICK_STORED,
+    SUITE_ID_XCHACHA20_POLY1305, SUPERBLOCK_LEN, SUPERBLOCK_TAIL_LEN,
 };
 use pakt_spec::directory::DirectoryEntry;
 use pakt_spec::error::{ErrorCode, PaktError};
-use pakt_spec::keyslot::KeySlot;
 use pakt_spec::manifest::{decode_manifest, encode_manifest_min, Extent, FileEntry, Meta};
 use pakt_spec::name_policy::{validate_tree_paths, NAME_POLICY_PORTABLE};
 use pakt_spec::superblock::{
@@ -132,7 +130,8 @@ pub struct M1StreamingArchive<W: Write> {
     created_ns: i64,
     archive_uuid: [u8; 16],
     dek: Zeroizing<[u8; 32]>,
-    slot: Vec<u8>,
+    slots: Vec<u8>,
+    key_slot_count: u16,
     sb_flags: u32,
     pad: usize,
     max_raw: usize,
@@ -196,8 +195,12 @@ impl<W: Write> M1StreamingArchive<W> {
         let max_brick_plain = usize::try_from(MAX_BRICK_STORED - 16)
             .map_err(|_| format_err("brick size cap overflow"))?;
         let zero_dek = Zeroizing::new([0u8; 32]);
-        let (dek_ref, sb_flags, slot) =
-            secret_material(meta.secret, meta.dek, &meta.salt, &zero_dek)?;
+        let SecretMaterial {
+            dek: dek_ref,
+            sb_flags,
+            slots,
+            key_slot_count,
+        } = secret_material(&meta.secret, meta.dek, &meta.salt, &zero_dek)?;
         Ok(Self {
             writer,
             options: *options,
@@ -205,7 +208,8 @@ impl<W: Write> M1StreamingArchive<W> {
             created_ns: meta.created_ns,
             archive_uuid: meta.uuid,
             dek: Zeroizing::new(*dek_ref),
-            slot,
+            slots,
+            key_slot_count,
             sb_flags,
             pad,
             max_raw,
@@ -484,7 +488,7 @@ impl<W: Write> M1StreamingArchive<W> {
             .checked_add(brick_dir.len() as u64)
             .ok_or_else(|| format_err("key slots offset overflow"))?;
         let superblock_offset = key_slots_offset
-            .checked_add(self.slot.len() as u64)
+            .checked_add(self.slots.len() as u64)
             .ok_or_else(|| format_err("superblock offset overflow"))?;
         let mirror_offset = superblock_offset
             .checked_add(SUPERBLOCK_LEN as u64)
@@ -494,7 +498,7 @@ impl<W: Write> M1StreamingArchive<W> {
             .ok_or_else(|| format_err("archive length overflow"))?;
         let merkle = merkle_root(&self.leaves)?;
         let brick_dir_hash = blake3_hash(&brick_dir);
-        let key_slots_hash = blake3_hash(&self.slot);
+        let key_slots_hash = blake3_hash(&self.slots);
         let sb_base = Superblock {
             format_version: FORMAT_VERSION,
             suite_id: SUITE_ID_XCHACHA20_POLY1305,
@@ -508,7 +512,7 @@ impl<W: Write> M1StreamingArchive<W> {
             merkle_root: merkle,
             brick_dir_offset,
             key_slots_offset,
-            key_slot_count: 1,
+            key_slot_count: self.key_slot_count,
             max_decoder_mem_kib: self.options.max_decoder_mem_kib,
             max_frame_raw: self.options.max_frame_raw,
             fec_table_offset: 0,
@@ -526,9 +530,11 @@ impl<W: Write> M1StreamingArchive<W> {
         let mut sb = sb_base;
         sb.sb_mac = mac;
         let sb_bytes = sb.to_bytes()?;
-        sb.validate_offsets(file_len, self.slot.len() as u64)?;
+        sb.validate_offsets(file_len, self.slots.len() as u64)?;
         self.writer.write_all(&brick_dir).map_err(StreamError::Io)?;
-        self.writer.write_all(&self.slot).map_err(StreamError::Io)?;
+        self.writer
+            .write_all(&self.slots)
+            .map_err(StreamError::Io)?;
         self.writer.write_all(&sb_bytes).map_err(StreamError::Io)?;
         self.writer.write_all(&sb_bytes).map_err(StreamError::Io)?;
         self.writer.flush().map_err(StreamError::Io)?;
@@ -596,36 +602,13 @@ fn unlock_source<S: BrickSource + ?Sized>(
     }
     let slot_region_len_u64 = superblock_offset - sb.key_slots_offset;
     sb.validate_offsets(file_len, slot_region_len_u64)?;
-    if sb.key_slot_count != 1 {
-        return Err(format_err("CLI requires exactly one key slot"));
-    }
     let slot_region_len = to_usize(slot_region_len_u64, "key slot region overflow")?;
     let mut slot_region = vec![0u8; slot_region_len];
     source.read_at(sb.key_slots_offset, &mut slot_region)?;
     if slot_region.len() < KEYSLOT_FIXED_LEN {
         return Err(err(ErrorCode::Truncated, "key slot region truncated"));
     }
-    let (slot, slot_used) = KeySlot::decode(&slot_region)?;
-    if slot_used != slot_region.len() {
-        return Err(format_err("key slot region has trailing bytes"));
-    }
-    let dek: Zeroizing<[u8; 32]> = match (secret, slot.slot_kind) {
-        (Secret::Plaintext, SlotKind::Plain) => {
-            Zeroizing::new(unwrap_slot(&slot, SlotSecret::Plain)?)
-        }
-        (Secret::Password(pw), SlotKind::Password) => {
-            if pw.is_empty() {
-                return Err(err(ErrorCode::Arg, "password must not be empty"));
-            }
-            Zeroizing::new(unwrap_slot(&slot, SlotSecret::Password(pw))?)
-        }
-        _ => {
-            return Err(err(
-                ErrorCode::UnlockFailed,
-                "key slot kind does not match supplied secret",
-            ));
-        }
-    };
+    let (dek, plain_only) = unlock_slots(&slot_region, sb.key_slot_count, &secret)?;
     let computed_mac = sb_mac(&dek, &sb_bytes[..240])?;
     if computed_mac != sb.sb_mac {
         return Err(err(ErrorCode::SbMac, "superblock sb_mac mismatch"));
@@ -663,7 +646,7 @@ fn unlock_source<S: BrickSource + ?Sized>(
         ));
     }
     let plain_flag = sb.flags & SB_FLAG_PLAINTEXT != 0;
-    if plain_flag != (slot.slot_kind == SlotKind::Plain) {
+    if plain_flag != plain_only {
         return Err(format_err("plaintext flag and key slot kind disagree"));
     }
     let directory = validate_static_directory(&sb, file_len, &brick_dir)?;

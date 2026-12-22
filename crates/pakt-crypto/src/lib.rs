@@ -10,6 +10,7 @@ pub mod aead;
 pub mod brick;
 pub mod derive;
 pub mod hash;
+pub mod identity;
 pub mod kdf;
 pub mod keyslot;
 pub mod merkle;

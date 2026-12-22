@@ -5,12 +5,14 @@ use crate::error::CliError;
 use crate::stream::{open_archive_source, verify_archive_source_full};
 use std::path::Path;
 
-const USAGE: &str = "usage: pakt list ARCHIVE (--plaintext | -p PASS | --password-file F)";
+const USAGE: &str =
+    "usage: pakt list ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE)";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut plaintext = false;
     let mut password: Option<String> = None;
     let mut password_file: Option<String> = None;
+    let mut identity: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
@@ -39,6 +41,13 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::arg("missing value for --password-file"))?;
                 set_once(&mut password_file, value.clone(), "--password-file")?;
             }
+            "--identity" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --identity"))?;
+                set_once(&mut identity, value.clone(), "--identity")?;
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::arg(format!("unknown option {other}")));
             }
@@ -49,7 +58,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     if positionals.len() != 1 {
         return Err(CliError::arg(USAGE));
     }
-    let secret = resolve_secret(plaintext, password, password_file)?;
+    let secret = resolve_secret(plaintext, password, password_file, identity, &[])?;
     let source = open_archive_source(Path::new(&positionals[0]))?;
     let verified = verify_archive_source_full(&source, source.len(), secret.as_secret(), None)?;
     for entry in &verified.entries {

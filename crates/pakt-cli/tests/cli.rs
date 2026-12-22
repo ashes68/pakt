@@ -1217,3 +1217,197 @@ fn cli_bench_kdf_json_contract_and_duplicate_tier() {
         stderr(&out)
     );
 }
+
+#[test]
+fn cli_keygen_recipient_pack_verify_extract_and_wrong_key() {
+    let dir = TestDir::new("recipient");
+    let key1 = dir.path().join("recipient1.key");
+    let pub1 = dir.path().join("recipient1.pub");
+    let key2 = dir.path().join("recipient2.key");
+    let pub2 = dir.path().join("recipient2.pub");
+    let key1_s = key1.to_str().unwrap();
+    let pub1_s = pub1.to_str().unwrap();
+    let key2_s = key2.to_str().unwrap();
+    let pub2_s = pub2.to_str().unwrap();
+
+    let out = run(
+        &["keygen", "--secret-out", key1_s, "--public-out", pub1_s],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let secret_bytes = fs::read(&key1).unwrap();
+    assert_eq!(secret_bytes.len(), 2448);
+    assert_eq!(&secret_bytes[..8], b"PAKTKEY1");
+    let public1 = stdout(&out).trim().to_string();
+    assert_eq!(public1.len(), 1957, "{public1}");
+    assert!(public1.starts_with("pakt1"));
+    assert_eq!(fs::read_to_string(&pub1).unwrap(), format!("{public1}\n"));
+
+    let out = run(
+        &["keygen", "--secret-out", key2_s, "--public-out", pub2_s],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let public2 = stdout(&out).trim().to_string();
+    assert_ne!(public1, public2);
+    assert_eq!(fs::read_to_string(&pub2).unwrap(), format!("{public2}\n"));
+
+    // Existing secret output must not be overwritten.
+    let out = run(
+        &["keygen", "--secret-out", key1_s, "--public-out", pub1_s],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("already exists"), "{}", stderr(&out));
+    assert_eq!(fs::read(&key1).unwrap(), secret_bytes);
+
+    let input = dir.path().join("hello.txt");
+    fs::write(&input, b"recipient hello").unwrap();
+    let input_s = input.to_str().unwrap();
+    let archive = dir.path().join("rec.pakt");
+    let archive_s = archive.to_str().unwrap();
+
+    // Tampered bech32 checksum must fail with E_ARG before writing output.
+    let mut bad = public1.clone().into_bytes();
+    let last = bad.len() - 1;
+    bad[last] = if bad[last] == b'q' { b'p' } else { b'q' };
+    let bad = String::from_utf8(bad).unwrap();
+    let out = run(
+        &["pack", "-o", archive_s, "--recipient", &bad, input_s],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("E_ARG"), "{}", stderr(&out));
+    assert!(!archive.exists());
+
+    let out = run(
+        &["pack", "-o", archive_s, "--recipient", &public1, input_s],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let out = run(&["inspect", archive_s, "--all-fields"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("key_slot_count: 1"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&out).contains("flags: 0x0"), "{}", stdout(&out));
+
+    let out = run(&["verify", archive_s, "--identity", key1_s], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("OK"));
+
+    let out = run(&["list", archive_s, "--identity", key1_s], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("f 15 hello.txt"), "{}", stdout(&out));
+
+    let out_dir = dir.path().join("out");
+    let out = run(
+        &[
+            "extract",
+            archive_s,
+            "-C",
+            out_dir.to_str().unwrap(),
+            "--identity",
+            key1_s,
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        fs::read(out_dir.join("hello.txt")).unwrap(),
+        b"recipient hello"
+    );
+
+    let out = run(&["verify", archive_s, "--identity", key2_s], &[]);
+    assert_eq!(out.status.code(), Some(9), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("E_UNLOCK_FAILED"), "{}", stderr(&out));
+    let out = run(&["verify", archive_s, "-p", "pakt-test-password"], &[]);
+    assert_eq!(out.status.code(), Some(9), "stderr: {}", stderr(&out));
+
+    // Argument exclusivity for recipient and password/plaintext modes.
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive_s,
+            "--recipient",
+            &public1,
+            "--plaintext",
+            input_s,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+
+    // Multiple recipients produce multiple slots; either identity unlocks.
+    let multi = dir.path().join("multi.pakt");
+    let multi_s = multi.to_str().unwrap();
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            multi_s,
+            "--recipient",
+            &public1,
+            "--recipient",
+            &public2,
+            input_s,
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = run(&["inspect", multi_s, "--all-fields"], &[]);
+    assert!(
+        stdout(&out).contains("key_slot_count: 2"),
+        "{}",
+        stdout(&out)
+    );
+    for key in [key1_s, key2_s] {
+        let out = run(&["verify", multi_s, "--identity", key], &[]);
+        assert!(out.status.success(), "key {key} stderr: {}", stderr(&out));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_keygen_posix_permissions_and_symlink_refusal() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = TestDir::new("keygen-perm");
+    let key = dir.path().join("recipient.key");
+    let out = run(&["keygen", "--secret-out", key.to_str().unwrap()], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let mode = fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "secret key mode {mode:o}");
+    assert_eq!(fs::metadata(&key).unwrap().len(), 2448);
+
+    let target = dir.path().join("target");
+    let link = dir.path().join("link.key");
+    symlink(&target, &link).unwrap();
+    let out = run(&["keygen", "--secret-out", link.to_str().unwrap()], &[]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("symlink"), "{}", stderr(&out));
+    assert!(!target.exists());
+
+    let pub_target = dir.path().join("pubtarget");
+    let pub_link = dir.path().join("pub.link");
+    symlink(&pub_target, &pub_link).unwrap();
+    let key2 = dir.path().join("recipient2.key");
+    let out = run(
+        &[
+            "keygen",
+            "--secret-out",
+            key2.to_str().unwrap(),
+            "--public-out",
+            pub_link.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("symlink"), "{}", stderr(&out));
+    assert!(!pub_target.exists());
+    assert!(!key2.exists());
+}

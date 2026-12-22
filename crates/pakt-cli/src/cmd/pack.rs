@@ -17,7 +17,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F) [--loose-names] [--codec <store|zstd|xz>] INPUT...\nnote: --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --codec defaults to store";
+const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--loose-names] [--codec <store|zstd|xz>] INPUT...\nnote: --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --codec defaults to store";
 const MAX_ARCHIVE_PATH_LEN: usize = 4096;
 const MAX_WALK_DEPTH: usize = 256;
 const STREAM_READ_BUF: usize = 1024 * 1024;
@@ -38,6 +38,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut codec: Option<M1Codec> = None;
     let mut password: Option<String> = None;
     let mut password_file: Option<String> = None;
+    let mut recipients: Vec<String> = Vec::new();
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
@@ -91,6 +92,13 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::arg("missing value for --password-file"))?;
                 set_once(&mut password_file, value.clone(), "--password-file")?;
             }
+            "--recipient" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --recipient"))?;
+                recipients.push(value.clone());
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::arg(format!("unknown option {other}")));
             }
@@ -102,7 +110,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         return Err(CliError::arg(USAGE));
     }
     let output = output.ok_or_else(|| CliError::arg("missing -o/--output"))?;
-    let secret = resolve_secret(plaintext, password, password_file)?;
+    let secret = resolve_secret(plaintext, password, password_file, None, &recipients)?;
     let name_policy = if loose_names {
         NAME_POLICY_LOOSE
     } else {
@@ -130,7 +138,14 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     let salt = random_bytes::<32>()?;
     let dek = match secret.as_secret() {
         Secret::Plaintext => Zeroizing::new([0u8; 32]),
-        Secret::Password(_) => Zeroizing::new(random_bytes::<32>()?),
+        Secret::Password(_) | Secret::RecipientPublicKeys(_) => {
+            Zeroizing::new(random_bytes::<32>()?)
+        }
+        Secret::Identity(_) => {
+            return Err(CliError::arg(
+                "recipient identity can only unlock an existing archive",
+            ));
+        }
     };
     let options = M1PackOptions {
         name_policy,

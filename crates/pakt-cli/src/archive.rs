@@ -14,8 +14,10 @@ use crate::source::{BrickSource, MemorySource};
 use pakt_crypto::brick::{open_brick, seal_brick, SealedBrick};
 use pakt_crypto::derive;
 use pakt_crypto::hash::{blake3_hash, keyed_hash, sb_mac};
+use pakt_crypto::identity::PUBLIC_KEY_LEN;
 use pakt_crypto::keyslot::{
-    unwrap_slot, wrap_password_slot, wrap_plain_slot, Argon2Params, SlotSecret,
+    unwrap_recipient_slot, unwrap_slot, wrap_password_slot, wrap_plain_slot, wrap_recipient_slot,
+    Argon2Params, SlotSecret, RECIPIENT_SLOT_LABEL,
 };
 use pakt_crypto::merkle::{leaf_hash, merkle_root};
 use pakt_spec::consts::SlotKind;
@@ -46,10 +48,12 @@ const ARGON2_M_KIB: u32 = 65_536;
 const ARGON2_T: u32 = 2;
 const ARGON2_P: u8 = 1;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub enum Secret<'a> {
     Plaintext,
     Password(&'a str),
+    RecipientPublicKeys(&'a [[u8; PUBLIC_KEY_LEN]]),
+    Identity(&'a pakt_crypto::identity::Identity),
 }
 
 pub struct PackInput<'a> {
@@ -234,7 +238,7 @@ pub fn build_archive(input: &PackInput<'_>) -> Result<Vec<u8>, PaktError> {
     if input.data.len() > M0_MAX_FILE_LEN {
         return Err(err(ErrorCode::Quota, "input exceeds M0 8 MiB file limit"));
     }
-    if let Secret::Password(pw) = input.secret {
+    if let Secret::Password(pw) = &input.secret {
         if pw.is_empty() {
             return Err(err(ErrorCode::Arg, "password must not be empty"));
         }
@@ -250,14 +254,26 @@ pub fn build_archive(input: &PackInput<'_>) -> Result<Vec<u8>, PaktError> {
     build_archive_with_frames(input, &frames)
 }
 
+pub(crate) struct SecretMaterial<'a> {
+    pub(crate) dek: &'a [u8; 32],
+    pub(crate) sb_flags: u32,
+    pub(crate) slots: Vec<u8>,
+    pub(crate) key_slot_count: u16,
+}
+
 pub(crate) fn secret_material<'a>(
-    secret: Secret<'_>,
+    secret: &Secret<'_>,
     dek: &'a [u8; 32],
     salt: &[u8; 32],
     zero_dek: &'a [u8; 32],
-) -> Result<(&'a [u8; 32], u32, Vec<u8>), PaktError> {
+) -> Result<SecretMaterial<'a>, PaktError> {
     match secret {
-        Secret::Plaintext => Ok((zero_dek, SB_FLAG_PLAINTEXT, wrap_plain_slot("plain")?)),
+        Secret::Plaintext => Ok(SecretMaterial {
+            dek: zero_dek,
+            sb_flags: SB_FLAG_PLAINTEXT,
+            slots: wrap_plain_slot("plain")?,
+            key_slot_count: 1,
+        }),
         Secret::Password(pw) => {
             if pw.is_empty() {
                 return Err(err(ErrorCode::Arg, "password must not be empty"));
@@ -273,9 +289,127 @@ pub(crate) fn secret_material<'a>(
                     p: ARGON2_P,
                 },
             )?;
-            Ok((dek, 0, slot))
+            Ok(SecretMaterial {
+                dek,
+                sb_flags: 0,
+                slots: slot,
+                key_slot_count: 1,
+            })
         }
+        Secret::RecipientPublicKeys(recipients) => {
+            if recipients.is_empty() {
+                return Err(err(ErrorCode::Arg, "at least one recipient is required"));
+            }
+            let count = u16::try_from(recipients.len())
+                .map_err(|_| err(ErrorCode::Arg, "too many recipients (max 65535)"))?;
+            let mut slots = Vec::new();
+            for recipient in *recipients {
+                let slot = wrap_recipient_slot(dek, recipient, RECIPIENT_SLOT_LABEL)?;
+                slots.extend_from_slice(&slot);
+            }
+            Ok(SecretMaterial {
+                dek,
+                sb_flags: 0,
+                slots,
+                key_slot_count: count,
+            })
+        }
+        Secret::Identity(_) => Err(err(
+            ErrorCode::Arg,
+            "recipient identity can only unlock an existing archive",
+        )),
     }
+}
+
+/// Parse a complete key slot region and unlock the DEK with the supplied
+/// secret. Multiple recipient slots are tried in order; failure to match any
+/// usable slot maps to `E_UNLOCK_FAILED` without distinguishing slot kinds.
+/// Returns `(dek, plain_only_slot)` for the superblock plaintext flag check.
+pub(crate) fn unlock_slots(
+    slot_region: &[u8],
+    key_slot_count: u16,
+    secret: &Secret<'_>,
+) -> Result<(Zeroizing<[u8; 32]>, bool), PaktError> {
+    if key_slot_count == 0 {
+        return Err(format_err("key_slot_count must be at least 1"));
+    }
+    let count = usize::from(key_slot_count);
+    let mut ranges = Vec::with_capacity(count);
+    let mut offset = 0usize;
+    let mut plain_count = 0usize;
+    for _ in 0..count {
+        if offset >= slot_region.len() {
+            return Err(err(ErrorCode::Truncated, "key slot region truncated"));
+        }
+        let (slot, used) = KeySlot::decode(&slot_region[offset..])?;
+        if used == 0 {
+            return Err(format_err("empty key slot record"));
+        }
+        if slot.slot_kind == SlotKind::Plain {
+            plain_count += 1;
+            if key_slot_count != 1 {
+                return Err(format_err("plaintext key slot must be the sole key slot"));
+            }
+        }
+        ranges.push((offset, used));
+        offset += used;
+    }
+    if offset != slot_region.len() {
+        return Err(format_err("key slot region has trailing bytes"));
+    }
+    let plain_only = key_slot_count == 1 && plain_count == 1;
+    let unlock_failed = || err(ErrorCode::UnlockFailed, "keyslot unlock failed");
+
+    let mut dek: Option<Zeroizing<[u8; 32]>> = None;
+    match secret {
+        Secret::Plaintext => {
+            if plain_only {
+                let (slot, _) = KeySlot::decode(slot_region)?;
+                dek = Some(Zeroizing::new(unwrap_slot(&slot, SlotSecret::Plain)?));
+            }
+        }
+        Secret::Password(pw) => {
+            if pw.is_empty() {
+                return Err(err(ErrorCode::Arg, "password must not be empty"));
+            }
+            for &(start, len) in &ranges {
+                let (slot, _) = KeySlot::decode(&slot_region[start..start + len])?;
+                if slot.slot_kind != SlotKind::Password {
+                    continue;
+                }
+                match unwrap_slot(&slot, SlotSecret::Password(pw)) {
+                    Ok(found) => {
+                        dek = Some(Zeroizing::new(found));
+                        break;
+                    }
+                    Err(e) if e.code == ErrorCode::UnlockFailed => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Secret::Identity(identity) => {
+            for &(start, len) in &ranges {
+                let (slot, _) = KeySlot::decode(&slot_region[start..start + len])?;
+                if slot.slot_kind != SlotKind::Recipient {
+                    continue;
+                }
+                match unwrap_recipient_slot(&slot, identity) {
+                    Ok(found) => {
+                        dek = Some(Zeroizing::new(found));
+                        break;
+                    }
+                    Err(e) if e.code == ErrorCode::UnlockFailed => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Secret::RecipientPublicKeys(_) => {}
+    }
+    let dek = dek.ok_or_else(unlock_failed)?;
+    if plain_only != matches!(secret, Secret::Plaintext) {
+        return Err(unlock_failed());
+    }
+    Ok((dek, plain_only))
 }
 
 fn build_archive_with_frames(
@@ -287,8 +421,12 @@ fn build_archive_with_frames(
     }
     let manifest_brick = (frames.len() - 1) as u64;
     let zero_dek = Zeroizing::new([0u8; 32]);
-    let (dek_ref, sb_flags, slot) =
-        secret_material(input.secret, input.dek, &input.salt, &zero_dek)?;
+    let SecretMaterial {
+        dek: dek_ref,
+        sb_flags,
+        slots,
+        key_slot_count,
+    } = secret_material(&input.secret, input.dek, &input.salt, &zero_dek)?;
 
     let mut sealed = Vec::with_capacity(frames.len());
     for (idx, frame) in frames.iter().enumerate() {
@@ -303,7 +441,8 @@ fn build_archive_with_frames(
         M0_MAX_DECODER_MEM_KIB,
         M0_MAX_FRAME_RAW,
         sb_flags,
-        &slot,
+        &slots,
+        key_slot_count,
         dek_ref,
     )
 }
@@ -317,7 +456,8 @@ fn finalize_archive(
     max_decoder_mem_kib: u32,
     max_frame_raw: u32,
     sb_flags: u32,
-    slot: &[u8],
+    slots: &[u8],
+    key_slot_count: u16,
     dek_ref: &[u8; 32],
 ) -> Result<Vec<u8>, PaktError> {
     if sealed.is_empty() {
@@ -356,7 +496,7 @@ fn finalize_archive(
         .checked_add(brick_dir.len() as u64)
         .ok_or_else(|| format_err("key slots offset overflow"))?;
     let superblock_offset = key_slots_offset
-        .checked_add(slot.len() as u64)
+        .checked_add(slots.len() as u64)
         .ok_or_else(|| format_err("superblock offset overflow"))?;
     let mirror_offset = superblock_offset
         .checked_add(SUPERBLOCK_LEN as u64)
@@ -371,7 +511,7 @@ fn finalize_archive(
     }
     let merkle = merkle_root(&leaves)?;
     let brick_dir_hash = blake3_hash(&brick_dir);
-    let key_slots_hash = blake3_hash(slot);
+    let key_slots_hash = blake3_hash(slots);
 
     let sb_base = Superblock {
         format_version: FORMAT_VERSION,
@@ -386,7 +526,7 @@ fn finalize_archive(
         merkle_root: merkle,
         brick_dir_offset,
         key_slots_offset,
-        key_slot_count: 1,
+        key_slot_count,
         max_decoder_mem_kib,
         max_frame_raw,
         fec_table_offset: 0,
@@ -407,7 +547,7 @@ fn finalize_archive(
     if base_bytes[..240] != sb_bytes[..240] {
         return Err(format_err("sb_mac changed covered superblock prefix"));
     }
-    sb.validate_offsets(file_len, slot.len() as u64)?;
+    sb.validate_offsets(file_len, slots.len() as u64)?;
 
     let total_len = usize::try_from(file_len).map_err(|_| format_err("archive too large"))?;
     let mut archive = Vec::with_capacity(total_len);
@@ -428,7 +568,7 @@ fn finalize_archive(
         return Err(format_err("brick region length mismatch"));
     }
     archive.extend_from_slice(&brick_dir);
-    archive.extend_from_slice(slot);
+    archive.extend_from_slice(slots);
     archive.extend_from_slice(&sb_bytes);
     archive.extend_from_slice(&sb_bytes);
     if archive.len() != total_len {
@@ -727,8 +867,12 @@ pub fn build_m1_archive_with_options(
     }
 
     let zero_dek = Zeroizing::new([0u8; 32]);
-    let (dek_ref, sb_flags, slot) =
-        secret_material(input.secret, input.dek, &input.salt, &zero_dek)?;
+    let SecretMaterial {
+        dek: dek_ref,
+        sb_flags,
+        slots,
+        key_slot_count,
+    } = secret_material(&input.secret, input.dek, &input.salt, &zero_dek)?;
     let mut sealed = Vec::with_capacity(brick_plaintexts.len());
     for (idx, plaintext) in brick_plaintexts.iter().enumerate() {
         let index = u64::try_from(idx).map_err(|_| format_err("brick index overflow"))?;
@@ -742,7 +886,8 @@ pub fn build_m1_archive_with_options(
         options.max_decoder_mem_kib,
         options.max_frame_raw,
         sb_flags,
-        &slot,
+        &slots,
+        key_slot_count,
         dek_ref,
     )
 }
@@ -819,37 +964,13 @@ pub fn verify_and_open_source<S: BrickSource + ?Sized>(
     }
     let slot_region_len_u64 = superblock_offset - sb.key_slots_offset;
     sb.validate_offsets(file_len, slot_region_len_u64)?;
-    if sb.key_slot_count != 1 {
-        return Err(format_err("CLI requires exactly one key slot"));
-    }
     let slot_region_len = to_usize(slot_region_len_u64, "key slot region overflow")?;
     let mut slot_region = vec![0u8; slot_region_len];
     source.read_at(sb.key_slots_offset, &mut slot_region)?;
     if slot_region.len() < KEYSLOT_FIXED_LEN {
         return Err(err(ErrorCode::Truncated, "key slot region truncated"));
     }
-    let (slot, slot_used) = KeySlot::decode(&slot_region)?;
-    if slot_used != slot_region.len() {
-        return Err(format_err("key slot region has trailing bytes"));
-    }
-
-    let dek: Zeroizing<[u8; 32]> = match (secret, slot.slot_kind) {
-        (Secret::Plaintext, SlotKind::Plain) => {
-            Zeroizing::new(unwrap_slot(&slot, SlotSecret::Plain)?)
-        }
-        (Secret::Password(pw), SlotKind::Password) => {
-            if pw.is_empty() {
-                return Err(err(ErrorCode::Arg, "password must not be empty"));
-            }
-            Zeroizing::new(unwrap_slot(&slot, SlotSecret::Password(pw))?)
-        }
-        _ => {
-            return Err(err(
-                ErrorCode::UnlockFailed,
-                "key slot kind does not match supplied secret",
-            ));
-        }
-    };
+    let (dek, plain_only) = unlock_slots(&slot_region, sb.key_slot_count, &secret)?;
 
     let computed_mac = sb_mac(&dek, &sb_bytes[..240])?;
     if computed_mac != sb.sb_mac {
@@ -890,7 +1011,7 @@ pub fn verify_and_open_source<S: BrickSource + ?Sized>(
     }
 
     let plain_flag = sb.flags & SB_FLAG_PLAINTEXT != 0;
-    if plain_flag != (slot.slot_kind == SlotKind::Plain) {
+    if plain_flag != plain_only {
         return Err(format_err("plaintext flag and key slot kind disagree"));
     }
 
@@ -1274,10 +1395,27 @@ mod tests {
 
     #[test]
     fn empty_file_uses_one_brick_manifest_only_archive() {
-        for secret in [Secret::Plaintext, Secret::Password("pakt-test-password")] {
-            let input = fixed_input("empty.bin", b"", secret);
+        for password_mode in [false, true] {
+            let input = fixed_input(
+                "empty.bin",
+                b"",
+                if password_mode {
+                    Secret::Password("pakt-test-password")
+                } else {
+                    Secret::Plaintext
+                },
+            );
             let bytes = build_archive(&input).unwrap();
-            let verified = verify_and_open(&bytes, secret, None).unwrap();
+            let verified = verify_and_open(
+                &bytes,
+                if password_mode {
+                    Secret::Password("pakt-test-password")
+                } else {
+                    Secret::Plaintext
+                },
+                None,
+            )
+            .unwrap();
             assert_eq!(verified.file_name, "empty.bin");
             assert_eq!(verified.file_size, 0);
             assert_eq!(verified.file_bytes(), b"");

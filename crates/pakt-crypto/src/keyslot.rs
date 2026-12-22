@@ -4,14 +4,20 @@
 //! password+keyfile and keyfile slots wrap the 32 B DEK with
 //! XChaCha20-Poly1305 (nonce zero, AAD = slot AAD, payload = 48 B).
 
+use crate::identity::{
+    decapsulate_deterministic, encapsulate_deterministic, Identity, MLKEM768_CIPHERTEXT_LEN,
+    PUBLIC_KEY_LEN, X25519_KEY_LEN,
+};
 use crate::{aead, derive, hash, kdf};
 use pakt_spec::consts::{SlotKind, MAX_SLOT_LEN};
 use pakt_spec::error::{ErrorCode, PaktError};
-use pakt_spec::keyslot::{KeySlot, KEYSLOT_SALT_LEN};
-use zeroize::Zeroize;
+use pakt_spec::keyslot::{KeySlot, KEYSLOT_RECIPIENT_PAYLOAD_LEN, KEYSLOT_SALT_LEN};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
 
 const KEYFILE_CONTEXT: &str = "pakt/keyfile/v1";
 const WRAPPED_DEK_PAYLOAD_LEN: usize = 48;
+pub const RECIPIENT_SLOT_LABEL: &str = "recipient";
 
 #[derive(Clone, Copy)]
 pub enum SlotSecret<'a> {
@@ -269,6 +275,127 @@ fn derive_keyfile_kek(slot: &KeySlot<'_>, keyfile: &[u8]) -> Result<[u8; 32], Pa
     let kek = derive::keyslot_kek(&slot.salt, &kf);
     kf.zeroize();
     kek
+}
+
+fn unlock_failed() -> PaktError {
+    PaktError::new(ErrorCode::UnlockFailed, "keyslot unlock failed")
+}
+
+fn recipient_placeholder<'a>(label: &'a str, payload: &'a [u8]) -> KeySlot<'a> {
+    KeySlot {
+        slot_kind: SlotKind::Recipient,
+        kdf_id: 0,
+        wrap_id: 3,
+        kdf_flags: 0,
+        argon2_m_kib: 0,
+        argon2_t: 0,
+        argon2_p: 0,
+        salt: [0u8; KEYSLOT_SALT_LEN],
+        label,
+        payload,
+    }
+}
+
+/// Deterministic recipient slot wrapper (spec v0.7 §4.4/§5.1, `slot_kind=4`).
+/// All randomness is supplied by the caller so T32 vectors are reproducible.
+pub fn wrap_recipient_slot_deterministic(
+    dek: &[u8; 32],
+    recipient_public_key: &[u8; PUBLIC_KEY_LEN],
+    label: &str,
+    eph_x25519_secret: &[u8; X25519_KEY_LEN],
+    mlkem_encaps_random: &[u8; 32],
+) -> Result<Vec<u8>, PaktError> {
+    let eph_secret = StaticSecret::from(*eph_x25519_secret);
+    let eph_pk = X25519PublicKey::from(&eph_secret).to_bytes();
+    let mut recipient_x = [0u8; X25519_KEY_LEN];
+    recipient_x.copy_from_slice(&recipient_public_key[..X25519_KEY_LEN]);
+    let recipient_x_pk = X25519PublicKey::from(recipient_x);
+    let x_shared = eph_secret.diffie_hellman(&recipient_x_pk);
+    if !x_shared.was_contributory() {
+        return Err(arg_err("recipient X25519 public key is low order"));
+    }
+    let (mlkem_ct, mlkem_shared) =
+        encapsulate_deterministic(recipient_public_key, mlkem_encaps_random)?;
+    let mut shared = Zeroizing::new([0u8; 64]);
+    shared[..32].copy_from_slice(x_shared.as_bytes());
+    shared[32..].copy_from_slice(mlkem_shared.as_slice());
+
+    let mut kek = derive::recipient_kek(&shared[..], &eph_pk, &mlkem_ct)?;
+    let placeholder = [0u8; KEYSLOT_RECIPIENT_PAYLOAD_LEN];
+    let slot_for_aad = recipient_placeholder(label, &placeholder);
+    let aad = slot_for_aad.slot_aad()?;
+    let wrapped = aead::xchacha_seal(&kek, aad.as_bytes(), dek)?;
+    kek.zeroize();
+    if wrapped.len() != WRAPPED_DEK_PAYLOAD_LEN {
+        return Err(format_err("recipient wrapped DEK must be 48 bytes"));
+    }
+
+    let mut payload = vec![0u8; KEYSLOT_RECIPIENT_PAYLOAD_LEN];
+    payload[..X25519_KEY_LEN].copy_from_slice(&eph_pk);
+    payload[X25519_KEY_LEN..X25519_KEY_LEN + MLKEM768_CIPHERTEXT_LEN].copy_from_slice(&mlkem_ct);
+    payload[X25519_KEY_LEN + MLKEM768_CIPHERTEXT_LEN..].copy_from_slice(&wrapped);
+    let slot = recipient_placeholder(label, &payload);
+    encode_slot(&slot)
+}
+
+/// Production recipient wrapper drawing ephemeral X25519 and ML-KEM
+/// encapsulation randomness from the OS CSPRNG.
+pub fn wrap_recipient_slot(
+    dek: &[u8; 32],
+    recipient_public_key: &[u8; PUBLIC_KEY_LEN],
+    label: &str,
+) -> Result<Vec<u8>, PaktError> {
+    let mut eph = Zeroizing::new([0u8; X25519_KEY_LEN]);
+    let mut encaps_random = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut eph[..])
+        .and_then(|_| getrandom::getrandom(&mut encaps_random[..]))
+        .map_err(|_| arg_err("OS CSPRNG unavailable"))?;
+    wrap_recipient_slot_deterministic(dek, recipient_public_key, label, &eph, &encaps_random)
+}
+
+/// Unwrap a `slot_kind=4` recipient slot with the matching identity.
+/// Wrong identity, low-order ephemeral key, tampered payload or AAD mismatch
+/// all return `E_UNLOCK_FAILED` without distinguishing the failure cause.
+pub fn unwrap_recipient_slot(
+    slot: &KeySlot<'_>,
+    identity: &Identity,
+) -> Result<[u8; 32], PaktError> {
+    if slot.slot_kind != SlotKind::Recipient
+        || slot.kdf_id != 0
+        || slot.wrap_id != 3
+        || slot.kdf_flags != 0
+        || slot.argon2_m_kib != 0
+        || slot.argon2_t != 0
+        || slot.argon2_p != 0
+        || slot.salt != [0u8; KEYSLOT_SALT_LEN]
+        || slot.payload.len() != KEYSLOT_RECIPIENT_PAYLOAD_LEN
+    {
+        return Err(unlock_failed());
+    }
+    let mut eph_pk = [0u8; X25519_KEY_LEN];
+    eph_pk.copy_from_slice(&slot.payload[..X25519_KEY_LEN]);
+    let mut mlkem_ct = [0u8; MLKEM768_CIPHERTEXT_LEN];
+    mlkem_ct
+        .copy_from_slice(&slot.payload[X25519_KEY_LEN..X25519_KEY_LEN + MLKEM768_CIPHERTEXT_LEN]);
+    let wrapped = &slot.payload[X25519_KEY_LEN + MLKEM768_CIPHERTEXT_LEN..];
+
+    let x_secret = identity.x25519_secret();
+    let x_shared = x_secret.diffie_hellman(&X25519PublicKey::from(eph_pk));
+    if !x_shared.was_contributory() {
+        return Err(unlock_failed());
+    }
+    let mlkem_shared =
+        decapsulate_deterministic(identity, &mlkem_ct).map_err(|_| unlock_failed())?;
+    let mut shared = Zeroizing::new([0u8; 64]);
+    shared[..32].copy_from_slice(x_shared.as_bytes());
+    shared[32..].copy_from_slice(mlkem_shared.as_slice());
+
+    let mut kek =
+        derive::recipient_kek(&shared[..], &eph_pk, &mlkem_ct).map_err(|_| unlock_failed())?;
+    let aad = slot.slot_aad().map_err(|_| unlock_failed())?;
+    let opened = aead::xchacha_open(&kek, aad.as_bytes(), wrapped).map_err(|_| unlock_failed())?;
+    kek.zeroize();
+    finish_unlock(opened)
 }
 
 fn finish_unlock(opened: Option<Vec<u8>>) -> Result<[u8; 32], PaktError> {
@@ -589,5 +716,105 @@ mod tests {
                 .code,
             ErrorCode::SuiteUnsupported
         );
+    }
+
+    fn recipient_identity(tag: u8) -> Identity {
+        let mut x = [0u8; 32];
+        let mut m = [0u8; 64];
+        for (i, b) in x.iter_mut().enumerate() {
+            *b = tag.wrapping_add(i as u8);
+        }
+        for (i, b) in m.iter_mut().enumerate() {
+            *b = tag.wrapping_mul(3).wrapping_add(i as u8);
+        }
+        Identity::from_seeds(&x, &m).unwrap()
+    }
+
+    #[test]
+    fn recipient_slot_roundtrips_and_rejects_wrong_identity_or_tamper() {
+        let dek = dek_pw();
+        let identity = recipient_identity(0x21);
+        let pk = identity.public_key_bytes().unwrap();
+        let eph_sk = [0x44u8; 32];
+        let encaps_random = [0x77u8; 32];
+        let bytes = wrap_recipient_slot_deterministic(
+            &dek,
+            &pk,
+            RECIPIENT_SLOT_LABEL,
+            &eph_sk,
+            &encaps_random,
+        )
+        .unwrap();
+        assert_eq!(
+            bytes.len(),
+            58 + RECIPIENT_SLOT_LABEL.len() + KEYSLOT_RECIPIENT_PAYLOAD_LEN
+        );
+        let (slot, used) = KeySlot::decode(&bytes).unwrap();
+        assert_eq!(used, bytes.len());
+        assert_eq!(slot.slot_kind, SlotKind::Recipient);
+        assert_eq!(slot.kdf_id, 0);
+        assert_eq!(slot.wrap_id, 3);
+        assert_eq!(slot.kdf_flags, 0);
+        assert_eq!(slot.argon2_m_kib, 0);
+        assert_eq!(slot.argon2_t, 0);
+        assert_eq!(slot.argon2_p, 0);
+        assert_eq!(slot.salt, [0u8; 32]);
+        assert_eq!(slot.label, "recipient");
+        assert_eq!(slot.payload.len(), KEYSLOT_RECIPIENT_PAYLOAD_LEN);
+        let eph_secret = StaticSecret::from(eph_sk);
+        assert_eq!(
+            &slot.payload[..32],
+            X25519PublicKey::from(&eph_secret).as_bytes()
+        );
+        assert_eq!(unwrap_recipient_slot(&slot, &identity).unwrap(), dek);
+
+        let wrong = recipient_identity(0x55);
+        assert_eq!(
+            unwrap_recipient_slot(&slot, &wrong).unwrap_err().code,
+            ErrorCode::UnlockFailed
+        );
+
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let (bad_slot, _) = KeySlot::decode(&tampered).unwrap();
+        assert_eq!(
+            unwrap_recipient_slot(&bad_slot, &identity)
+                .unwrap_err()
+                .code,
+            ErrorCode::UnlockFailed
+        );
+
+        // Header/AAD tampering (label change) breaks authentication.
+        let mut aad_tampered = bytes.clone();
+        // Label starts at offset 56 (fixed header 58 bytes includes the
+        // 2-byte label_len at 54..56, so the first label byte is at 56).
+        let label_pos = 56;
+        aad_tampered[label_pos] = b's';
+        let (bad_label_slot, _) = KeySlot::decode(&aad_tampered).unwrap();
+        assert_eq!(
+            unwrap_recipient_slot(&bad_label_slot, &identity)
+                .unwrap_err()
+                .code,
+            ErrorCode::UnlockFailed
+        );
+    }
+
+    #[test]
+    fn recipient_wrap_rejects_low_order_x25519_public_key() {
+        let dek = dek_pw();
+        let mut pk = [0u8; PUBLIC_KEY_LEN];
+        // All-zero X25519 public key is a low-order point.
+        let identity = recipient_identity(0x33);
+        pk[32..].copy_from_slice(&identity.public_key_bytes().unwrap()[32..]);
+        let err = wrap_recipient_slot_deterministic(
+            &dek,
+            &pk,
+            RECIPIENT_SLOT_LABEL,
+            &[9u8; 32],
+            &[8u8; 32],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Arg);
     }
 }

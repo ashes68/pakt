@@ -42,3 +42,7 @@ path = "src/bin/fuzz_multiframe.rs"
 [[bin]]
 name = "fuzz-manifest-multibrick"
 path = "src/bin/fuzz_manifest_multibrick.rs"
+
+[[bin]]
+name = "fuzz-recipient"
+path = "src/bin/fuzz_recipient.rs"

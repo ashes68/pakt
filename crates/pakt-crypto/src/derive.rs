@@ -5,7 +5,8 @@
 
 use hkdf::Hkdf;
 use pakt_spec::consts::{
-    LABEL_BRICK, LABEL_CHUNK_ID, LABEL_FEC, LABEL_FILE_HASH, LABEL_KEK, LABEL_SB_MAC,
+    LABEL_BRICK, LABEL_CHUNK_ID, LABEL_FEC, LABEL_FILE_HASH, LABEL_KEK, LABEL_RECIPIENT_KEK,
+    LABEL_SB_MAC,
 };
 use pakt_spec::error::{ErrorCode, PaktError};
 use sha2::Sha256;
@@ -66,6 +67,23 @@ pub fn fec_key(dek: &[u8; 32], stripe_id: u32) -> Result<[u8; 32], PaktError> {
 /// KeySlot KEK helper: HKDF-SHA-256(salt, ikm, info = L_KEK).
 pub fn keyslot_kek(salt: &[u8; 32], ikm: &[u8]) -> Result<[u8; 32], PaktError> {
     hkdf_salted(salt, ikm, LABEL_KEK)
+}
+
+/// Recipient KeySlot KEK (spec v0.7 §5.1):
+/// `HKDF-SHA-256(salt = 0^32, ikm = ss, info = L_RECIPIENT_KEK || eph_pk || mlkem_ct)`.
+pub fn recipient_kek(
+    shared_secret: &[u8],
+    eph_pk: &[u8; 32],
+    mlkem_ct: &[u8; 1088],
+) -> Result<[u8; 32], PaktError> {
+    if shared_secret.len() != 64 {
+        return Err(arg_err("recipient shared secret must be 64 bytes"));
+    }
+    let mut info = Vec::with_capacity(LABEL_RECIPIENT_KEK.len() + 32 + 1088);
+    info.extend_from_slice(LABEL_RECIPIENT_KEK);
+    info.extend_from_slice(eph_pk);
+    info.extend_from_slice(mlkem_ct);
+    hkdf_salted(&[0u8; 32], shared_secret, &info)
 }
 
 #[cfg(test)]

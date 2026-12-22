@@ -1,13 +1,14 @@
 # Pakt — M2 勘误与实施约定 v0.2
 
 日期：2026-12-22
-状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
+状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M2范围冻结-v1.md`、`docs/M1签核记录-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`
 
 ## 0. 变更记录
 
 - 2026-12-22 M2-S0：建立本文件；登记 M2 范围决定/边界（E-M2-01..10）；PaktLZ 位流逐字节定义明确列为 **待 M2-S1 冻结**，在冻结前不得写 PaktLZ 编解码实现或生成 v2 向量。
 - 2026-12-22 M2-S1：冻结 PaktLZ PZL1 位流（E-M2-02 逐字节定义、长度/距离编码、rANS 四流、阶 0/1 表、extra 位打包、记忆/预算/错误码表）；随后才允许实现解码器与生成 `vectors/v2`。冻结后只允许新增流版本/新向量集，不原地改 PZL1 或已冻结 v2 向量。**落地状态**：共用解码器（0x01/0x02）、参考 fixture 编码器、`vectors/v2` 3 条向量、独立 Python v2 校验、负向单测与 `fuzz-paktlz` 已本地落地；冻结定义未改动，待推送后以双平台 CI 闭合。
+- 2026-12-22 M2-S2：落地 E-M2-06 收件人路径（`pakt keygen`、`PAKTKEY1`、bech32 `pakt1…`、`slot_kind=4` X25519+ML-KEM-768 封装/解封、多收件人槽、`--recipient`/`--identity`）；新增 `vectors/v4`（V4.00/V4.01）、`tools/verify_vectors_v4.py`、`fuzz-recipient`；收口依赖精确 pin 与实施约定（见 E-M2-06 落地区段）。本轮未改 v0/v1 冻结字节与 `docs/spec-pakt-1.md`。
 
 ## 1. 基线与适用范围
 
@@ -155,6 +156,12 @@ M1 最终提交 `33102e3` 已于 2026-12-22 推送，用户确认 GitHub Actions
 - 公钥文本：标准 bech32，HRP `pakt`、仅接受小写、标准校验和；解码后公钥 1216 B（X25519+ML-KEM-768 拼接布局按规格 §5.1 实现并在 M2-S2 冻结成测试向量）；坏校验和/大小写违规/长度不符报 `E_ARG`。
 - `slot_kind=4`：`kdf_id=0`、`wrap_id=3`、`kdf_flags=0`、`m=t=p=0`、`salt=0^32`、`payload_len=1168`；payload=`eph_x25519_pk[32] ‖ mlkem768_ct[1088] ‖ wrapped_dek[32] ‖ tag[16]`；AAD 沿用 `"pakt/keyslot/v1" ‖ record[0..58+label_len]`。
 - 解包：正确私钥成功；错误私钥/篡改槽返回 `E_UNLOCK_FAILED`（不泄露细节）；T32 向量进 `vectors/v4` 并由独立 Python 校验（至少覆盖 PAKTKEY1 布局、bech32 编解码、槽封装/解封与错误路径）。密码库只用成熟实现（候选 `x25519-dalek`、`ml-kem`、`bech32`），精确 pin 后跑 deny/audit；不自研原语。
+- **M2-S2 落地约定与依赖**：
+  - 依赖精确 pin：`ml-kem = "=0.3.8"`（`default-features=false, features=["alloc","zeroize"]`）、`x25519-dalek = "=3.0.0"`（`default-features=false, features=["static_secrets","zeroize"]`）、`bech32 = "=0.9.1"`（0.12 有 1023 字符长度上限，不适用 1957 字符公钥）、`getrandom = "=0.2.17"`；workspace `rust-version` 升到 `1.89`（`ml-kem 0.3.8` MSRV），未改外部冻结字节。所选 `pakt1…` 公钥字符串固定 **1957 字符**（1216 B → 5-bit 组 + 6 字符校验和），采用标准 bech32 校验和常数 1、全小写、无 90 字符上限；原始公钥布局为 `X25519 pk[32] ‖ ML-KEM-768 ek[1184]`。
+  - CLI 约定：`pakt keygen --secret-out FILE [--public-out FILE]` 成功时 stdout 打印一行 `pakt1…`；`--public-out` 写入同一字符串加换行（POSIX 0644）；`--secret-out` 为 `create_new` 独占创建（POSIX 0600），目标已存在、与 `--public-out` 同路径或为符号链接均报 `E_ARG`（exit 2）且不覆盖。解锁参数统一为 `verify|list|extract --identity FILE`；`pack --recipient <pakt1…>` 可重复（1..65535 个槽，顺序尝试解封，任一收件人私钥可解锁）；`pack --identity` 报 `E_ARG`。`--plaintext`/`-p --password`/`--password-file`/`--identity`/`--recipient` 五选一互斥，`PAKT_PASSWORD` 仅在没有显式 secret flag 时生效。
+  - `PAKTKEY1` 错误码映射：长度不符/`kind != 1`/`reserved != 0`/展开私钥 `H(ek)` 校验失败 → `E_FORMAT`；`magic` 不符 → `E_MAGIC`；`version != 1` → `E_VERSION`。bech32 校验和、大小写、HRP、长度、变体或非规范 padding 错误 → `E_ARG`。低阶 X25519 收件人公钥（`was_contributory()` 为假）在封装时拒绝并报 `E_ARG`；错误私钥、错误槽标签、篡改 kind4 槽（头部 AAD 或 payload）统一 `E_UNLOCK_FAILED`。
+  - `slot_kind=4` 派生公式：`ss = X25519(eph_sk, recipient_x25519_pk) ‖ ML-KEM-768.Decaps(dk, mlkem_ct)`；`kek = HKDF-SHA-256(salt=0^32, ikm=ss, info="pakt/recipient-kek/v1" ‖ eph_x25519_pk ‖ mlkem_ct)`；`wrapped_dek‖tag = XChaCha20-Poly1305.Seal(kek, nonce=0^24, AAD=slot_aad, DEK)`；label 固定 `"recipient"`。
+  - 向量与 fuzz：`vectors/v4` 含 V4.00（PAKTKEY1/bech32 身份与负向变异）与 V4.01（确定 kind4 槽及篡改/错误身份/低阶公钥负向）；独立 `tools/verify_vectors_v4.py` 使用纯 Python bech32 与 pycryptodome ML-KEM/X25519/XChaCha 重算；`fuzz-recipient` 对 `PAKTKEY1`、bech32 与 kind4 槽解码/解封做确定性变异 10^6 次 0 panic。
 
 ### E-M2-07 多线程与 CLI
 
