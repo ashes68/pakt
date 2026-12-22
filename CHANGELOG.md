@@ -4,6 +4,14 @@
 
 ## M1（2026-12-22 ~ ）— 可用归档 MVP
 
+### M1-S6b 独立 Python v1 校验、签核与 M2 交接（2026-12-22）
+
+- 新增 `tools/verify_vectors_v1.py`：不调用 Pakt Rust 代码，独立重解析 V1.00 归档（尾部主/镜像超块、CRC32C、KeySlot 区、BrickDirectory、BrickHeader、XChaCha20-Poly1305、M1 帧/多帧 STORE、两砖清单切片、META/FILES/EXTENTS、文件数据、Merkle 根、目录/槽哈希、`sb_mac`、SHA-256、`MANIFEST.txt`）；本地临时干净 venv（仅锁定 `tools/requirements.txt`）输出 `ALL 1 V1 VECTORS OK`，v0 仍 `ALL 13 VECTORS OK`。
+- `.github/workflows/ci.yml`：clean venv 独立 Python 步骤扩展为 v0+v1 双脚本执行，补齐 M1-A10 的独立 Python v1 验收缺口。
+- `docs/错误码负向覆盖表-v2.md`：更新 `E_HASH_MISMATCH` 行（S6a `content_hash` 三条读取路径负向用例）并删除旧未覆盖缺口描述；明确编码器仍不默认写 `content_hash` 的 1.0 决策边界。
+- 新增 `docs/M1签核记录-v1.md`（A1–A12 逐项证据、本地门禁、未关闭边界与最终远程 CI 待闭合说明）与 `docs/M2交接清单-v1.md`（基线/资产/M2 候选/非目标/建议小步/风险）；同步 `docs/M1范围冻结-v1.md` S6 状态、`docs/Pakt-M1-勘误-v0.1.md` 状态备注、`README.md`、`docs/开发进度.md`。
+- 本地门禁（Windows，rustc 1.100.1 / MSVC）：fmt、clippy `-D warnings`、157 tests、vectors v0/v1、独立 Python v0/v1、release CLI 构建、`cargo deny check`、`cargo audit --deny warnings`（55 包 0 漏洞）、actionlint 全通过；无字节变更、无新增依赖。**未推送**：S6a/S6b 最终双平台 CI 待推送后闭合。
+
 ### M1-S6a 确定性 fuzz 扩展与 `content_hash` 负向用例（2026-12-22）
 
 - `pakt-fuzz` 新增 3 个确定性变异入口并各运行 `10^6` 次无 panic：`fuzz-codec-passthrough`（ZSTD/XZ 透传解码）、`fuzz-multiframe`（多帧解析/单帧解码）、`fuzz-manifest-multibrick`（内存/流式全档校验；新增 V1.00 多砖清单种子 `seeds/archive_v100.bin`）；原 M0 四个入口同步复跑各 `10^6` 次，合计 7 个入口 / 7,000,000 次输入，0 panic；证据 `docs/fuzz记录-m1.md` + `docs/fuzz-raw-m1.txt`。明确口径为确定性变异，不宣称 coverage-guided 24h。

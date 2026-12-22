@@ -79,12 +79,13 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Independent Python vector verifier (clean venv)
+      - name: Independent Python vector verifier (clean venv, v0+v1)
         run: |
           python -m venv .venv-verify
           if [ "$RUNNER_OS" = "Windows" ]; then PY=".venv-verify/Scripts/python.exe"; else PY=".venv-verify/bin/python"; fi
           "$PY" -m pip install --disable-pip-version-check --quiet -r tools/requirements.txt
           "$PY" tools/verify_vectors.py
+          "$PY" tools/verify_vectors_v1.py
 
   supply-chain:
     name: supply-chain
