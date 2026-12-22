@@ -318,6 +318,7 @@ dependencies = [
 name = "pakt-conformance"
 version = "0.0.0"
 dependencies = [
+ "pakt-cli",
  "pakt-crypto",
  "pakt-spec",
  "sha2 0.10.9",

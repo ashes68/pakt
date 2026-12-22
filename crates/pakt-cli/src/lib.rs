@@ -13,6 +13,7 @@ pub mod error;
 pub mod fsutil;
 pub mod hexutil;
 pub mod layout;
+pub mod paktlz;
 pub mod source;
 pub mod stream;
 

@@ -4,6 +4,16 @@
 
 ## M2（2026-12-22 ~ ）— 压缩竞争力 + 收件人路径
 
+### M2-S1 PaktLZ PZL1 位流冻结、共用解码器、`vectors/v2` 与确定性 fuzz（2026-12-22，本地完成；未推送）
+
+- 先冻结字节规范：`docs/Pakt-M2-勘误-v0.2.md` E-M2-02 写入完整 PZL1 位流定义（`PZL1` 流头 `magic/flags/window_log/block_count`；每块 `seq_count/literal_count/literal_model/extra_len/extra_bytes`；阶 0 256×u16 表与阶 1 稀疏上下文行表及确定性归一化；4 lane rANS 状态/游标收尾；长度/距离符号与 rep MTF；extra LSB-first 与零 padding；跨块历史/rep、预算估算与 `E_FRAME`/`E_LOCAL_BUDGET`/`E_RAW_LEN`/`E_CODEC` 映射），之后才写实现与生成向量。
+- `pakt-cli/src/paktlz.rs`：新增 0x01/0x02 共用解码器 `decode(body, raw_len, dict, limit_kib)`（M2-S1 无字典接入，预留可选 dict 历史并计预算；按序即时输出，不做跨帧状态）与确定性参考 fixture 编码器 `encode_fixture_blocks`（仅向量/单测辅助，明确不是 M2-S4 FAST 压缩器）；`codec.rs` 分派 0x01/0x02、`pakt-spec::frame` 支持两 codec 帧头与空/单零参数规则、`layout.rs` 接入帧解码并新增 PaktLZ 双 codec 测试。
+- 向量与独立校验：`crates/pakt-conformance/src/vectors_v2.rs` 生成 `vectors/v2/` 3 条冻结向量（V2.00 字面量阶 0；V2.01 匹配/rep/extra；V2.02 阶 1+多块、codec_id 0x02），各含 body/raw hex 与 SHA-256；新增 `tools/verify_vectors_v2.py`（stdlib-only，独立重解析 PZL1 与 MANIFEST，含 bad magic/flags/window/尾随/截断/raw_len+1 负向 smoke）。
+- fuzz 与负向：`pakt-fuzz` 新增 `fuzz_paktlz` 入口，运行时用参考编码器生成 literal/match/order1 种子并变异输入，覆盖 `decode_frame_body` 与 `paktlz::decode`、随机 raw_len/budget/codec_id；`--profile fuzz` 运行 `10^6` 次 → `iterations=1000000 elapsed_ms=5889 max_len=8192 status=ok`。PaktLZ 负向单测覆盖流头/trailing/截断/零块、表和非/非法 model/extra_len、缺 order1 context 行、距离超窗、extra 非零 padding、保留距离符号 30、未初始化 rep、预算预检、bad raw_len 与非法 fixture 形状。
+- CI 与文档：`.github/workflows/ci.yml` 的 Rust 向量步骤扩展 `check vectors/v2`，独立 Python 步骤扩展 `verify_vectors_v2.py`；同步 `docs/M2范围冻结-v1.md`（M2-S1 本地完成）、`docs/错误码负向覆盖表-v2.md`（PaktLZ 路径）、`docs/Pakt-M2-勘误-v0.2.md` 落地记录、README、CHANGELOG、`docs/开发进度.md`。未改动冻结字节 `docs/spec-pakt-1.md`、`vectors/v0/`、`vectors/v1/`。
+- 本地门禁（Windows，rustc 1.100.1 / MSVC）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（**172 passed, 0 failed**：pakt-cli 单测 63 + CLI 集成 15 + codec 互操作 2 + conformance 11 + crypto 24 + spec 53 + 属性 4）、Rust 向量 v0 13/13 + v1 1/1 + v2 3/3、独立 Python v0 13/13 + v1 1/1 + v2 3/3、`cargo build --release --locked -p pakt-cli`、`cargo deny check`（四类 ok，既有 5 组重复依赖 warning）、`cargo audit --deny warnings`（55 包 0 漏洞）、`actionlint .github/workflows/ci.yml`、`fuzz-paktlz` 构建与 10^6 次运行全部通过。
+- 边界：本轮未推送；`vectors/v2` 是格式/解码正确性向量而非压缩率基准（阶 0 表固定 256×u16，短输入 body 大于 raw），PaktLZ 相对 ZSTD/XZ/7z 的定位与优势仍待 M2-S4 FAST 编码器 + `m2-codec-v1` 语料实测；M2-S1 不做字典、过滤器、竞争编码和多线程。
+
 ### M2-S0 范围冻结与 M1 CI 收尾（2026-12-22）
 
 - M1 最终收尾：`33102e3`（S6a `1c247b5`、S6b `33102e3`）已推送；2026-12-22 用户确认 GitHub Actions 双平台 + supply-chain 三作业全绿（未记录 run ID，不补造）；`docs/M1签核记录-v1.md` A10 改 PASS、D-M1-1 关闭，M1-A1..A12 全部关闭。

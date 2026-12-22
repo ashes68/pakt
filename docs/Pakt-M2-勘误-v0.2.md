@@ -1,12 +1,13 @@
 # Pakt — M2 勘误与实施约定 v0.2
 
 日期：2026-12-22
-状态：持续更新（M2-S0 建立）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
+状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M2范围冻结-v1.md`、`docs/M1签核记录-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`
 
 ## 0. 变更记录
 
 - 2026-12-22 M2-S0：建立本文件；登记 M2 范围决定/边界（E-M2-01..10）；PaktLZ 位流逐字节定义明确列为 **待 M2-S1 冻结**，在冻结前不得写 PaktLZ 编解码实现或生成 v2 向量。
+- 2026-12-22 M2-S1：冻结 PaktLZ PZL1 位流（E-M2-02 逐字节定义、长度/距离编码、rANS 四流、阶 0/1 表、extra 位打包、记忆/预算/错误码表）；随后才允许实现解码器与生成 `vectors/v2`。冻结后只允许新增流版本/新向量集，不原地改 PZL1 或已冻结 v2 向量。**落地状态**：共用解码器（0x01/0x02）、参考 fixture 编码器、`vectors/v2` 3 条向量、独立 Python v2 校验、负向单测与 `fuzz-paktlz` 已本地落地；冻结定义未改动，待推送后以双平台 CI 闭合。
 
 ## 1. 基线与适用范围
 
@@ -20,12 +21,114 @@
 
 M1 最终提交 `33102e3` 已于 2026-12-22 推送，用户确认 GitHub Actions 双平台 + supply-chain 三作业全绿；未记录 run ID，后续不得补造。M1 签核表中 A10 据此改为 PASS。M2 每次推送后必须补记 run ID/结论（见 R-M2-09）。
 
-### E-M2-02 PaktLZ（0x01 / 0x02）位流与解码边界
+### E-M2-02 PaktLZ（0x01 / 0x02）位流与解码边界（2026-12-22 M2-S1 冻结 PZL1）
 
-- 0x01 PaktLZ 与 0x02 PaktLZ-HC **共用同一解码实现**；0x02 仅编码策略不同，编码器可选；两者均为 1.0 必选解码。
-- 帧体（frame `body`）必须是独立自描述 PaktLZ 流，解码只依赖帧头 `raw_len`/codec 与帧体本身；不允许依赖前帧窗口状态或外部字典（未知/不支持时按规格拒绝）。FAST 档 0x01 使用 ≤8 MiB 窗口、帧原始大小默认 ≤4 MiB（受超块 `max_frame_raw` 约束）。
-- 解码必须验证输出恰为 `raw_len` 字节、`body_len` 全部消耗且无尾部多余字节；截断/表非法/越界距离/输出越界等按 `E_CODEC`/`E_RAW_LEN`/`E_LOCAL_BUDGET`/`E_FRAME` 映射（具体错误码随 M2-S1 位流规范逐项列表冻结）。
-- **待 M2-S1 冻结**：PaktLZ 头部/块结构、LZ77 token 编码（偏移/长度/字面量）、rANS 阶 0/1 概率表表示与重排/序列化、窗口/块边界规则、结束条件。冻结前不写实现、不生成向量；冻结后只允许新增版本，不原地改 v2 向量。
+- 0x01 PaktLZ 与 0x02 PaktLZ-HC **共用同一解码实现**；0x02 仅编码策略不同，编码器可选；两者均为 1.0 必选解码。帧体（frame `body`）是独立自描述的 PZL1 流，解码只依赖帧头 `raw_len`/codec 与帧体本身，不依赖前帧窗口状态；M2-S1 解码器只支持无字典帧，字典引用按 E-M2-05 在 M2-S5 接入（M2-S1 帧头层对 PaktLZ 仅接受空参数或单个零参数）。
+- 帧原始大小默认 ≤4 MiB（受超块 `max_frame_raw` 约束，且全局上限 `MAX_FRAME_RAW=16 MiB`）；窗口 `window_log` 12..=25（4 KiB..32 MiB）。`codec_params` 非零字典引用、带过滤器或非零 `frame_flags` 的帧在 M2-S1 由帧头层拒绝（`E_FRAME` 或按既有 `E_CODEC` 规则）。
+- 下述字节布局自 2026-12-22 起冻结为 **PZL1**；实现、`vectors/v2` 与独立 Python 校验必须逐字节一致。任何布局变更必须使用新 magic（如 `PZL2`）并新增向量集，不得原地修改 PZL1 或已冻结的 v2 向量。
+
+#### E-M2-02.0 公共约定
+
+- 多字节整数均为小端（`u16 LE` / `u32 LE`）；`varint` 为 PAKT-1 既有 canonical unsigned LEB128（1..10 字节，拒绝 overlong 与非法第 10 字节）；PaktLZ 解码器把 varint 解析失败统一映射为 `E_CODEC`。
+- 流由以下顺序拼接，**不得有尾部多余字节**：流头 → `block_count` 个块。
+- 块之间：LZ77 历史与 rep 距离缓存跨块保留；rANS 概率表/状态每块重置；阶 1 字面量上下文每块从 `0` 重置；extra 位缓冲区每块独立。
+
+#### E-M2-02.1 流头
+
+| 字段 | 类型 | 约束 |
+|---|---|---|
+| `magic` | 4 B | 固定 `PZL1` = `50 5A 4C 31` |
+| `flags` | u8 | 必须为 `0x00` |
+| `window_log` | u8 | `12..=25`；`window_size = 1 << window_log` |
+| `block_count` | varint | `1..=raw_len`，且 `block_count <= body_len` |
+
+#### E-M2-02.2 块结构（按 `block_count` 顺序解析）
+
+每块输出必须 ≥1 字节，单帧所有块输出之和必须恰为 `raw_len`。每块字段顺序：
+
+| 顺序 | 字段 | 类型 | 约束/说明 |
+|---|---|---|---|
+| 1 | `seq_count` | varint | `>=1`；`match_count = seq_count - 1` |
+| 2 | `literal_count` | varint | 本块字面量总字节数；`<= raw_len` |
+| 3 | `literal_model` | u8 | `0`=阶 0，`1`=阶 1 稀疏行，其他值 `E_CODEC` |
+| 4 | `extra_len` | varint | 后续 `extra_bytes` 字节数；必须恰好等于本块实际 extra 位占用字节（见 02.6） |
+| 5 | `extra_bytes[extra_len]` | bytes | 见 02.6 |
+| 6 | literal 概率表 | 见 02.3 | 即使 `literal_count == 0` 也必须存在合法表 |
+| 7 | literal rANS 流 | 见 02.4 | `symbol_count = literal_count` |
+| 8 | lit_len 概率表 | 阶 0 | 见 02.3 |
+| 9 | lit_len rANS 流 | 见 02.4 | `symbol_count = seq_count` |
+| 10 | match_len 概率表 | 阶 0 | 仅 `match_count > 0` 时存在 |
+| 11 | match_len rANS 流 | 见 02.4 | 仅 `match_count > 0` 时存在，`symbol_count = match_count` |
+| 12 | distance 概率表 | 阶 0 | 仅 `match_count > 0` 时存在 |
+| 13 | distance rANS 流 | 见 02.4 | 仅 `match_count > 0` 时存在，`symbol_count = match_count` |
+
+块头基本计数约束（分配/解码前预检）：`seq_count == 0` 为 `E_CODEC`；`min_output = literal_count + 3 * match_count` 必须无溢出且 `1 <= min_output <= raw_len - 已输出`，否则 `min_output == 0` 或乘法溢出为 `E_CODEC`，超出剩余 `raw_len` 为 `E_RAW_LEN`。`literal_count == 0 && seq_count == 1` 会导致零输出块，必须拒绝（`E_CODEC`）。
+
+#### E-M2-02.3 概率表与归一化
+
+- **阶 0 表**（literal_model=0 的 literal、lit_len、match_len、distance）：精确 256 个 `u16 LE` 频数，顺序 symbol 0..255，无其他头；频数之和必须等于 `4096`（scale bits=12）。`literal_count == 0` 的阶 0 literal 表也必须是合法 256×u16 表（向量编码器约定 `freq[0]=4096`，其余为 0；解码器只校验和为 4096）。
+- **阶 1 literal 表**：`varint ctx_count`（0..=256）；随后 `ctx_count` 行，按 `context` 升序、不可重复：
+  - `u8 context`；
+  - `varint entry_count`（1..=256）；
+  - `entry_count` 个 `(u8 symbol, u16 LE freq)`，symbol 严格升序、`freq >= 1`；
+  - 每行频数之和必须等于 `1024`（scale bits=10）。
+- 解码时上下文 `ctx` 从 `0` 开始（每块重置），每解出一个 literalsymbol `b` 后 `ctx = b`；`literal_count` 个符号都在本块同一 literal 流中。表内缺少当前 `ctx` 的行按 `E_CODEC` 拒绝。
+- 任一表频数和不符、表项乱序/重复、`freq==0` 表项、symbol/context 越界或 `entry_count` 非法均 `E_CODEC`。解码表构造：按 symbol 升序累加 `start[symbol]`，把 `decode_slots[start..start+freq]` 填为 symbol。阶 0 与阶 1 表的 `start` 均 `< 4096`，可存入 u16。
+- 参考向量编码器的频数归一化（仅约束向量生成，解码器不执行）：只对 count>0 的 symbol 保底 1，`remaining=M-k` 按 `floor(count_i*remaining/total_count)` 分配，余数按 `(fraction 降序, symbol 升序)` 各 +1；空直方图（仅空 literal 流）使用阶 0 约定 `freq[0]=M`。
+
+#### E-M2-02.4 rANS 流（32 位状态、4 路交错）
+
+- 常量：`RANS_L = 1 << 23`；阶 0 `M=4096, scale=12`；阶 1 literal `M=1024, scale=10`。
+- 每个 rANS 流字节布局：`u32 LE state[4]`（4 个初态）→ `varint lane_len[4]`（4 条 payload 长度）→ `payload lane0` `payload lane1` `payload lane2` `payload lane3`（各 `lane_len[i]` 字节）。无额外头部。
+- 符号按解码顺序索引 `i=0..symbol_count-1` 分配给 `lane = i % 4`。每个初态必须在 `[RANS_L, RANS_L << 8)` 内（`RANS_L << 8 = 2^31`），否则 `E_CODEC`。
+- 每解码一个符号（从归属 lane 的当前状态）：
+  ```
+  slot = state & (M - 1)
+  sym  = decode_table[slot]
+  freq = freq_table[sym]; start = start_table[sym]
+  new_state = freq * (state >> scale) + (slot - start)   // 无溢出 u32；溢出 E_CODEC
+  state = new_state
+  while state < RANS_L:
+      if lane_cursor == lane_end: E_CODEC (截断)
+      state = (state << 8) | payload[lane][lane_cursor]
+      lane_cursor += 1
+  ```
+  状态更新后必须 `< RANS_L << 8`；`freq` 必为正数（decode_table 只填有正频数的 symbol）。
+- 流结束时（必须恰好解出声明的 `symbol_count` 个符号）：4 个 lane 状态都等于 `RANS_L`，且 4 个 lane cursor 都恰好到达各自 payload 末尾；否则 `E_CODEC`。`symbol_count == 0` 时要求 4 个初态均为 `RANS_L` 且 4 个 `lane_len` 均为 0。
+- 编码为解码逆过程：对每个 lane 的符号逆序编码，`x_max = ((RANS_L >> scale) << 8) * freq`；`state >= x_max` 时输出 `state & 0xff` 并 `state >>= 8`；再 `state = ((state / freq) << scale) + (state % freq) + start`。lane 输出字节按发射逆序写入 payload，使解码器正向读取。
+
+#### E-M2-02.5 长度与距离符号
+
+- 长度值 `v`（`lit_len` 直接为 v；`match_len` 编码 `v = match_len - 3`，所以 `match_len >= 3`）：symbol 为 u8：
+  - `v < 64`：`symbol = v`，无额外位；
+  - `v >= 64`：`t = v - 63`（≥1），`n = floor(log2(t))`，`symbol = 64 + n`（最大 `88`，即 `n <= 24`）；额外位 `n` 位，值 `t - (1 << n)`（LSB-first，见 02.6）。
+  - 解码：`symbol < 64` → `v=symbol`；`64 <= symbol <= 88` → `n=symbol-64`，读 `n` 位 extra `e`，`v = 63 + (1<<n) + e`；`symbol > 88` 为 `E_CODEC`。
+- 距离符号 u8：
+  - `0..=3`：rep0..rep3。帧内 rep 缓存初始 `[0,0,0,0]`（0 无效，首次出现必须非 rep 或引用已更新过的非零项）。取 `dist = rep[r]`，要求 `dist > 0`；MTF 更新：`new[0]=old[r]`，`new[1..=r]=old[0..r-1]`，`new[r+1..]` 不变。`dist == 0` 为 `E_CODEC`。
+  - `4..=29`：`slot = symbol - 4`（0..25）；`dist = (1 << slot) + extra`，其中 `slot == 0` 无额外位，`slot > 0` 读 `slot` 位 extra；随后 rep 缓存更新为 `[dist, old[0], old[1], old[2]]`。
+  - `symbol >= 30` 为 `E_CODEC`。
+  - 任何距离都必须满足 `dist <= window_size` 且 `dist <= 当前可用历史长度`（无字典 M2-S1 时 `历史长度 = 已输出字节数`；字典接入后为 `dict_len + 已输出字节数`），否则 `E_CODEC`。
+
+#### E-M2-02.6 extra 位打包与序列解码
+
+- 每块所有额外位按 sequence 顺序写入本块 `extra_bytes`：每个 sequence 先写 `lit_len` 的额外位（若有），若该 sequence 是匹配段再写 `match_len` 的额外位，再写 distance 的非 rep 额外位（若有）。**LSB-first**：先写入的位位于当前字节 bit0，依次 bit1..bit7，满 8 位进下一字节；末尾不足 8 位的高位补 0。
+- 解码完本块所有 sequence 后：实际消费位数 `bit_pos` 必须满足 `ceil(bit_pos/8) == extra_len`，且 `extra_bytes` 中 `bit_pos` 之后的 padding 位全为 0；否则 `E_CODEC`。没有任何额外位时 `extra_len` 必须为 0。
+- 每块 sequence 解码：`seq_count` 个 sequence 按序执行；前 `match_count = seq_count - 1` 个含匹配，最后一个为纯尾字面量段：
+  1. 从 lit_len 流解 symbol → `lit_len`（含 extra）；
+  2. 从 literal 流解 `lit_len` 个字节并追加到输出（阶 1 按上文更新 ctx）；同时校验本块累计字面量不超过 `literal_count`（超出 `E_CODEC`）、输出不超过 `raw_len`（超出 `E_RAW_LEN`）；
+  3. 若 `seq < match_count`：从 match_len 流解 symbol → `match_len = v + 3`；从 distance 流解 symbol → `dist`；二者 extra 按 02.5 读取；校验 `输出+match_len <= raw_len`（超出 `E_RAW_LEN`）；用输出缓冲（及字典，若接入）作历史逐字节复制 `match_len` 字节并正确处理重叠（`dist < match_len` 允许，源位置随输出前进逐字节递增）。
+- 块结束校验：`lit_decoded == literal_count`（否则 `E_CODEC`）；所有本块存在流的 rANS 状态/游标按 02.4 收尾；extra 按上段收尾；块输出 ≥1 字节。否则 `E_CODEC`。
+- 帧结束：`block_count` 个块全部解析后必须恰好消耗完帧体（有尾部多余字节 `E_CODEC`），且总输出长度恰为 `raw_len`（否则 `E_RAW_LEN`）。输出超过 `raw_len` 一律 `E_RAW_LEN`。
+
+#### E-M2-02.7 无效输入、内存预算与错误码映射
+
+- 解码前先做帧头/长度/预算检查：`raw_len == 0 || raw_len > MAX_FRAME_RAW` 为 `E_FRAME`（实际路径帧头还会对 `raw_len > max_frame_raw` 报 `E_FRAME`）；解码工作集估算 `ceil(raw_len/1024) + 1024 KiB`（`PAKTLZ_FIXED_WORKSPACE_KIB=1024`，含阶 0/1 解码表、流状态与临时缓冲；M2-S5 字典接入时加字典长度），超过有效 `max_decoder_mem_kib` 为 `E_LOCAL_BUDGET`，必须在分配输出缓冲前拒绝。M2-S1 `codec.rs` 保持 M1 有效上限口径（`M1_LOCAL_DECODER_MEM_KIB=24576` 与超块声明取小）。
+- `E_FRAME`：帧头层字段非法（`raw_len` 越界、`frame_flags`/`filter_count` 非零、codec 参数数量/取值非法、`body_len==0` 等）；`E_FRAME` 在 PaktLZ 帧头层对 0x01/0x02 仅接受空参数或单个零参数，非零参数留给 M2-S5 的 DICTS 语义前不启用。
+- `E_LOCAL_BUDGET`：仅上述内存预算预检失败。
+- `E_RAW_LEN`：任何写输出超过 `raw_len`（字面量段/匹配段/块最小输出超过剩余）或最终输出长度不等于 `raw_len`。
+- `E_CODEC`：PZL1 magic/flags/window_log/block_count 非法；帧体截断或尾部多余字节；varint 非法/overlong；块计数非法（`seq_count=0`、零输出块、`literal_count` 与字面量流总和不符、`min_output` 溢出）；概率表非法（类型、阶、行/项顺序、频数和、零频项、行缺失）；rANS 初态越界、符号耗尽、lane 字节不足、更新溢出、结束状态/游标不符、保留符号（长度 >88、距离 >=30）；extra 位不足/多余/非零 padding；距离 0、rep 未初始化、距离超窗口或超历史；块/流解析任何其他结构错误。
+- 向量编码器（参考辅助）必须写出与解码器一致的归一化表、4 lane rANS 流、LSB-first extra 与上述精确字节；它用于 M2-S1 `vectors/v2` 与单元测试，不代表 M2-S4 的 FAST 压缩率/速度实现。`vectors/v2` 至少覆盖：字面量-only 阶 0（单块）、含匹配/rep/长度与距离 extra/多 lane 的流、阶 1 字面量 + 多块（0x01 与 0x02 共用解码验证）。
+- **M2-S1 实现记录（不改变本节冻结定义）**：解码器位于 `crates/pakt-cli/src/paktlz.rs`，`codec.rs` 对 0x01/0x02 共用分派；参考 fixture 编码器 `encode_fixture_blocks` 仅用于向量/测试，不是 FAST 压缩器。`vectors/v2/` 为 V2.00（字面量阶 0）、V2.01（匹配/rep/extra）、V2.02（阶 1 + 多块，codec_id 0x02），`tools/verify_vectors_v2.py` 独立重解析 PZL1，`fuzz_paktlz` 对解码路径做确定性变异。当前 PZL1 阶 0 表固定 256×u16，短输入向量体大于原文属格式开销，压缩率/速度定位待 M2-S4 基准实测。
 
 ### E-M2-03 必选过滤器与帧头
 

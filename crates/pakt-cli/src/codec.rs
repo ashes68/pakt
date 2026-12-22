@@ -7,7 +7,8 @@
 
 use lzma_rust2::{lzma2_get_memory_usage, CheckType, LzmaOptions, XzOptions, XzReader, XzWriter};
 use pakt_spec::consts::{
-    CODEC_ID_STORE, CODEC_ID_XZ_PASSTHRU, CODEC_ID_ZSTD_PASSTHRU, MAX_FRAME_RAW,
+    CODEC_ID_PAKTLZ, CODEC_ID_PAKTLZ_HC, CODEC_ID_STORE, CODEC_ID_XZ_PASSTHRU,
+    CODEC_ID_ZSTD_PASSTHRU, MAX_FRAME_RAW,
 };
 use pakt_spec::error::{ErrorCode, PaktError};
 use std::io::{Cursor, Read, Write};
@@ -196,7 +197,12 @@ pub fn decode_frame_body(
     body: &[u8],
     max_decoder_mem_kib: u32,
 ) -> Result<Vec<u8>, PaktError> {
-    let codec = M1Codec::from_codec_id(codec_id).ok_or_else(|| codec_err("unsupported codec"))?;
+    let is_paktlz = matches!(codec_id, CODEC_ID_PAKTLZ | CODEC_ID_PAKTLZ_HC);
+    let codec = if is_paktlz {
+        None
+    } else {
+        Some(M1Codec::from_codec_id(codec_id).ok_or_else(|| codec_err("unsupported codec"))?)
+    };
     let limit_kib = effective_mem_limit(max_decoder_mem_kib);
     if limit_kib == 0 {
         return Err(PaktError::new(
@@ -215,7 +221,10 @@ pub fn decode_frame_body(
             "raw_len exceeds M1 frame limit",
         ));
     }
-    match codec {
+    if is_paktlz {
+        return crate::paktlz::decode(body, raw_len, None, limit_kib);
+    }
+    match codec.expect("non-paktlz codec") {
         M1Codec::Store => {
             if body.len() as u64 != raw_len {
                 return Err(raw_len_err("store body length mismatch"));
@@ -614,6 +623,38 @@ mod tests {
         assert_eq!(err.code, ErrorCode::RawLen);
         let err = encode_frame_body(M1Codec::Store, b"", 1024).unwrap_err();
         assert_eq!(err.code, ErrorCode::Frame);
+    }
+
+    #[test]
+    fn paktlz_dispatch_supports_both_codec_ids_and_budget() {
+        use crate::paktlz::{encode_fixture_blocks, FixtureBlock, FixtureToken};
+        let raw = b"paktlz dispatch";
+        let block = FixtureBlock {
+            tokens: vec![FixtureToken {
+                literals: raw.to_vec(),
+                match_len: 0,
+                distance: 0,
+            }],
+            literal_model: 0,
+        };
+        let (body, fixture_raw) = encode_fixture_blocks(&[block], 12).unwrap();
+        assert_eq!(fixture_raw, raw);
+        for codec_id in [0x01u8, 0x02u8] {
+            let decoded = decode_frame_body(codec_id, raw.len() as u64, &body, 24_576).unwrap();
+            assert_eq!(decoded, raw);
+        }
+        assert_eq!(
+            decode_frame_body(0x01, raw.len() as u64, &body, 0)
+                .unwrap_err()
+                .code,
+            ErrorCode::LocalBudget
+        );
+        assert_eq!(
+            decode_frame_body(0x01, raw.len() as u64 + 1, &body, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::RawLen
+        );
     }
 
     #[test]

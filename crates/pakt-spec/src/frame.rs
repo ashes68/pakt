@@ -1,4 +1,7 @@
-use crate::consts::{CODEC_ID_STORE, CODEC_ID_XZ_PASSTHRU, CODEC_ID_ZSTD_PASSTHRU, MAX_FRAME_RAW};
+use crate::consts::{
+    CODEC_ID_PAKTLZ, CODEC_ID_PAKTLZ_HC, CODEC_ID_STORE, CODEC_ID_XZ_PASSTHRU,
+    CODEC_ID_ZSTD_PASSTHRU, MAX_FRAME_RAW,
+};
 use crate::error::{ErrorCode, PaktError};
 use crate::varint;
 
@@ -71,7 +74,10 @@ impl FrameHeader {
                     ));
                 }
             }
-            CODEC_ID_ZSTD_PASSTHRU | CODEC_ID_XZ_PASSTHRU => {
+            CODEC_ID_ZSTD_PASSTHRU
+            | CODEC_ID_XZ_PASSTHRU
+            | CODEC_ID_PAKTLZ
+            | CODEC_ID_PAKTLZ_HC => {
                 if self.body_len == 0 {
                     return Err(PaktError::new(
                         ErrorCode::Frame,
@@ -125,7 +131,11 @@ impl FrameHeader {
         let codec_id = input[0];
         if !matches!(
             codec_id,
-            CODEC_ID_STORE | CODEC_ID_ZSTD_PASSTHRU | CODEC_ID_XZ_PASSTHRU
+            CODEC_ID_STORE
+                | CODEC_ID_PAKTLZ
+                | CODEC_ID_PAKTLZ_HC
+                | CODEC_ID_ZSTD_PASSTHRU
+                | CODEC_ID_XZ_PASSTHRU
         ) {
             return Err(PaktError::new(
                 ErrorCode::Codec,
@@ -153,11 +163,11 @@ impl FrameHeader {
                     ));
                 }
             }
-            CODEC_ID_ZSTD_PASSTHRU => {
+            CODEC_ID_ZSTD_PASSTHRU | CODEC_ID_PAKTLZ | CODEC_ID_PAKTLZ_HC => {
                 if param_count > 1 {
                     return Err(PaktError::new(
                         ErrorCode::Frame,
-                        "zstd codec_params accepts at most one param",
+                        "codec_params accepts at most one param",
                     ));
                 }
                 if param_count == 1 {
@@ -166,7 +176,7 @@ impl FrameHeader {
                     if param != 0 {
                         return Err(PaktError::new(
                             ErrorCode::Codec,
-                            "zstd codec_params[0] must be zero",
+                            "codec_params[0] must be zero in M1/M2-S1",
                         ));
                     }
                 }
@@ -346,7 +356,7 @@ mod tests {
             ErrorCode::Frame
         );
         bad = buf;
-        bad[0] = 0x02;
+        bad[0] = 0x7f;
         assert_eq!(
             FrameHeader::decode_m1(&bad[..len], 8).unwrap_err().code,
             ErrorCode::Codec
@@ -404,6 +414,43 @@ mod tests {
                 .code,
             ErrorCode::Frame
         );
+        // PaktLZ 0x01/0x02 share the same header rules: empty or single zero param.
+        for codec_id in [0x01u8, 0x02u8] {
+            let (paktlz, used) =
+                FrameHeader::decode_m1(&[codec_id, 0, 0, 0, 5, 9], 8).expect("paktlz header");
+            assert_eq!(paktlz.codec_id, codec_id);
+            assert_eq!(used, 6);
+            let (paktlz_zero, used) = FrameHeader::decode_m1(&[codec_id, 0, 0, 1, 0, 5, 9], 8)
+                .expect("paktlz zero param");
+            assert_eq!(paktlz_zero, paktlz);
+            assert_eq!(used, 7);
+            assert_eq!(
+                FrameHeader::decode_m1(&[codec_id, 0, 0, 1, 1, 5, 9], 8)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Codec
+            );
+            assert_eq!(
+                FrameHeader::decode_m1(&[codec_id, 0, 0, 2, 0, 0, 5, 9], 8)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Frame
+            );
+            assert_eq!(
+                FrameHeader::decode_m1(&[codec_id, 0, 0, 0, 5, 0], 8)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Frame
+            );
+        }
+        let header = FrameHeader {
+            codec_id: 0x01,
+            raw_len: 5,
+            body_len: 9,
+        };
+        let mut buf = [0u8; 16];
+        let len = header.encode_m1(&mut buf).expect("encode paktlz header");
+        assert_eq!(&buf[..len], &[0x01, 0, 0, 0, 5, 9]);
         // Encode uses empty params and body_len distinct from raw_len for codecs.
         let header = FrameHeader {
             codec_id: 0x10,

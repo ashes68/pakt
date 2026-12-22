@@ -947,7 +947,7 @@ mod tests {
             ErrorCode::Frame
         );
         let mut bad = base;
-        bad[0] = 0x02;
+        bad[0] = 0x7f;
         assert_eq!(
             parse_brick_frames(&bad, &sb).unwrap_err().code,
             ErrorCode::Codec
@@ -1024,12 +1024,12 @@ mod tests {
         );
         // Unknown codec in the frame header -> E_CODEC.
         let mut bad_codec = frame_plaintext(b"abc").expect("frame plaintext");
-        bad_codec[0] = 0x02;
+        bad_codec[0] = 0x7f;
         assert_eq!(
             decode_single_frame_raw(&bad_codec, &sb).unwrap_err().code,
             ErrorCode::Codec
         );
-        assert_ne!(CODEC_ID_STORE, 0x02);
+        assert_ne!(CODEC_ID_STORE, 0x7f);
     }
 
     #[test]
@@ -1102,6 +1102,54 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn frame_decoders_accept_paktlz_for_both_codec_ids() {
+        use crate::paktlz::{encode_fixture_blocks, FixtureBlock, FixtureToken};
+        let fixture = build_m1_fixture(false).expect("fixture");
+        let sb = fixture.superblock;
+        let block = FixtureBlock {
+            tokens: vec![
+                FixtureToken {
+                    literals: b"paktlz ".to_vec(),
+                    match_len: 6,
+                    distance: 7,
+                },
+                FixtureToken {
+                    literals: b"layout".to_vec(),
+                    match_len: 0,
+                    distance: 0,
+                },
+            ],
+            literal_model: 1,
+        };
+        let (body, raw) = encode_fixture_blocks(&[block], 12).expect("paktlz fixture");
+        assert_eq!(raw, b"paktlz paktlzlayout");
+        let pad = TEST_PAD_UNIT as usize;
+        for codec_id in [0x01u8, 0x02u8] {
+            let header = FrameHeader {
+                codec_id,
+                raw_len: raw.len() as u64,
+                body_len: body.len() as u64,
+            };
+            let mut hdr = [0u8; 32];
+            let n = header.encode_m1(&mut hdr).expect("encode header");
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&hdr[..n]);
+            frame.extend_from_slice(&body);
+            frame.resize(frame.len().div_ceil(pad) * pad, 0);
+            assert_eq!(decode_single_frame_raw(&frame, &sb).unwrap(), raw);
+            let parsed = parse_brick_frames(&frame, &sb).expect("paktlz brick");
+            assert_eq!(parsed.logical, raw);
+            assert_eq!(
+                parsed.frames,
+                vec![FrameSpan {
+                    raw_start: 0,
+                    raw_len: raw.len() as u64
+                }]
+            );
+        }
     }
 
     fn prev_superblock_buffer() -> [u8; SUPERBLOCK_LEN] {

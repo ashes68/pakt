@@ -32,6 +32,10 @@ name = "fuzz-codec-passthrough"
 path = "src/bin/fuzz_codec_passthrough.rs"
 
 [[bin]]
+name = "fuzz-paktlz"
+path = "src/bin/fuzz_paktlz.rs"
+
+[[bin]]
 name = "fuzz-multiframe"
 path = "src/bin/fuzz_multiframe.rs"
 
