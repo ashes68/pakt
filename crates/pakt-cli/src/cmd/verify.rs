@@ -73,9 +73,17 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     println!("OK");
     println!("merkle_root: {}", hexutil::encode(&verified.merkle_root));
     println!("used_mirror: {}", verified.used_mirror);
-    println!(
-        "file: {} ({} bytes)",
-        verified.file_name, verified.file_size
-    );
+    for entry in &verified.entries {
+        match entry.kind {
+            1 => println!("file: {} ({} bytes)", entry.path, entry.size),
+            2 => println!("dir: {}", entry.path),
+            _ => {
+                return Err(CliError::message(
+                    1,
+                    format!("unexpected entry kind in verified archive: {}", entry.kind),
+                ));
+            }
+        }
+    }
     Ok(())
 }

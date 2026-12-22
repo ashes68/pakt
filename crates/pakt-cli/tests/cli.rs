@@ -284,3 +284,194 @@ fn cli_argument_errors_exit_two_without_writing() {
     }
     assert_no_temp_files(dir.path());
 }
+
+#[test]
+fn cli_multi_file_directory_list_verify_extract_roundtrip() {
+    let dir = TestDir::new("multi");
+    let top = dir.path().join("top.txt");
+    fs::write(&top, b"top").unwrap();
+    let tree = dir.path().join("tree");
+    fs::create_dir_all(tree.join("empty_dir")).unwrap();
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    fs::write(tree.join("a.txt"), b"hello").unwrap();
+    fs::write(tree.join("b.bin"), [0u8, 1, 2, 3]).unwrap();
+    fs::write(tree.join("empty.txt"), b"").unwrap();
+    fs::write(tree.join("sub").join("c.bin"), vec![0xABu8; 50]).unwrap();
+    let archive = dir.path().join("multi.pakt");
+    let archive_s = archive.to_str().unwrap();
+
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive_s,
+            "--plaintext",
+            top.to_str().unwrap(),
+            tree.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let out = run(&["inspect", archive_s], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let inspect = stdout(&out);
+    assert!(inspect.contains("total_bricks: 2"), "{inspect}");
+    assert!(inspect.contains("manifest_brick: 1"), "{inspect}");
+
+    let out = run(&["list", archive_s, "--plaintext"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let expected_list = "\
+f 3 top.txt
+d tree
+f 5 tree/a.txt
+f 4 tree/b.bin
+f 0 tree/empty.txt
+d tree/empty_dir
+d tree/sub
+f 50 tree/sub/c.bin
+";
+    assert_eq!(stdout(&out), expected_list);
+
+    let out = run(&["verify", archive_s, "--plaintext"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let verify_text = stdout(&out);
+    assert!(verify_text.contains("OK\n"));
+    assert!(
+        verify_text.contains("file: top.txt (3 bytes)\n"),
+        "{verify_text}"
+    );
+    assert!(verify_text.contains("dir: tree\n"), "{verify_text}");
+    assert!(
+        verify_text.contains("file: tree/empty.txt (0 bytes)\n"),
+        "{verify_text}"
+    );
+    assert!(
+        verify_text.contains("dir: tree/empty_dir\n"),
+        "{verify_text}"
+    );
+    assert!(
+        verify_text.contains("file: tree/sub/c.bin (50 bytes)\n"),
+        "{verify_text}"
+    );
+
+    let out_dir = dir.path().join("out");
+    let out = run(
+        &[
+            "extract",
+            archive_s,
+            "-C",
+            out_dir.to_str().unwrap(),
+            "--plaintext",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(fs::read(out_dir.join("top.txt")).unwrap(), b"top");
+    assert_eq!(
+        fs::read(out_dir.join("tree").join("a.txt")).unwrap(),
+        b"hello"
+    );
+    assert_eq!(
+        fs::read(out_dir.join("tree").join("b.bin")).unwrap(),
+        [0u8, 1, 2, 3]
+    );
+    assert_eq!(
+        fs::read(out_dir.join("tree").join("empty.txt")).unwrap(),
+        b""
+    );
+    assert_eq!(
+        fs::read(out_dir.join("tree").join("sub").join("c.bin")).unwrap(),
+        vec![0xABu8; 50]
+    );
+    assert!(out_dir.join("tree").join("empty_dir").is_dir());
+    assert_no_temp_files(&out_dir);
+    assert_no_temp_files(&out_dir.join("tree"));
+    assert_no_temp_files(dir.path());
+}
+
+#[test]
+fn cli_empty_directory_only_archive_roundtrips() {
+    let dir = TestDir::new("emptydir");
+    let only = dir.path().join("only_empty");
+    fs::create_dir_all(only.join("nested_empty")).unwrap();
+    let archive = dir.path().join("empty_dir.pakt");
+    let archive_s = archive.to_str().unwrap();
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive_s,
+            "--plaintext",
+            only.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = run(&["inspect", archive_s], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let inspect = stdout(&out);
+    assert!(inspect.contains("total_bricks: 1"), "{inspect}");
+    assert!(inspect.contains("manifest_brick: 0"), "{inspect}");
+
+    let out = run(&["list", archive_s, "--plaintext"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "d only_empty\nd only_empty/nested_empty\n");
+
+    let out_dir = dir.path().join("out");
+    let out = run(
+        &[
+            "extract",
+            archive_s,
+            "-C",
+            out_dir.to_str().unwrap(),
+            "--plaintext",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(out_dir.join("only_empty").is_dir());
+    assert!(out_dir.join("only_empty").join("nested_empty").is_dir());
+}
+
+#[test]
+fn cli_large_file_splits_into_multiple_frames_and_roundtrips() {
+    let dir = TestDir::new("large");
+    let input = dir.path().join("big.bin");
+    let size = 8 * 1024 * 1024 + 123;
+    let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    fs::write(&input, &data).unwrap();
+    let archive = dir.path().join("big.pakt");
+    let archive_s = archive.to_str().unwrap();
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive_s,
+            "--plaintext",
+            input.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = run(&["inspect", archive_s], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let inspect = stdout(&out);
+    assert!(inspect.contains("total_bricks: 3"), "{inspect}");
+    assert!(inspect.contains("manifest_brick: 2"), "{inspect}");
+
+    let out_dir = dir.path().join("out");
+    let out = run(
+        &[
+            "extract",
+            archive_s,
+            "-C",
+            out_dir.to_str().unwrap(),
+            "--plaintext",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(fs::read(out_dir.join("big.bin")).unwrap(), data);
+    assert_no_temp_files(&out_dir);
+}

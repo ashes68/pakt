@@ -1,7 +1,7 @@
 # Pakt — M1 规格勘误与实现口径 v0.1
 
 日期：2026-12-22
-状态：M1 开工前冻结（M1-S0）
+状态：M1 开工前冻结（M1-S0）；2026-12-22 M1-S2 补充 E03 EXTENTS 规范排序键修正说明
 适用：`Pakt-格式项目规划与技术规格-v0.7.md` 的 M1 里程碑；基线为 M0 签核（`docs/M0签核记录-v1.md`、提交 `e470c67`）与 M0 勘误 v0.4.1–v0.4.4。
 
 规则：本勘误只补全规格 v0.7 在 M1 实现前必须确定的字节级边界与错误码口径，**不改变任何 M0 冻结字节、偏移、公式和 `vectors/v0`**。与规格 v0.7 冲突处以本勘误为准，并在下文登记理由。M1 新增向量另立 `vectors/v1/`（`vector_set = v1`），不复用、不修改 `vectors/v0/`。
@@ -54,7 +54,8 @@
 6. 全局一致性：
    - 所有条目的 extents 展平到 `(brick_index, raw_offset, length)`，同一砖内任意两条（含不同条目）不得重叠 → `E_FORMAT`；
    - `entry_index < FILES 条目数`；文件条目 `size == 该条目全部 extent.length 之和`；目录条目（kind=2）不得有 extent；`size == 0` 的文件必须零 extent → `E_FORMAT`；
-   - extents 排序沿用 `(entry_index, raw_offset)` 严格升序的规范序（`E_CANON`）；FILES 条目按路径字节序严格升序（`E_CANON`）。
+   - extents 规范排序键为 **`(entry_index, brick_index, raw_offset)` 严格升序**（`E_CANON`）；FILES 条目按路径字节序严格升序（`E_CANON`）。
+     - 2026-12-22 M1-S2 修正：规范 v0.7 与本节初稿将排序键写为 `(entry_index, raw_offset)`，但第 5 条已规定 `raw_offset` 是**砖内逻辑字节流坐标**且文件可跨砖；同一文件跨砖时下一条 extent 的 `raw_offset` 必然回到 0（或更小），原键无法满足严格升序。因此必须把 `brick_index` 纳入排序键；同一 `(entry_index, brick_index)` 内 `raw_offset` 仍严格递增。该修正只明确规范序的字节级判定，不改变任何 M0 冻结字节或 `vectors/v0`，M1 新向量的清单编码按此执行。
 7. M1 编码器打包规则（确定性）：
    - 按 FILES 路径字节序遍历文件条目；文件按 `max_frame_raw` 切块，每块 1 帧（STORE 或选定 codec），帧不跨砖；
    - 依次把帧放入当前砖；若加入下一帧会使当前砖全部帧 `raw_len` 之和超过 `max_frame_raw`，则开新砖（所以小文件可共享一砖；单砖逻辑长度 ≤ `max_frame_raw`）；空文件不产生帧与 extent；全空归档 `D = 0`，`manifest_brick = 0`；

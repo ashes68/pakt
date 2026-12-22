@@ -4,8 +4,9 @@ use crate::archive::verify_and_open;
 use crate::cmd::{resolve_secret, set_once};
 use crate::error::CliError;
 use crate::fsutil::{read_archive_file, write_new_atomic};
+use pakt_spec::error::{ErrorCode, PaktError};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const USAGE: &str =
     "usage: pakt extract ARCHIVE -C DIR (--plaintext | -p PASS | --password-file F)";
@@ -70,12 +71,54 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     if !dir_path.is_dir() {
         return Err(CliError::arg("output path is not a directory"));
     }
-    let dest = dir_path.join(&verified.file_name);
-    write_new_atomic(&dest, verified.file_bytes())?;
-    println!(
-        "extracted {} ({} bytes)",
-        dest.display(),
-        verified.file_size
-    );
+    for entry in &verified.entries {
+        let dest = join_archive_path(dir_path, &entry.path)?;
+        match entry.kind {
+            2 => {
+                match fs::symlink_metadata(&dest) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => {
+                        return Err(CliError::pakt(PaktError::new(
+                            ErrorCode::Path,
+                            "destination directory path is occupied by a non-directory",
+                        )));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(CliError::io("stat destination directory", err)),
+                }
+                fs::create_dir_all(&dest)
+                    .map_err(|e| CliError::io("create extracted directory", e))?;
+                println!("extracted {}/ (directory)", entry.path);
+            }
+            1 => {
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| CliError::io("create extracted parent directory", e))?;
+                }
+                write_new_atomic(&dest, &entry.data)?;
+                println!("extracted {} ({} bytes)", entry.path, entry.size);
+            }
+            _ => {
+                return Err(CliError::message(
+                    1,
+                    format!("unexpected entry kind in verified archive: {}", entry.kind),
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+fn join_archive_path(root: &Path, archive_path: &str) -> Result<PathBuf, CliError> {
+    let mut dest = root.to_path_buf();
+    for component in archive_path.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(CliError::pakt(PaktError::new(
+                ErrorCode::Path,
+                "invalid archive path component",
+            )));
+        }
+        dest.push(component);
+    }
+    Ok(dest)
 }

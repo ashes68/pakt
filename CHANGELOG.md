@@ -4,12 +4,19 @@
 
 ## M1（2026-12-22 ~ ）— 可用归档 MVP
 
+### M1-S2 多帧砖、多文件闭环与 EXTENTS 排序修正（2026-12-22）
+
+- `pakt-spec`：新增 `FrameHeader::decode_m1`（强制 `frame_flags=0`/`filter_count=0`/STORE `param_count=0`、`raw_len ∈ [1,max_frame_raw]`、STORE `body_len==raw_len`；0x10/0x11 留 S4）；EXTENTS 规范排序键修正为 `(entry_index, brick_index, raw_offset)` 严格升序（跨砖时 `raw_offset` 可回退），并更新勘误 E03 说明与单测。
+- `pakt-cli`：`layout::parse_brick_frames` 实现普通砖多帧 STORE 解析、砖逻辑流拼接与填充边界；`verify_and_open_source` 支持多文件 FILES/EXTENTS 校验（跨帧/重叠/长度/entry_index/目录 extent/空文件/空目录等负向表全拒）；新增确定性 `build_m1_archive(_with_options)`（多文件、共享砖、跨帧/跨砖、空文件/空目录、M1 `pakt-m1` 元数据）；CLI `pack` 支持多输入与目录递归（拒绝符号链接/非普通文件）、新增 `list`、`extract` 创建目录/空目录、`verify` 逐条输出。
+- 兼容与边界：M0 黄金向量逐字节不变；`vectors/v0` 与 `docs/spec-pakt-1.md` 未改；未新增依赖/向量；完整 NFC/折叠/保留名、`--loose-names`、zstd/XZ 与按需随机提取端到端验收留后续步骤。
+- 测试与门禁：**126 passed, 0 failed**（较 M1-S1 +10）；fmt/clippy `-D warnings`/vectors v0 13/13 + v1 1/1/release CLI/cargo-deny/cargo-audit/actionlint 本地通过；M1-S1 已推送 `9d65211` 且用户确认 GitHub Actions 全绿；M1-S2 尚未推送。
+
 ### M1-S1 多砖清单与位置读（2026-12-22）
 
 - `pakt-spec`：新增通用 `decode_manifest`（节 ID 严格升序、重复/乱序 `E_CANON`、未知节按长度跳过、缺必需节或节尾多余字节 `E_FORMAT`）；保留 `decode_manifest_min`。
 - `pakt-cli`：新增 `BrickSource` 位置读 trait、`MemorySource`、`FileSource`；新增 `layout` 模块（M1-E02 目录静态校验、固定三步 O(1) 读砖、M1-E07 世代链只读校验、单帧 STORE 解析、M1-E01 多砖清单切片/拼接）；`verify_and_open_source` 接入上述流程并移除 M0 固定单砖清单/末尾限制，保留 `vectors/v0` 与 M0 归档逐字节兼容。
 - `pakt-conformance` + `vectors/v1/`：新增 V1.00 向量（281 B 清单跨两砖、3 砖、13,519 B 明文归档，SHA-256 `366f85ae…b0d442e`）及 1 行 `MANIFEST.txt`；`pakt-vectors check` 支持 v0/v1 目录路由；CI Golden vectors 同时检查 v0 与 v1。
-- 测试：**116 passed, 0 failed**（较 M0 基线 +16）；fmt/clippy `-D warnings`/cargo-deny/cargo-audit/actionlint 本地通过；独立 Python 复现暂仍只覆盖 v0，远程 CI 待用户确认推送后补记。
+- 测试：**116 passed, 0 failed**（较 M0 基线 +16）；fmt/clippy `-D warnings`/cargo-deny/cargo-audit/actionlint 本地通过；独立 Python 复现暂仍只覆盖 v0；推送 `9d65211` 后用户确认 GitHub Actions 三作业全绿（未记录 run ID）。
 
 ### 工具链补丁（2026-12-22）
 

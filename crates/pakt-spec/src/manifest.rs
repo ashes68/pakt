@@ -440,7 +440,14 @@ impl<'a> ExtentsView<'a> {
 pub struct ExtentsIter<'a> {
     remaining: u64,
     rest: &'a [u8],
-    prev: Option<(u64, u64)>,
+    prev: Option<(u64, u64, u64)>,
+}
+
+/// Canonical EXTENTS order: grouped by entry, then brick, then raw offset.
+/// A file split across frames/bricks necessarily resets `raw_offset` to 0 in
+/// its next brick, so brick_index is part of the strict ordering key.
+fn extent_order_key(extent: &Extent) -> (u64, u64, u64) {
+    (extent.entry_index, extent.brick_index, extent.raw_offset)
 }
 
 impl Iterator for ExtentsIter<'_> {
@@ -458,15 +465,14 @@ impl Iterator for ExtentsIter<'_> {
                 return Some(Err(err));
             }
         };
-        if let Some((entry_index, raw_offset)) = self.prev {
-            if entry_index > extent.entry_index
-                || (entry_index == extent.entry_index && raw_offset >= extent.raw_offset)
-            {
+        let key = extent_order_key(&extent);
+        if let Some(prev) = self.prev {
+            if prev >= key {
                 self.remaining = 0;
                 return Some(Err(canon_err("extents not strictly sorted")));
             }
         }
-        self.prev = Some((extent.entry_index, extent.raw_offset));
+        self.prev = Some(key);
         self.rest = &self.rest[r.pos..];
         self.remaining -= 1;
         Some(Ok(extent))
@@ -503,16 +509,15 @@ pub fn encode_extents(extents: &[Extent], out: &mut [u8]) -> Result<usize, PaktE
     }
     let mut pos = 0;
     put_varint(out, &mut pos, extents.len() as u64)?;
-    let mut prev: Option<(u64, u64)> = None;
+    let mut prev: Option<(u64, u64, u64)> = None;
     for extent in extents {
-        if let Some((entry_index, raw_offset)) = prev {
-            if entry_index > extent.entry_index
-                || (entry_index == extent.entry_index && raw_offset >= extent.raw_offset)
-            {
+        let key = extent_order_key(extent);
+        if let Some(prev) = prev {
+            if prev >= key {
                 return Err(canon_err("extents not strictly sorted"));
             }
         }
-        prev = Some((extent.entry_index, extent.raw_offset));
+        prev = Some(key);
         put_varint(out, &mut pos, extent.entry_index)?;
         put_varint(out, &mut pos, extent.brick_index)?;
         put_varint(out, &mut pos, extent.raw_offset)?;
@@ -525,17 +530,16 @@ pub fn decode_extents(input: &[u8]) -> Result<(ExtentsView<'_>, usize), PaktErro
     let mut r = Reader::new(input);
     let count = r.varint()?;
     let body_start = r.pos;
-    let mut prev: Option<(u64, u64)> = None;
+    let mut prev: Option<(u64, u64, u64)> = None;
     for _ in 0..count {
         let extent = parse_extent(&mut r)?;
-        if let Some((entry_index, raw_offset)) = prev {
-            if entry_index > extent.entry_index
-                || (entry_index == extent.entry_index && raw_offset >= extent.raw_offset)
-            {
+        let key = extent_order_key(&extent);
+        if let Some(prev) = prev {
+            if prev >= key {
                 return Err(canon_err("extents not strictly sorted"));
             }
         }
-        prev = Some((extent.entry_index, extent.raw_offset));
+        prev = Some(key);
     }
     let view = ExtentsView {
         count,
@@ -878,6 +882,72 @@ mod tests {
         ];
         assert_eq!(
             encode_extents(&extents, &mut buf).unwrap_err().code,
+            ErrorCode::Canon
+        );
+
+        // A file crossing bricks resets raw_offset to 0 in the next brick;
+        // canonical ordering is (entry_index, brick_index, raw_offset).
+        let multi = [
+            Extent {
+                entry_index: 0,
+                brick_index: 0,
+                raw_offset: 5,
+                length: 3,
+            },
+            Extent {
+                entry_index: 0,
+                brick_index: 1,
+                raw_offset: 0,
+                length: 3,
+            },
+            Extent {
+                entry_index: 1,
+                brick_index: 1,
+                raw_offset: 3,
+                length: 1,
+            },
+        ];
+        let len = encode_extents(&multi, &mut buf).expect("multi-brick extents");
+        let (view, used) = decode_extents(&buf[..len]).expect("decode multi-brick extents");
+        assert_eq!(used, len);
+        assert_eq!(view.count, 3);
+        let decoded: std::vec::Vec<Extent> = view.iter().map(|e| e.expect("valid")).collect();
+        assert_eq!(decoded, multi);
+
+        let bad_same_brick = [
+            Extent {
+                entry_index: 0,
+                brick_index: 1,
+                raw_offset: 4,
+                length: 1,
+            },
+            Extent {
+                entry_index: 0,
+                brick_index: 1,
+                raw_offset: 4,
+                length: 1,
+            },
+        ];
+        assert_eq!(
+            encode_extents(&bad_same_brick, &mut buf).unwrap_err().code,
+            ErrorCode::Canon
+        );
+        let bad_brick = [
+            Extent {
+                entry_index: 0,
+                brick_index: 1,
+                raw_offset: 0,
+                length: 1,
+            },
+            Extent {
+                entry_index: 0,
+                brick_index: 0,
+                raw_offset: 9,
+                length: 1,
+            },
+        ];
+        assert_eq!(
+            encode_extents(&bad_brick, &mut buf).unwrap_err().code,
             ErrorCode::Canon
         );
     }

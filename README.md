@@ -4,21 +4,21 @@
 
 Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：目标是把压缩、认证加密、收件人加密、签名、可验证完整性与自愈条带放进同一个离线容器，后缀 `.pakt`。
 
-**当前状态：M0 完成；M1-S0 完成（范围冻结 + 双平台 CI）；M1-S1 本地门禁完成（多砖清单、位置读、世代链只读、`vectors/v1` 起步，待推送 CI 闭合）**——PAKT-1 最小规格已冻结，已实现单文件明文/口令归档的密码层、一致性向量与最小 CLI；M1 继续推进多文件、多帧、完整路径安全与 zstd/XZ 透传（见 `docs/M1范围冻结-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`）。
+**当前状态：M0 完成；M1-S0 完成（范围冻结 + 双平台 CI）；M1-S1 完成（多砖清单、位置读、世代链只读、`vectors/v1` 起步；推送 `9d65211` 后用户确认 GitHub Actions 全绿）；M1-S2 本地门禁完成（多帧砖、多文件 FILES/EXTENTS、0 字节/空目录边界、`pack/extract/list/verify` 多文件闭环，待推送 CI 闭合）**——PAKT-1 最小规格已冻结；M1 继续推进完整路径安全与 zstd/XZ 透传（见 `docs/M1范围冻结-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`）。
 
 ## M0 已实现
 
 - `pakt-spec`（`no_std` + `#![forbid(unsafe_code)]`）：常量/22 个错误码、规范 varint、CRC32C、Superblock 512 B 双副本选择、KeySlot、BrickHeader/FrameHeader、BrickDirectory、最小清单（META/FILES/EXTENTS）、Merkle、名称策略 M0 子集。
 - `pakt-crypto`：Argon2id、HKDF-SHA-256、XChaCha20-Poly1305、KeySlot 口令/密钥文件/明文槽、砖 AEAD、`sb_mac`、Merkle。
-- `pakt-cli`：`pack` / `extract` / `inspect` / `verify`（单文件；明文或口令；两阶段落盘；统一错误码退出）。
+- `pakt-cli`：`pack` / `extract` / `inspect` / `verify`（M0 基线为单文件；明文或口令；两阶段落盘；统一错误码退出）。
 - `pakt-conformance` + `vectors/v0/`：13 条冻结黄金向量（MANIFEST SHA-256 固定），Rust 生成器/校验器与独立 Python 复现脚本。
 - 测试与证据：100 个 Rust 测试（M0 基线）；4 入口各 10^6 次确定性 fuzz、V0.10a/10b 逐字节篡改审计、8 MiB 基准（明文 verify 峰值 RSS 22,616 KiB ≤ 24,576 KiB）、cargo-deny / cargo-audit 通过。
 
-## M1-S1 进展（本地）
+## M1 进展
 
-- `decode_manifest` 通用清单节解析（严格升序 + 未知节跳过）；`BrickSource` 位置读（`MemorySource`/`FileSource`）；目录静态校验、三步 O(1) 读砖、世代链只读校验、多砖清单拼接。
-- `pakt-cli` 的 `verify_and_open_source` 已按超块 `manifest_brick` 定位并校验多砖清单，兼容 M0/v0 冻结字节。
-- `vectors/v1/`：V1.00 起步向量（281 B 清单跨两砖、3 砖、13,519 B 归档）与 `MANIFEST.txt`；当前 workspace 共 116 个 Rust 测试通过。
+- **M1-S1（完成，CI 全绿）**：`decode_manifest` 通用清单节解析（严格升序 + 未知节跳过）；`BrickSource` 位置读（`MemorySource`/`FileSource`）；目录静态校验、三步 O(1) 读砖、世代链只读校验、多砖清单拼接；`verify_and_open_source` 按超块 `manifest_brick` 定位并校验多砖清单，兼容 M0/v0 冻结字节；`vectors/v1/` V1.00 向量（281 B 清单跨两砖、3 砖、13,519 B 归档）。
+- **M1-S2（本地门禁完成，待推送）**：`parse_brick_frames` 支持 STORE 多帧砖与零填充边界；`verify_and_open` 校验多文件 FILES/EXTENTS（跨帧、重叠、长度、目录 extent 负向表全拒）；确定性 `build_m1_archive` 支持多文件、共享砖、跨帧/跨砖、空文件/空目录；CLI `pack` 支持多输入与目录递归、`list` 新增、`extract` 落盘目录/空目录、`verify` 逐条输出；修正 EXTENTS 规范排序键为 `(entry_index, brick_index, raw_offset)`（见勘误 E03）。
+- 当前 workspace 共 **126 个 Rust 测试**通过（fmt/clippy/vectors v0+v1/release CLI/cargo-deny/cargo-audit/actionlint 本地通过）；完整 NFC/折叠/保留名、`--loose-names`、zstd/XZ 透传与按需随机提取端到端验收留 M1-S3 以后。
 
 ## 快速使用
 

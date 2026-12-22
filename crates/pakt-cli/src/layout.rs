@@ -309,6 +309,109 @@ pub fn decode_single_frame_span(
     Ok((used, raw_len))
 }
 
+/// Frame interval in a brick's logical byte stream (M1-E03 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSpan {
+    pub raw_start: u64,
+    pub raw_len: u64,
+}
+
+/// Parsed brick plaintext: STORE output bytes plus frame spans.
+#[derive(Debug, Clone)]
+pub struct ParsedBrick {
+    pub logical: Vec<u8>,
+    pub frames: Vec<FrameSpan>,
+}
+
+/// Parse a multi-frame brick plaintext (M1-E03 §2–§4, STORE only in S2).
+///
+/// The logical byte stream is the concatenation of decoded frame outputs;
+/// padding is zero and shorter than `pad_unit`; at least one frame is required.
+pub fn parse_brick_frames(opened: &[u8], sb: &Superblock) -> Result<ParsedBrick, PaktError> {
+    let pad = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
+    if pad == 0 || opened.len() % pad != 0 {
+        return Err(err(
+            ErrorCode::RawLen,
+            "brick plaintext length is not pad_unit aligned",
+        ));
+    }
+    let max_frame_raw = u64::from(sb.max_frame_raw);
+    let mut logical = Vec::new();
+    let mut frames: Vec<FrameSpan> = Vec::new();
+    let mut pos = 0usize;
+    while pos < opened.len() {
+        let remaining = &opened[pos..];
+        if remaining.iter().all(|&b| b == 0) {
+            if remaining.len() < pad {
+                break;
+            }
+            if frames.is_empty() {
+                return Err(err(
+                    ErrorCode::Frame,
+                    "all-zero brick plaintext contains no frame",
+                ));
+            }
+            return Err(err(
+                ErrorCode::RawLen,
+                "frame padding must be shorter than pad_unit",
+            ));
+        }
+        let (header, header_len) = match FrameHeader::decode_m1(remaining, max_frame_raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                // A single flipped byte inside trailing zero padding must map
+                // to E_RAW_LEN, not to a spurious frame header error.
+                let isolated = !frames.is_empty()
+                    && remaining.len() < pad
+                    && remaining.iter().filter(|&&b| b != 0).count() <= 1;
+                if isolated {
+                    return Err(PaktError::new(
+                        ErrorCode::RawLen,
+                        "frame padding must be zero",
+                    ));
+                }
+                return Err(err);
+            }
+        };
+        let raw_len = to_usize(header.raw_len, "frame raw_len overflow")?;
+        let body_len = to_usize(header.body_len, "frame body_len overflow")?;
+        let body_start = pos
+            .checked_add(header_len)
+            .ok_or_else(|| PaktError::new(ErrorCode::RawLen, "frame body offset overflow"))?;
+        let body_end = body_start
+            .checked_add(body_len)
+            .ok_or_else(|| PaktError::new(ErrorCode::RawLen, "frame body end overflow"))?;
+        if body_end > opened.len() {
+            return Err(PaktError::new(
+                ErrorCode::RawLen,
+                "frame body exceeds brick plaintext",
+            ));
+        }
+        let body = opened
+            .get(body_start..body_end)
+            .ok_or_else(|| PaktError::new(ErrorCode::RawLen, "frame body out of range"))?;
+        if body.len() != raw_len {
+            return Err(PaktError::new(
+                ErrorCode::RawLen,
+                "STORE frame body_len does not equal raw_len",
+            ));
+        }
+        let raw_start = u64::try_from(logical.len())
+            .map_err(|_| PaktError::new(ErrorCode::RawLen, "logical stream offset overflow"))?;
+        logical.reserve(raw_len);
+        logical.extend_from_slice(body);
+        frames.push(FrameSpan {
+            raw_start,
+            raw_len: header.raw_len,
+        });
+        pos = body_end;
+    }
+    if frames.is_empty() {
+        return Err(err(ErrorCode::Frame, "brick plaintext contains no frame"));
+    }
+    Ok(ParsedBrick { logical, frames })
+}
+
 /// Convenience slice view over [`decode_single_frame_span`].
 pub fn decode_single_frame_raw<'a>(
     opened: &'a [u8],
@@ -453,6 +556,7 @@ mod tests {
     use crate::source::MemorySource;
     use crate::testutil::{
         build_m1_fixture, frame_plaintext, v1_archive_bytes, v1_manifest_bytes, M1Fixture,
+        TEST_MAX_FRAME_RAW, TEST_PAD_UNIT,
     };
     use pakt_spec::consts::{CODEC_ID_STORE, MAX_BRICK_STORED};
     use pakt_spec::superblock::{select_from_tail, SB_FLAG_FEC};
@@ -780,6 +884,124 @@ mod tests {
                 .unwrap_err()
                 .code,
             ErrorCode::Format
+        );
+    }
+
+    fn multi_frame_plaintext(frames: &[&[u8]]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for frame in frames {
+            let header = FrameHeader::store(frame.len() as u64);
+            let mut hdr = [0u8; 16];
+            let hdr_len = header.encode(&mut hdr).expect("encode header");
+            raw.extend_from_slice(&hdr[..hdr_len]);
+            raw.extend_from_slice(frame);
+        }
+        let pad = TEST_PAD_UNIT as usize;
+        let total = raw.len().div_ceil(pad) * pad;
+        raw.resize(total, 0);
+        raw
+    }
+
+    #[test]
+    fn multi_frame_parser_produces_logical_stream_and_spans() {
+        let fixture = build_m1_fixture(false).expect("fixture");
+        let sb = fixture.superblock;
+        let plain = multi_frame_plaintext(&[b"ab", b"cde", b"f"]);
+        let parsed = parse_brick_frames(&plain, &sb).expect("multi-frame brick");
+        assert_eq!(parsed.logical, b"abcdef");
+        assert_eq!(
+            parsed.frames,
+            vec![
+                FrameSpan {
+                    raw_start: 0,
+                    raw_len: 2
+                },
+                FrameSpan {
+                    raw_start: 2,
+                    raw_len: 3
+                },
+                FrameSpan {
+                    raw_start: 5,
+                    raw_len: 1
+                },
+            ]
+        );
+
+        // raw_len == 0 in the second frame -> E_FRAME.
+        let mut zero_len = multi_frame_plaintext(&[b"ab", b"cde"]);
+        zero_len[12] = 0;
+        zero_len[13] = 0;
+        assert_eq!(
+            parse_brick_frames(&zero_len, &sb).unwrap_err().code,
+            ErrorCode::Frame
+        );
+
+        // Frame flags / filters / codec / raw_len limit errors.
+        let base = multi_frame_plaintext(&[b"a"]);
+        let mut bad = base.clone();
+        bad[1] = 1;
+        assert_eq!(
+            parse_brick_frames(&bad, &sb).unwrap_err().code,
+            ErrorCode::Frame
+        );
+        let mut bad = base.clone();
+        bad[2] = 1;
+        assert_eq!(
+            parse_brick_frames(&bad, &sb).unwrap_err().code,
+            ErrorCode::Frame
+        );
+        let mut bad = base;
+        bad[0] = 0x02;
+        assert_eq!(
+            parse_brick_frames(&bad, &sb).unwrap_err().code,
+            ErrorCode::Codec
+        );
+
+        let long = vec![0x5Au8; TEST_MAX_FRAME_RAW as usize + 1];
+        let plain = multi_frame_plaintext(&[&long]);
+        assert_eq!(
+            parse_brick_frames(&plain, &sb).unwrap_err().code,
+            ErrorCode::Frame
+        );
+
+        // All-zero plaintext (no frame) -> E_FRAME.
+        let zeros = vec![0u8; TEST_PAD_UNIT as usize];
+        assert_eq!(
+            parse_brick_frames(&zeros, &sb).unwrap_err().code,
+            ErrorCode::Frame
+        );
+
+        // Body length beyond plaintext remaining -> E_RAW_LEN: fill the
+        // 4096-byte plaintext with 30 x 127-byte frames, then keep a truncated
+        // 31st frame header at offset 3990.
+        let frame_body = vec![0x5Au8; 127];
+        let mut overflowing = Vec::new();
+        for _ in 0..30 {
+            let header = FrameHeader::store(127);
+            let mut hdr = [0u8; 16];
+            let hdr_len = header.encode(&mut hdr).expect("encode header");
+            overflowing.extend_from_slice(&hdr[..hdr_len]);
+            overflowing.extend_from_slice(&frame_body);
+        }
+        let header = FrameHeader::store(127);
+        let mut hdr = [0u8; 16];
+        let hdr_len = header.encode(&mut hdr).expect("encode header");
+        overflowing.extend_from_slice(&hdr[..hdr_len]);
+        overflowing.extend_from_slice(&frame_body);
+        assert!(overflowing.len() > TEST_PAD_UNIT as usize);
+        overflowing.truncate(TEST_PAD_UNIT as usize);
+        assert_eq!(
+            parse_brick_frames(&overflowing, &sb).unwrap_err().code,
+            ErrorCode::RawLen
+        );
+
+        // Non-zero trailing padding (single flipped byte) -> E_RAW_LEN.
+        let mut bad_pad = multi_frame_plaintext(&[b"abc"]);
+        let pad_pos = 6 + 3;
+        bad_pad[pad_pos] = 1;
+        assert_eq!(
+            parse_brick_frames(&bad_pad, &sb).unwrap_err().code,
+            ErrorCode::RawLen
         );
     }
 

@@ -5,10 +5,11 @@ use crate::error::CliError;
 
 pub const USAGE: &str = "\
 usage:
-  pakt pack    -o out.pakt (--plaintext | -p PASS | --password-file F) INPUTFILE
+  pakt pack    -o out.pakt (--plaintext | -p PASS | --password-file F) INPUT...
   pakt extract ARCHIVE -C DIR (--plaintext | -p PASS | --password-file F)
   pakt inspect ARCHIVE [--all-fields]
   pakt verify  ARCHIVE (--plaintext | -p PASS | --password-file F) [--expect-root HEX]
+  pakt list    ARCHIVE (--plaintext | -p PASS | --password-file F)
   pakt --help | --version
 
 Password may also be supplied via PAKT_PASSWORD when no secret flag is given.";
@@ -31,6 +32,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         "extract" => cmd::extract::run(rest),
         "inspect" => cmd::inspect::run(rest),
         "verify" => cmd::verify::run(rest),
+        "list" => cmd::list::run(rest),
         other => Err(CliError::arg(format!("unknown command: {other}\n{USAGE}"))),
     }
 }

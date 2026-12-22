@@ -355,6 +355,168 @@ pub fn build_generation2_empty_archive(
     Ok((bytes, prev_offset, brick_offset))
 }
 
+/// Build a custom M1 archive from arbitrary manifest tables and per-brick
+/// frame raw payloads. Used by negative tests to exercise semantic checks
+/// that the strict builder refuses to produce.
+pub fn build_custom_m1_archive(
+    meta: &Meta,
+    files: &[FileEntry<'_>],
+    extents: &[Extent],
+    data_bricks: &[Vec<Vec<u8>>],
+    max_frame_raw: u32,
+    pad_unit: u32,
+) -> Result<Vec<u8>, PaktError> {
+    if max_frame_raw == 0 || !pakt_spec::consts::PAD_UNITS.contains(&pad_unit) {
+        return Err(format_err("invalid test frame options"));
+    }
+    let max_raw = max_frame_raw as usize;
+    let pad = pad_unit as usize;
+    let mut manifest = vec![0u8; 65_536];
+    let written = encode_manifest_min(meta, files, extents, &mut manifest)?;
+    manifest.truncate(written);
+    let manifest_chunks: Vec<&[u8]> = manifest.chunks(max_raw).collect();
+    if manifest_chunks.is_empty() {
+        return Err(format_err("test manifest is empty"));
+    }
+
+    let mut frame_groups: Vec<Vec<Vec<u8>>> =
+        Vec::with_capacity(data_bricks.len() + manifest_chunks.len());
+    for frames in data_bricks {
+        if frames.is_empty() {
+            return Err(format_err("test data brick must have a frame"));
+        }
+        frame_groups.push(frames.clone());
+    }
+    for chunk in &manifest_chunks {
+        frame_groups.push(vec![(*chunk).to_vec()]);
+    }
+
+    let mut plaintexts = Vec::with_capacity(frame_groups.len());
+    for frames in &frame_groups {
+        let mut plain = Vec::new();
+        for raw in frames {
+            if raw.is_empty() || raw.len() > max_raw {
+                return Err(format_err("test frame raw length out of range"));
+            }
+            let header = FrameHeader::store(raw.len() as u64);
+            let mut hdr = [0u8; 16];
+            let hdr_len = header.encode(&mut hdr)?;
+            plain.extend_from_slice(&hdr[..hdr_len]);
+            plain.extend_from_slice(raw);
+        }
+        let padded = plain
+            .len()
+            .checked_next_multiple_of(pad)
+            .ok_or_else(|| format_err("test brick padding overflow"))?;
+        plain.resize(padded, 0);
+        if padded + 16 > pakt_spec::consts::MAX_BRICK_STORED as usize {
+            return Err(format_err("test brick exceeds stored cap"));
+        }
+        plaintexts.push(plain);
+    }
+
+    let dek = [0u8; 32];
+    let mut bricks = Vec::with_capacity(plaintexts.len());
+    for (i, plain) in plaintexts.iter().enumerate() {
+        bricks.push(seal_brick(&dek, i as u64, 0, plain)?);
+    }
+    let hdrs: Vec<[u8; BRICK_HEADER_LEN]> = bricks
+        .iter()
+        .map(|b| header_bytes(&b.header))
+        .collect::<Result<_, _>>()?;
+    let total = bricks.len();
+    let mut brick_offsets = Vec::with_capacity(total);
+    let mut next = 0u64;
+    for brick in &bricks {
+        brick_offsets.push(next);
+        let len = (BRICK_HEADER_LEN as u64)
+            .checked_add(brick.payload.len() as u64)
+            .ok_or_else(|| format_err("brick length overflow"))?;
+        next = next
+            .checked_add(len)
+            .ok_or_else(|| format_err("brick offset overflow"))?;
+    }
+    let brick_dir_offset = next;
+    let mut brick_dir = vec![0u8; total * BRICK_DIR_ENTRY_LEN];
+    for (i, brick) in bricks.iter().enumerate() {
+        let entry = DirectoryEntry {
+            brick_offset: brick_offsets[i],
+            stored_len: brick.header.stored_len,
+            flags: brick.header.flags,
+            reserved: brick.header.reserved,
+        };
+        let start = i * BRICK_DIR_ENTRY_LEN;
+        if entry.encode(&mut brick_dir[start..start + BRICK_DIR_ENTRY_LEN])? != BRICK_DIR_ENTRY_LEN
+        {
+            return Err(format_err("directory entry length mismatch"));
+        }
+    }
+    let key_slot = wrap_plain_slot("plain")?;
+    let key_slots_offset = brick_dir_offset + brick_dir.len() as u64;
+    let superblock_offset = key_slots_offset + key_slot.len() as u64;
+    let file_len = superblock_offset + 2 * SUPERBLOCK_LEN as u64;
+
+    let leaves: Vec<[u8; 32]> = bricks
+        .iter()
+        .map(|b| leaf_hash(&b.header, &b.payload))
+        .collect::<Result<_, _>>()?;
+    let merkle = merkle_root(&leaves)?;
+    let brick_dir_hash = blake3_hash(&brick_dir);
+    let key_slots_hash = blake3_hash(&key_slot);
+    let manifest_brick = data_bricks.len() as u64;
+    let manifest_brick_count = manifest_chunks.len() as u32;
+    let sb_base = Superblock {
+        format_version: FORMAT_VERSION,
+        suite_id: SUITE_ID_XCHACHA20_POLY1305,
+        flags: SB_FLAG_PLAINTEXT,
+        total_bricks: total as u64,
+        manifest_brick,
+        manifest_brick_count,
+        pad_unit,
+        prev_superblock: 0,
+        generation: 1,
+        merkle_root: merkle,
+        brick_dir_offset,
+        key_slots_offset,
+        key_slot_count: 1,
+        max_decoder_mem_kib: meta.max_decoder_mem_kib,
+        max_frame_raw,
+        fec_table_offset: 0,
+        fec_table_len: 0,
+        signature_offset: 0,
+        signature_len: 0,
+        sb_crc32c: 0,
+        brick_dir_hash,
+        fec_table_hash: [0u8; 32],
+        key_slots_hash,
+        sb_mac: [0u8; 32],
+    };
+    let base_bytes = sb_base.to_bytes()?;
+    let mac = sb_mac(&dek, &base_bytes[..240])?;
+    let mut sb = sb_base;
+    sb.sb_mac = mac;
+    let sb_bytes = sb.to_bytes()?;
+    sb.validate_offsets(file_len, key_slot.len() as u64)?;
+
+    let mut bytes =
+        Vec::with_capacity(usize::try_from(file_len).map_err(|_| format_err("archive too large"))?);
+    for (i, brick) in bricks.iter().enumerate() {
+        if bytes.len() as u64 != brick_offsets[i] {
+            return Err(format_err("brick offset is not contiguous"));
+        }
+        bytes.extend_from_slice(&hdrs[i]);
+        bytes.extend_from_slice(&brick.payload);
+    }
+    bytes.extend_from_slice(&brick_dir);
+    bytes.extend_from_slice(&key_slot);
+    bytes.extend_from_slice(&sb_bytes);
+    bytes.extend_from_slice(&sb_bytes);
+    if bytes.len() as u64 != file_len {
+        return Err(format_err("archive length mismatch"));
+    }
+    Ok(bytes)
+}
+
 pub fn v1_vector_json() -> &'static str {
     include_str!("../../../vectors/v1/v100_manifest_multibrick.json")
 }
