@@ -4,6 +4,13 @@
 
 ## M1（2026-12-22 ~ ）— 可用归档 MVP
 
+### M1-S1 多砖清单与位置读（2026-12-22）
+
+- `pakt-spec`：新增通用 `decode_manifest`（节 ID 严格升序、重复/乱序 `E_CANON`、未知节按长度跳过、缺必需节或节尾多余字节 `E_FORMAT`）；保留 `decode_manifest_min`。
+- `pakt-cli`：新增 `BrickSource` 位置读 trait、`MemorySource`、`FileSource`；新增 `layout` 模块（M1-E02 目录静态校验、固定三步 O(1) 读砖、M1-E07 世代链只读校验、单帧 STORE 解析、M1-E01 多砖清单切片/拼接）；`verify_and_open_source` 接入上述流程并移除 M0 固定单砖清单/末尾限制，保留 `vectors/v0` 与 M0 归档逐字节兼容。
+- `pakt-conformance` + `vectors/v1/`：新增 V1.00 向量（281 B 清单跨两砖、3 砖、13,519 B 明文归档，SHA-256 `366f85ae…b0d442e`）及 1 行 `MANIFEST.txt`；`pakt-vectors check` 支持 v0/v1 目录路由；CI Golden vectors 同时检查 v0 与 v1。
+- 测试：**116 passed, 0 failed**（较 M0 基线 +16）；fmt/clippy `-D warnings`/cargo-deny/cargo-audit/actionlint 本地通过；独立 Python 复现暂仍只覆盖 v0，远程 CI 待用户确认推送后补记。
+
 ### 工具链补丁（2026-12-22）
 
 - 新增 `rust-toolchain.toml`：仓库固定 Rust `1.100.1` + rustfmt/clippy；CI `RUST_TOOLCHAIN` 同步为 `1.100.1`。

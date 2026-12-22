@@ -4,7 +4,7 @@
 
 Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：目标是把压缩、认证加密、收件人加密、签名、可验证完整性与自愈条带放进同一个离线容器，后缀 `.pakt`。
 
-**当前状态：M0 完成；M1-S0 完成（范围冻结 + 双平台 CI）**——PAKT-1 最小规格已冻结，已实现单文件明文/口令归档的密码层、一致性向量与最小 CLI；M1 推进多文件、多砖清单、多帧、随机访问、路径安全与 zstd/XZ 透传（见 `docs/M1范围冻结-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`）。
+**当前状态：M0 完成；M1-S0 完成（范围冻结 + 双平台 CI）；M1-S1 本地门禁完成（多砖清单、位置读、世代链只读、`vectors/v1` 起步，待推送 CI 闭合）**——PAKT-1 最小规格已冻结，已实现单文件明文/口令归档的密码层、一致性向量与最小 CLI；M1 继续推进多文件、多帧、完整路径安全与 zstd/XZ 透传（见 `docs/M1范围冻结-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`）。
 
 ## M0 已实现
 
@@ -12,7 +12,13 @@ Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：
 - `pakt-crypto`：Argon2id、HKDF-SHA-256、XChaCha20-Poly1305、KeySlot 口令/密钥文件/明文槽、砖 AEAD、`sb_mac`、Merkle。
 - `pakt-cli`：`pack` / `extract` / `inspect` / `verify`（单文件；明文或口令；两阶段落盘；统一错误码退出）。
 - `pakt-conformance` + `vectors/v0/`：13 条冻结黄金向量（MANIFEST SHA-256 固定），Rust 生成器/校验器与独立 Python 复现脚本。
-- 测试与证据：100 个 Rust 测试、4 入口各 10^6 次确定性 fuzz、V0.10a/10b 逐字节篡改审计、8 MiB 基准（明文 verify 峰值 RSS 22,616 KiB ≤ 24,576 KiB）、cargo-deny / cargo-audit 通过。
+- 测试与证据：100 个 Rust 测试（M0 基线）；4 入口各 10^6 次确定性 fuzz、V0.10a/10b 逐字节篡改审计、8 MiB 基准（明文 verify 峰值 RSS 22,616 KiB ≤ 24,576 KiB）、cargo-deny / cargo-audit 通过。
+
+## M1-S1 进展（本地）
+
+- `decode_manifest` 通用清单节解析（严格升序 + 未知节跳过）；`BrickSource` 位置读（`MemorySource`/`FileSource`）；目录静态校验、三步 O(1) 读砖、世代链只读校验、多砖清单拼接。
+- `pakt-cli` 的 `verify_and_open_source` 已按超块 `manifest_brick` 定位并校验多砖清单，兼容 M0/v0 冻结字节。
+- `vectors/v1/`：V1.00 起步向量（281 B 清单跨两砖、3 砖、13,519 B 归档）与 `MANIFEST.txt`；当前 workspace 共 116 个 Rust 测试通过。
 
 ## 快速使用
 
@@ -40,6 +46,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v0
+cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v1
 cargo build --release --locked -p pakt-cli
 # 独立 Python 复现（干净 venv）
 py -m venv .venv-verify; .venv-verify\Scripts\python.exe -m pip install -r tools\requirements.txt
@@ -60,6 +67,7 @@ cargo-audit audit --deny warnings
 - `crates/pakt-cli/`：命令行 `pakt`
 - `crates/pakt-fuzz/`：确定性 fuzz 驱动（M0 证据）
 - `vectors/v0/`：冻结向量与 `MANIFEST.txt`
+- `vectors/v1/`：M1 起步向量（V1.00 多砖清单归档）与 `MANIFEST.txt`
 - `tools/`：独立 Python 复现、篡改审计、基准、fuzz 种子生成
 - `docs/spec-pakt-1.md`：**M0 冻结规范草案（PAKT-1）**
 - `docs/M0签核记录-v1.md` / `docs/M1交接清单-v1.md`：M0 签核与 M1 输入

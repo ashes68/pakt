@@ -638,6 +638,58 @@ pub fn decode_manifest_min(input: &[u8]) -> Result<ManifestView<'_>, PaktError> 
     })
 }
 
+/// Decode an M1 manifest stream: META/FILES/EXTENTS are required, unknown
+/// sections are skipped by length, and section IDs must be strictly ascending
+/// (duplicates or out-of-order sections are `E_CANON`).
+pub fn decode_manifest(input: &[u8]) -> Result<ManifestView<'_>, PaktError> {
+    let mut r = Reader::new(input);
+    let mut prev_id: Option<u8> = None;
+    let mut meta: Option<Meta<'_>> = None;
+    let mut files: Option<FilesView<'_>> = None;
+    let mut extents: Option<ExtentsView<'_>> = None;
+    while r.pos < input.len() {
+        let id = r.u8()?;
+        if let Some(prev) = prev_id {
+            if id <= prev {
+                return Err(canon_err(
+                    "manifest section IDs must be strictly ascending without duplicates",
+                ));
+            }
+        }
+        prev_id = Some(id);
+        let len = usize::try_from(r.varint()?).map_err(|_| format_err("section_len overflow"))?;
+        let body = r.take(len)?;
+        if id == SectionId::Meta as u8 {
+            let (parsed, used) = decode_meta(body)?;
+            if used != body.len() {
+                return Err(format_err("META section has trailing bytes"));
+            }
+            meta = Some(parsed);
+        } else if id == SectionId::Files as u8 {
+            let (parsed, used) = decode_files(body)?;
+            if used != body.len() {
+                return Err(format_err("FILES section has trailing bytes"));
+            }
+            files = Some(parsed);
+        } else if id == SectionId::Extents as u8 {
+            let (parsed, used) = decode_extents(body)?;
+            if used != body.len() {
+                return Err(format_err("EXTENTS section has trailing bytes"));
+            }
+            extents = Some(parsed);
+        }
+        // Unknown sections (including 0x04..=0x07 and future IDs) are skipped.
+    }
+    let meta = meta.ok_or_else(|| format_err("manifest META section missing"))?;
+    let files = files.ok_or_else(|| format_err("manifest FILES section missing"))?;
+    let extents = extents.ok_or_else(|| format_err("manifest EXTENTS section missing"))?;
+    Ok(ManifestView {
+        meta,
+        files,
+        extents,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,6 +878,77 @@ mod tests {
         ];
         assert_eq!(
             encode_extents(&extents, &mut buf).unwrap_err().code,
+            ErrorCode::Canon
+        );
+    }
+
+    #[test]
+    fn m1_general_manifest_skips_unknown_sections() {
+        let mut manifest = [0u8; 128];
+        let len =
+            encode_manifest_min(&m0_meta(), &m0_files(), &m0_extents(), &mut manifest).unwrap();
+        let original = manifest[..len].to_vec();
+
+        // Append an unknown section 0x04 (SOLID) with a small opaque body.
+        let mut extended = original.clone();
+        extended.extend_from_slice(&[0x04, 0x03, 0xaa, 0xbb, 0xcc]);
+        let view = decode_manifest(&extended).expect("unknown section must be skipped");
+        assert_eq!(view.meta, m0_meta());
+        assert_eq!(view.files.count, 1);
+        assert_eq!(view.extents.count, 1);
+        // The legacy M0 decoder still rejects extra sections.
+        assert_eq!(
+            decode_manifest_min(&extended).unwrap_err().code,
+            ErrorCode::Format
+        );
+
+        // An unknown section with ID 0x00 before META is also skipped.
+        let mut prefixed = [0x00, 0x02, 0xde, 0xad].to_vec();
+        prefixed.extend_from_slice(&original);
+        let view = decode_manifest(&prefixed).expect("unknown prefix section");
+        assert_eq!(view.meta, m0_meta());
+        assert_eq!(view.files.count, 1);
+        assert_eq!(view.extents.count, 1);
+    }
+
+    #[test]
+    fn m1_general_manifest_rejects_duplicates_unsorted_and_missing_sections() {
+        let mut manifest = [0u8; 128];
+        let len =
+            encode_manifest_min(&m0_meta(), &m0_files(), &m0_extents(), &mut manifest).unwrap();
+        let meta_sec = manifest[0..48].to_vec();
+        let files_sec = manifest[48..77].to_vec();
+        let extents_sec = manifest[77..len].to_vec();
+
+        // Duplicate META section -> E_CANON.
+        let mut dup = meta_sec.clone();
+        dup.extend_from_slice(&meta_sec);
+        dup.extend_from_slice(&files_sec);
+        dup.extend_from_slice(&extents_sec);
+        assert_eq!(decode_manifest(&dup).unwrap_err().code, ErrorCode::Canon);
+
+        // EXTENTS before FILES -> non-ascending -> E_CANON.
+        let mut unsorted = meta_sec.clone();
+        unsorted.extend_from_slice(&extents_sec);
+        unsorted.extend_from_slice(&files_sec);
+        assert_eq!(
+            decode_manifest(&unsorted).unwrap_err().code,
+            ErrorCode::Canon
+        );
+
+        // Missing FILES -> E_FORMAT.
+        let mut missing = meta_sec;
+        missing.extend_from_slice(&extents_sec);
+        assert_eq!(
+            decode_manifest(&missing).unwrap_err().code,
+            ErrorCode::Format
+        );
+
+        // Duplicate unknown section ID -> E_CANON as well.
+        let mut dup_unknown = manifest[..len].to_vec();
+        dup_unknown.extend_from_slice(&[0x04, 0x00, 0x04, 0x00]);
+        assert_eq!(
+            decode_manifest(&dup_unknown).unwrap_err().code,
             ErrorCode::Canon
         );
     }

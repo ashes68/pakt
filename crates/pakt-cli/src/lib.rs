@@ -11,3 +11,8 @@ pub mod cmd;
 pub mod error;
 pub mod fsutil;
 pub mod hexutil;
+pub mod layout;
+pub mod source;
+
+#[cfg(test)]
+pub mod testutil;
