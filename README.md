@@ -49,7 +49,7 @@ cargo-deny check
 cargo-audit audit --deny warnings
 ```
 
-- 工具固定：Rust `1.100.0`（rustfmt + clippy）、Python `3.13`、cargo-deny `0.22.3`、cargo-audit `0.23.0`；GitHub Actions 固定到具体版本标签。
+- 工具固定：Rust `1.100.1`（`rust-toolchain.toml` 固定，含 rustfmt + clippy；Windows 本地默认 `x86_64-pc-windows-msvc`）、Python `3.13`、cargo-deny `0.22.3`、cargo-audit `0.23.0`；GitHub Actions 固定到具体版本标签。
 - CI 额外跑 release CLI 冒烟（pack → inspect → verify → extract → cmp）。
 
 ## 目录

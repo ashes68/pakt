@@ -113,8 +113,8 @@
 
 ## 9. M1-E09 依赖与工具版本固定
 
-- 工具链：CI 固定 Rust `1.100.0`（含 rustfmt、clippy）；Python 固定 `3.13`（`tools/requirements.txt` 现有 pin：argon2-cffi 25.1.0、pycryptodome 4.8.0）；cargo-deny `0.22.3`；cargo-audit `0.23.0`。
-- 本机：`rustc 1.100.0`（stable-x86_64-pc-windows-gnu，无 C 编译器）；本地复核用 Python 3.15.3（CI 用 3.13）。
+- 工具链：CI 固定 Rust `1.100.1`（含 rustfmt、clippy；2026-12-22 由 `1.100.0` 补丁升级，不改变格式字节与依赖）；仓库以 `rust-toolchain.toml` 固定同一版本；Python 固定 `3.13`（`tools/requirements.txt` 现有 pin：argon2-cffi 25.1.0、pycryptodome 4.8.0）；cargo-deny `0.22.3`；cargo-audit `0.23.0`。
+- 本机：`rustc 1.100.1`（`1.100.1-x86_64-pc-windows-msvc`，rustup 默认；C 编译器为 VS Build Tools 2026 / MSVC 14.52，w64devkit GCC 16.2.0 备用）；本地复核可用 `python313`（3.13.18，与 CI 对齐）或 Python 3.15.3。
 - M1 新增依赖表（在首次引入的步骤复核 cargo-deny/audit 并写入开发进度）：
 
 | 用途 | crate | 版本（精确 pin） | 许可证 | 引入步骤 |

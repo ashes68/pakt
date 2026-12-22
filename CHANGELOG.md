@@ -4,6 +4,12 @@
 
 ## M1（2026-12-22 ~ ）— 可用归档 MVP
 
+### 工具链补丁（2026-12-22）
+
+- 新增 `rust-toolchain.toml`：仓库固定 Rust `1.100.1` + rustfmt/clippy；CI `RUST_TOOLCHAIN` 同步为 `1.100.1`。
+- Windows 本机 `rustup` 默认宿主切到 `x86_64-pc-windows-msvc`，默认工具链切到 `1.100.1-x86_64-pc-windows-msvc`（并补装 Android targets）；`README.md`、`docs/Pakt-M1-勘误-v0.1.md` E09 与 `docs/开发进度.md` 同步。
+- 不涉及格式字节、错误码、依赖、测试或向量变化；本地门禁结果见 `docs/开发进度.md`。
+
 ### M1-S0 范围冻结与 CI
 
 - 新增 `docs/M1范围冻结-v1.md`：范围决定 D-M1-01..10、冻结验收表 M1-A1..A12、小步拆分 M1-S0..S6、非目标与风险。
