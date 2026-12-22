@@ -6,10 +6,10 @@ use crate::error::CliError;
 pub const USAGE: &str = "\
 usage:
   pakt pack    -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--loose-names] [--codec <store|paktlz|zstd|xz>] [--compete] [--content-hash | --no-content-hash] [--dict auto] [--isolate] [--dedupe] INPUT...
-  pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F | --identity KEYFILE)
+  pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--threads N]
   pakt inspect ARCHIVE [--all-fields]
-  pakt verify  ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--expect-root HEX]
-  pakt list    ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE)
+  pakt verify  ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--expect-root HEX] [--threads N]
+  pakt list    ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--threads N]
   pakt keygen  --secret-out FILE [--public-out FILE]
   pakt bench   kdf [--tier <min|android|desktop|paranoid>]... [--runs N] [--json]
   pakt bench   codec --input FILE --codec paktlz [--runs N] [--json]

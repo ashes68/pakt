@@ -2033,3 +2033,152 @@ fn cli_zstd_large_incompressible_file_stays_within_budget() {
         "large incompressible zstd input must split into budgeted bricks"
     );
 }
+
+#[test]
+fn cli_threads_validate_and_match_single_thread_outputs() {
+    let dir = TestDir::new("threads");
+    let input = dir.path().join("big.bin");
+    let size = 12 * 1024 * 1024 + 123usize;
+    let data: Vec<u8> = (0..size)
+        .map(|i| ((i * 31 + i / 251) & 0xff) as u8)
+        .collect();
+    fs::write(&input, &data).unwrap();
+    let archive = dir.path().join("multi.pakt");
+    let archive_s = archive.to_str().unwrap();
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive_s,
+            "--plaintext",
+            "--codec",
+            "store",
+            input.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let source = pakt_cli::source::FileSource::open(&archive).unwrap();
+    let info = pakt_cli::stream::inspect_archive_source(&source, source.len()).unwrap();
+    assert!(
+        info.superblock.total_bricks >= 3,
+        "fixture must have multiple bricks, got {}",
+        info.superblock.total_bricks
+    );
+
+    let seq = run(&["verify", archive_s, "--plaintext"], &[]);
+    let par = run(&["verify", archive_s, "--plaintext", "--threads", "4"], &[]);
+    assert!(seq.status.success(), "{}", stderr(&seq));
+    assert!(par.status.success(), "{}", stderr(&par));
+    assert_eq!(stdout(&seq), stdout(&par));
+
+    let seq = run(&["list", archive_s, "--plaintext"], &[]);
+    let par = run(&["list", archive_s, "--plaintext", "--threads", "4"], &[]);
+    assert!(seq.status.success(), "{}", stderr(&seq));
+    assert!(par.status.success(), "{}", stderr(&par));
+    assert_eq!(stdout(&seq), stdout(&par));
+
+    let out_seq = dir.path().join("out-seq");
+    let out_par = dir.path().join("out-par");
+    let out_member = dir.path().join("out-member");
+    for (target, threads) in [
+        (out_seq.to_str().unwrap(), None),
+        (out_par.to_str().unwrap(), Some("4")),
+    ] {
+        let mut args = vec!["extract", archive_s, "-C", target, "--plaintext"];
+        if let Some(threads) = threads {
+            args.extend(["--threads", threads]);
+        }
+        let out = run(&args, &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(fs::read(Path::new(target).join("big.bin")).unwrap(), data);
+        assert_no_temp_files(Path::new(target));
+    }
+    let out = run(
+        &[
+            "extract",
+            archive_s,
+            "-C",
+            out_member.to_str().unwrap(),
+            "big.bin",
+            "--plaintext",
+            "--threads",
+            "2",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(fs::read(out_member.join("big.bin")).unwrap(), data);
+
+    for args in [
+        vec!["verify", archive_s, "--plaintext", "--threads", "0"],
+        vec!["verify", archive_s, "--plaintext", "--threads"],
+        vec!["verify", archive_s, "--plaintext", "--threads", "abc"],
+        vec![
+            "verify",
+            archive_s,
+            "--plaintext",
+            "--threads",
+            "4",
+            "--threads",
+            "8",
+        ],
+        vec!["list", archive_s, "--plaintext", "--threads", "0"],
+        vec!["list", archive_s, "--plaintext", "--threads=4"],
+    ] {
+        let out = run(&args, &[]);
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        assert!(stderr(&out).contains("E_ARG"), "{}", stderr(&out));
+    }
+    let bad_dir = dir.path().join("bad-out");
+    let out = run(
+        &[
+            "extract",
+            archive_s,
+            "-C",
+            bad_dir.to_str().unwrap(),
+            "--plaintext",
+            "--threads",
+            "0",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("E_ARG"));
+    assert!(!bad_dir.exists());
+    let bad_archive = dir.path().join("bad.pakt");
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            bad_archive.to_str().unwrap(),
+            "--threads",
+            "2",
+            "--plaintext",
+            input.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("E_ARG"));
+    assert!(!bad_archive.exists());
+
+    let out = run(&["verify", "--help"], &[]);
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("[--threads N]"), "{}", stdout(&out));
+
+    let mut tampered = fs::read(&archive).unwrap();
+    tampered[1000] ^= 0x01;
+    let tampered_path = dir.path().join("tampered.pakt");
+    fs::write(&tampered_path, &tampered).unwrap();
+    let tampered_s = tampered_path.to_str().unwrap();
+    let seq = run(&["verify", tampered_s, "--plaintext"], &[]);
+    let par = run(
+        &["verify", tampered_s, "--plaintext", "--threads", "4"],
+        &[],
+    );
+    assert!(!seq.status.success());
+    assert!(!par.status.success());
+    assert_eq!(seq.status.code(), par.status.code());
+    assert_eq!(stderr(&seq), stderr(&par));
+}

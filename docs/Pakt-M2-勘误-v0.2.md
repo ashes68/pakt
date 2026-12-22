@@ -1,7 +1,7 @@
 # Pakt — M2 勘误与实施约定 v0.2
 
-日期：2026-12-22
-状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1；M2-S3 冻结并本地实现五个必选过滤器与帧头过滤链；M2-S4 落地 PaktLZ 0x01 FAST 编码器、CLI `--codec paktlz`/`bench codec` 与 G1 基准证据；M2-S5 落地 DICTS/SOLID、帧 `dict_ref`/原始字典、`--dict auto`/`--isolate`/`--dedupe` 与 `vectors/v3`；M2-S6 落地帧级竞争编码、`content_hash` 默认开启与 `--no-content-hash`、整砖解码内存预算、KDF 默认重标定与 `vectors/v6`；M2-S7 设计冻结多线程读取与可移植性约束并完成设计审查定调，纯文档）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
+日期：2026-12-23
+状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1；M2-S3 冻结并本地实现五个必选过滤器与帧头过滤链；M2-S4 落地 PaktLZ 0x01 FAST 编码器、CLI `--codec paktlz`/`bench codec` 与 G1 基准证据；M2-S5 落地 DICTS/SOLID、帧 `dict_ref`/原始字典、`--dict auto`/`--isolate`/`--dedupe` 与 `vectors/v3`；M2-S6 落地帧级竞争编码、`content_hash` 默认开启与 `--no-content-hash`、整砖解码内存预算、KDF 默认重标定与 `vectors/v6`；M2-S7 设计冻结多线程读取与可移植性约束并完成审查定调，S7a/S7b 已实现，S7c 完成 54.6 MB 多砖派生语料本地证据、fuzz 与全量门禁；`m1-10gib` 10 GiB 回归待补，S7 不宣称完整签核）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M2范围冻结-v1.md`、`docs/M1签核记录-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`
 
 ## 0. 变更记录
@@ -15,6 +15,7 @@
 - 2026-12-22 M2-S6：落地 E-M2-04.1 帧级竞争编码（固定元数据下逐字节复现、`META.tier_id=2` 记录策略）与整砖解码内存预算；按 D-M2-09 将 `content_hash` 改为官方编码器默认写出、新增 `--no-content-hash` 显式退出，新增 `vectors/v6`（V6.00 默认写出/V6.01 显式退出）与独立 `tools/verify_vectors_v6.py`；按 D-M2-12 决定调参而非降低目标，将 `bench kdf` desktop 档与 `pack` 默认口令槽统一为 256 MiB/t4/p2，官方 5 次中位 669.161 ms 落入 [500,1000] ms；M0 v0.10b 金标构造器保留 64 MiB/t2/p1 原字节。本轮未改 `docs/spec-pakt-1.md` 与 `vectors/v0`、`v1`、`v2`、`v4`、`v5` 的冻结字节，未改 PZL1 位流。
 - 2026-12-22 M2-S7 设计冻结（纯文档）：新增 `docs/M2-S7多线程设计-v1.md`，扩展 E-M2-07 冻结按砖有序滑窗、运行期 `ReadOptions { threads, max_inflight_mem_kib }`、桌面 CLI 显式多线程 96 MiB 窗口预算、确定性错误顺序与 Windows/Linux/Android/macOS/iOS 可移植性约束；未实现代码、未改规范/向量/依赖，Android/macOS/iOS 仍为未验证目标。
 - 2026-12-22 M2-S7 设计审查定调（纯文档）：新增 `docs/M2-S7多线程设计审查与定调报告-v1.md`，修正设计中的错误优先级泛化、取消/异常回收协议、窗口内存与 RSS 口径、提取预取范围、内容哈希串行风险、fuzz/worker 资源与可移植性验证边界；设计总体有条件通过，按报告修订后进入 S7a，未改代码/规范/向量/依赖。
+- 2026-12-23 M2-S7 实现与本地证据（未推送）：按 E-M2-07 落地 `pipeline.rs` 有序槽位窗口/运行期预算/取消与异常回收，`verify`/`list`/`extract` 接入 `--threads`，`ArchiveReader` 按连续同砖 decode run 预取；新增顺序/并发/panic/创建失败/取消/非砖号 extent 测试与 CLI 端到端测试，工作区测试 239 通过；新增探针与基准脚本，落盘 54.6 MB 多砖派生语料三组 1/2/4/8 线程五轮原始 JSON；`fuzz-manifest-multibrick` 单线程 10^6 与 threads=2/4 各 10^5 通过；fmt/clippy/向量 v0–v6（Rust+Python）/cargo deny/cargo audit/actionlint 通过。`m1-10gib` 10 GiB 五轮回归本轮未重跑，Android/macOS/iOS 仍未验证；落实细节见 `docs/M2-S7实现与证据记录-v1.md`。
 
 ## 1. 基线与适用范围
 
@@ -285,6 +286,13 @@ M1 最终提交 `33102e3` 已于 2026-12-22 推送，用户确认 GitHub Actions
     - **内存与锁口径**：无全局锁指无跨调用全局数据锁、无序列化 `read_at`/解码的锁；调度簿记短时锁不覆盖数据路径。`W × reserve` 是砖槽位预留上界而非进程 RSS 上限；共享 DICTS 每槽保守重复计入、实际只分配一次，进程基线/清单/worker 栈/分配器保留不在窗口预算内，证据须分列并记录 `threads_requested`、`effective_slots`、`single_brick_limit_kib`、`window_budget_kib`、RSS/堆峰值及线程栈配置。24 MiB 档、96 MiB 窗口预算下有效槽数最多 4；窗口预算小于单砖预留时退化为 1 槽不代表单砖可低于 `reserve` 运行，移动端宿主后续需另加本地单砖上限/拒绝策略。
     - **提取与哈希**：S7b 预取调度单位限定为成员内最大连续同砖 extent 段（decode run），全量提取仍先并行校验再按清单顺序单线程落盘，不承诺跨文件预取或单砖成员提取加速；单遍 `content_hash` S7 保持协调线程串行更新，S7c 用默认哈希与 `--no-content-hash` 诊断 A/B 量化串行影响，未来可评估 worker 单砖哈希或 `blake3::hazmat` 子树合并（独立评审，不进 S7 验收）。
     - **测试与 fuzz**：保留单线程 `fuzz-manifest-multibrick` 10^6 回归；新增槽位/取消/panic/线程创建失败/顺序消费确定性测试、带同步屏障的延迟故障 `BrickSource` 顺序测试与 extent 非砖号顺序夹具；端到端多线程 fuzz 记录受限迭代数，不虚报 10^6 多线程覆盖。线程栈与 worker 创建失败处理在 S7a 实测。
+  - **M2-S7 落实记录（2026-12-23，本地实现与证据；未推送；详见 `docs/M2-S7实现与证据记录-v1.md`）**：
+    - **调度与预算**：新增 `pakt-cli/src/pipeline.rs`，`ReadOptions` 默认/顺序为 `threads=1`，显式多线程 CLI 使用 `98_304 KiB` 桌面窗口预算；`effective_slots` 按线程、砖数、64 槽上限与 `budget / single_brick_limit_kib` 取小且至少 1；`for_each_ordered` 用槽位数组 + `VecDeque` + 短时 `Mutex`/`Condvar`，worker 结果写入自有槽位，无阻塞结果 channel；`capacity<=1` 内联调用线程。
+    - **取消/异常**：消费错误或按序遇到错误结果后关闭窗口、清队并等待 `scope` 内全部 worker join；`catch_unwind` + `SlotGuard` 防止 worker panic/提前退出使槽位悬挂。worker panic 与 guard abort 均映射 `E_FORMAT`（上下文分别为 `brick worker panicked during decode` 与 `brick worker aborted before publishing a result`）；`spawn_scoped` 创建失败（含部分 worker 已启动）关闭窗口并映射 `E_LOCAL_BUDGET`（`failed to spawn brick worker thread`），不新增错误码。worker 使用平台默认栈（证据记 `worker_stack_bytes=platform_default_unset`），未设置 `stack_size`。
+    - **路径**：`stream.rs` 新增 `verify_archive_source_with_options`，前置清单/DICTS 保持顺序，砖扫描按砖号递增消费，post Merkle→extent/SOLID→`content_hash`→`--expect-root` 顺序不变；`ArchiveReader::stream_file_with_options` 以成员内最大连续同砖 decode run 预取，按 extents/run 顺序写盘与报错；`verify_archive_source_full`/`verify_archive_source_observed`/`stream_file` 保持单线程包装。
+    - **CLI**：`verify`/`list`/`extract` 接受 `--threads N`（缺省 1；仅非空纯数字且 `>=1`，缺值/重复/非法均 `E_ARG`），其余命令拒绝；`extract` 无成员走多线程全档校验后顺序落盘，指定成员走流式预取。
+    - **证据**：`docs/bench-results/m2/m2-s7-threads-local-20261223.json`（54,611,144 B 派生语料；`paktlz`/`paktlz-nohash` 22,677,263 B/15 砖，`xz` 21,120,447 B/8 砖；1/2/4/8 线程 × 5 对 × 4 操作新进程；t=1/2/4/8 有效槽为 1/2/4/4，worker 为 0/2/4/4；PaktLZ t4 vs t1 probe verify 73.0 vs 178.6 ms、CLI verify 97.9 vs 198.8 ms；XZ t4 vs t1 184.8 vs 506.1 ms；最大 RSS/堆样本均低于 98,304 KiB 窗口预留上界，但该上界不是 RSS 上限，XZ t4 堆峰值 80,559.8 KiB 接近预算）。fuzz：单线程 10^6 `ok`，threads=2/4 各 10^5 `ok`（`docs/fuzz记录-m2-s7.md`）。
+    - **门禁与未闭合**：工作区测试 239 通过、Rust/Python 向量 v0–v6、fmt/clippy/release/deny/audit/actionlint 通过；`m1-10gib` 10 GiB 回归本轮未重跑（无保留语料，24 组新进程五轮超出本地收口窗口），S7c 的 10 GiB 项待补，不能表述为 S7 完整签核；Android/macOS/iOS 仍未编译未实机验证。
 
 ### E-M2-08 `content_hash` 默认与预算/默认档收口
 

@@ -1,18 +1,19 @@
-//! `pakt list ARCHIVE (--plaintext | -p PASS | --password-file F)`
+//! `pakt list ARCHIVE (--plaintext | -p PASS | --password-file F) [--threads N]`
 
-use crate::cmd::{resolve_secret, set_once};
+use crate::cmd::{parse_read_options, resolve_secret, set_once};
 use crate::error::CliError;
-use crate::stream::{open_archive_source, verify_archive_source_full};
+use crate::stream::{open_archive_source, verify_archive_source_with_options};
 use std::path::Path;
 
 const USAGE: &str =
-    "usage: pakt list ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE)";
+    "usage: pakt list ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--threads N]";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut plaintext = false;
     let mut password: Option<String> = None;
     let mut password_file: Option<String> = None;
     let mut identity: Option<String> = None;
+    let mut threads: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
@@ -48,6 +49,13 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::arg("missing value for --identity"))?;
                 set_once(&mut identity, value.clone(), "--identity")?;
             }
+            "--threads" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --threads"))?;
+                set_once(&mut threads, value.clone(), "--threads")?;
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::arg(format!("unknown option {other}")));
             }
@@ -58,9 +66,16 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     if positionals.len() != 1 {
         return Err(CliError::arg(USAGE));
     }
+    let read_options = parse_read_options(threads)?;
     let secret = resolve_secret(plaintext, password, password_file, identity, &[])?;
     let source = open_archive_source(Path::new(&positionals[0]))?;
-    let verified = verify_archive_source_full(&source, source.len(), secret.as_secret(), None)?;
+    let verified = verify_archive_source_with_options(
+        &source,
+        source.len(),
+        secret.as_secret(),
+        None,
+        read_options,
+    )?;
     for entry in &verified.entries {
         match entry.kind {
             1 => println!("f {} {}", entry.size, entry.path),

@@ -1,15 +1,15 @@
-//! `pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F)`
+//! `pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F) [--threads N]`
 //!
 //! Without MEMBER arguments the archive is fully verified (including the
 //! Merkle root) before any output is written, then every entry is streamed to
 //! disk. With MEMBER arguments only directory/static/manifest/target-brick
 //! validation runs (M1-E10), and only the selected regular files are streamed.
 
-use crate::cmd::{resolve_secret, set_once};
+use crate::cmd::{parse_read_options, resolve_secret, set_once};
 use crate::error::CliError;
 use crate::fsutil::{ns_to_system_time, write_new_atomic_stream};
 use crate::stream::{
-    open_archive_source, verify_archive_source_full, ArchiveReader, ManifestFileMeta,
+    open_archive_source, verify_archive_source_with_options, ArchiveReader, ManifestFileMeta,
 };
 use pakt_spec::error::{ErrorCode, PaktError};
 use pakt_spec::name_policy::{path_key, NAME_POLICY_LOOSE};
@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str =
-    "usage: pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F | --identity KEYFILE)";
+    "usage: pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--threads N]";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut directory: Option<String> = None;
@@ -25,6 +25,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut password: Option<String> = None;
     let mut password_file: Option<String> = None;
     let mut identity: Option<String> = None;
+    let mut threads: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
@@ -67,6 +68,13 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::arg("missing value for --identity"))?;
                 set_once(&mut identity, value.clone(), "--identity")?;
             }
+            "--threads" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --threads"))?;
+                set_once(&mut threads, value.clone(), "--threads")?;
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::arg(format!("unknown option {other}")));
             }
@@ -77,6 +85,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     if positionals.is_empty() {
         return Err(CliError::arg(USAGE));
     }
+    let read_options = parse_read_options(threads)?;
     let directory = directory.ok_or_else(|| CliError::arg("missing -C/--directory"))?;
     let secret = resolve_secret(plaintext, password, password_file, identity, &[])?;
     let archive_path = Path::new(&positionals[0]);
@@ -87,7 +96,13 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     if requested_members.is_empty() {
         // Full extraction keeps the M1-S2/S3 semantic: authenticate the whole
         // archive (Merkle root included) before touching the destination.
-        verify_archive_source_full(&source, file_len, secret.as_secret(), None)?;
+        verify_archive_source_with_options(
+            &source,
+            file_len,
+            secret.as_secret(),
+            None,
+            read_options,
+        )?;
     }
     let reader = ArchiveReader::open(source, file_len, secret.as_secret())?;
 
@@ -158,7 +173,8 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                         .map_err(|e| CliError::io("create extracted parent directory", e))?;
                 }
                 let written = write_new_atomic_stream(&dest, Some(entry.mtime_ns), |file| {
-                    let written = reader.stream_file(entry_index, file)?;
+                    let written =
+                        reader.stream_file_with_options(entry_index, file, read_options)?;
                     Ok(written)
                 })?;
                 println!("extracted {} ({} bytes)", entry.path, written);

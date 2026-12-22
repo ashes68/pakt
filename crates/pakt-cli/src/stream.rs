@@ -19,6 +19,7 @@ use crate::layout::{
     read_manifest_bytes, validate_generation_chain, validate_static_directory, FrameSpan,
     ParsedBrick,
 };
+use crate::pipeline::{self, ReadOptions};
 use crate::source::{BrickSource, FileSource};
 use pakt_crypto::brick::{open_brick, seal_brick};
 use pakt_crypto::derive;
@@ -1397,12 +1398,190 @@ pub fn verify_archive_source_full<S: BrickSource + ?Sized>(
     verify_archive_source_observed(source, file_len, secret, expect_root, |_| {})
 }
 
+/// Verify with explicit read concurrency and in-flight window budget.
+pub fn verify_archive_source_with_options<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+    expect_root: Option<[u8; 32]>,
+    options: ReadOptions,
+) -> Result<VerifiedSummary, PaktError> {
+    options.validate()?;
+    verify_archive_core(source, file_len, secret, expect_root, options, |_| {})
+}
+
 #[doc(hidden)]
 pub fn verify_archive_source_observed<S: BrickSource + ?Sized>(
     source: &S,
     file_len: u64,
     secret: Secret<'_>,
     expect_root: Option<[u8; 32]>,
+    mut observe: impl FnMut(crate::layout::VerifyPhase),
+) -> Result<VerifiedSummary, PaktError> {
+    verify_archive_core(
+        source,
+        file_len,
+        secret,
+        expect_root,
+        ReadOptions::sequential(),
+        &mut observe,
+    )
+}
+
+struct BrickJobOutput {
+    leaf: [u8; 32],
+    shape: BrickShape,
+    logical: Vec<u8>,
+}
+
+struct VerifyScan<'a> {
+    manifest: &'a OwnedManifest,
+    content_key: Option<&'a Zeroizing<[u8; 32]>>,
+    hash_single_pass: bool,
+    hash_extents: std::iter::Peekable<std::vec::IntoIter<&'a Extent>>,
+    active_hash: Option<(u64, KeyedHasher)>,
+    hash_mismatch: bool,
+    shapes: Vec<BrickShape>,
+    leaves: Vec<[u8; 32]>,
+}
+
+impl<'a> VerifyScan<'a> {
+    fn new(
+        manifest: &'a OwnedManifest,
+        hash_extents: Vec<&'a Extent>,
+        hash_single_pass: bool,
+        content_key: Option<&'a Zeroizing<[u8; 32]>>,
+        brick_count: usize,
+    ) -> Self {
+        Self {
+            manifest,
+            content_key,
+            hash_single_pass,
+            hash_extents: hash_extents.into_iter().peekable(),
+            active_hash: None,
+            hash_mismatch: false,
+            shapes: Vec::with_capacity(brick_count),
+            leaves: Vec::with_capacity(brick_count),
+        }
+    }
+
+    fn consume(&mut self, brick_index: u64, out: BrickJobOutput) {
+        self.leaves.push(out.leaf);
+        if let Some(key) = self.content_key.filter(|_| self.hash_single_pass) {
+            while let Some(extent) = self
+                .hash_extents
+                .next_if(|extent| extent.brick_index == brick_index)
+            {
+                let (_, hasher) = self
+                    .active_hash
+                    .get_or_insert_with(|| (extent.entry_index, KeyedHasher::new(key)));
+                // The structural pass below reports out-of-range extents
+                // before any accumulated hash failure is returned.
+                if let (Ok(start), Ok(end)) = (
+                    usize::try_from(extent.raw_offset),
+                    usize::try_from(extent.raw_offset + extent.length),
+                ) {
+                    if let Some(bytes) = out.logical.get(start..end) {
+                        hasher.update(bytes);
+                    }
+                }
+                if self
+                    .hash_extents
+                    .peek()
+                    .is_none_or(|next| next.entry_index != extent.entry_index)
+                {
+                    if let Some((entry_index, hasher)) = self.active_hash.take() {
+                        self.hash_mismatch |= self.manifest.files[entry_index as usize]
+                            .content_hash
+                            != Some(hasher.finalize());
+                    }
+                }
+            }
+        }
+        self.shapes.push(out.shape);
+    }
+
+    fn finish(self) -> (Vec<BrickShape>, Vec<[u8; 32]>, bool) {
+        (self.shapes, self.leaves, self.hash_mismatch)
+    }
+}
+
+struct BrickVerifyContext<'a, S: BrickSource + ?Sized> {
+    source: &'a S,
+    sb: &'a Superblock,
+    dek: &'a [u8; 32],
+    dicts: &'a [(u8, Vec<u8>)],
+    dict_table_bytes: u64,
+    manifest_end: u64,
+}
+
+fn decode_brick_verified<S: BrickSource + ?Sized>(
+    context: &BrickVerifyContext<'_, S>,
+    index: u64,
+    observe: &mut impl FnMut(crate::layout::VerifyPhase),
+) -> Result<BrickJobOutput, PaktError> {
+    use crate::layout::VerifyPhase;
+
+    let source = context.source;
+    let sb = context.sb;
+    let dek = context.dek;
+    let dicts = context.dicts;
+    observe(VerifyPhase::Read);
+    let (handle, payload) = read_brick_budgeted(source, sb, index, context.dict_table_bytes)?;
+    let leaf = leaf_hash(&handle.header, &payload)?;
+    observe(VerifyPhase::Open);
+    let opened = open_brick(dek, &handle.header, &payload)?;
+    drop(payload);
+    let expected_len = handle
+        .header
+        .stored_len
+        .checked_sub(16)
+        .ok_or_else(|| format_err("brick stored_len underflow"))?;
+    if opened.len() != to_usize(u64::from(expected_len), "brick plaintext overflow")?
+        || !opened
+            .len()
+            .is_multiple_of(to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?)
+    {
+        return Err(err(ErrorCode::RawLen, "brick plaintext length mismatch"));
+    }
+    let is_manifest = index >= sb.manifest_brick && index < context.manifest_end;
+    observe(VerifyPhase::Other);
+    if is_manifest {
+        let raw = decode_single_frame_raw(&opened, sb)?;
+        let len =
+            u64::try_from(raw.len()).map_err(|_| format_err("manifest frame length overflow"))?;
+        Ok(BrickJobOutput {
+            leaf,
+            shape: BrickShape {
+                logical_len: len,
+                frames: vec![FrameSpan {
+                    raw_start: 0,
+                    raw_len: len,
+                }],
+            },
+            logical: Vec::new(),
+        })
+    } else {
+        let parsed = parse_brick_frames_observed(&opened, sb, dicts, &mut *observe)?;
+        observe(VerifyPhase::Other);
+        let logical_len = parsed.logical.len() as u64;
+        Ok(BrickJobOutput {
+            leaf,
+            shape: BrickShape {
+                logical_len,
+                frames: parsed.frames,
+            },
+            logical: parsed.logical,
+        })
+    }
+}
+
+fn verify_archive_core<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+    expect_root: Option<[u8; 32]>,
+    options: ReadOptions,
     mut observe: impl FnMut(crate::layout::VerifyPhase),
 ) -> Result<VerifiedSummary, PaktError> {
     use crate::layout::VerifyPhase;
@@ -1445,82 +1624,51 @@ pub fn verify_archive_source_observed<S: BrickSource + ?Sized>(
     } else {
         None
     };
-    let mut active_hash: Option<(u64, KeyedHasher)> = None;
-    let mut hash_mismatch = false;
-    let mut hash_extents = hash_extents.into_iter().peekable();
 
     let brick_count = to_usize(sb.total_bricks, "total_bricks overflow")?;
-    let pad_unit = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
     let manifest_end = sb
         .manifest_brick
         .checked_add(u64::from(sb.manifest_brick_count))
         .ok_or_else(|| format_err("manifest brick range overflow"))?;
-    let mut shapes: Vec<BrickShape> = Vec::with_capacity(brick_count);
-    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(brick_count);
-    for i in 0..sb.total_bricks {
-        observe(VerifyPhase::Read);
-        let (handle, payload) = read_brick_budgeted(source, &sb, i, dict_table_bytes)?;
-        leaves.push(leaf_hash(&handle.header, &payload)?);
-        observe(VerifyPhase::Open);
-        let opened = open_brick(&dek, &handle.header, &payload)?;
-        drop(payload);
-        let expected_len = handle
-            .header
-            .stored_len
-            .checked_sub(16)
-            .ok_or_else(|| format_err("brick stored_len underflow"))?;
-        if opened.len() != to_usize(u64::from(expected_len), "brick plaintext overflow")?
-            || !opened.len().is_multiple_of(pad_unit)
-        {
-            return Err(err(ErrorCode::RawLen, "brick plaintext length mismatch"));
+    let reserve_kib = u64::from(effective_mem_limit(sb.max_decoder_mem_kib));
+    let slots = options
+        .effective_slots(sb.total_bricks, reserve_kib)
+        .min(brick_count);
+    let mut scan = VerifyScan::new(
+        &manifest,
+        hash_extents,
+        hash_single_pass,
+        content_key.as_ref(),
+        brick_count,
+    );
+    let verify_context = BrickVerifyContext {
+        source,
+        sb: &sb,
+        dek: &dek,
+        dicts: &dicts,
+        dict_table_bytes,
+        manifest_end,
+    };
+    if options.threads <= 1 || slots <= 1 {
+        for i in 0..sb.total_bricks {
+            let decoded = decode_brick_verified(&verify_context, i, &mut observe)?;
+            scan.consume(i, decoded);
         }
-        let is_manifest = i >= sb.manifest_brick && i < manifest_end;
-        observe(VerifyPhase::Other);
-        if is_manifest {
-            let raw = decode_single_frame_raw(&opened, &sb)?;
-            let len = u64::try_from(raw.len())
-                .map_err(|_| format_err("manifest frame length overflow"))?;
-            shapes.push(BrickShape {
-                logical_len: len,
-                frames: vec![FrameSpan {
-                    raw_start: 0,
-                    raw_len: len,
-                }],
-            });
-        } else {
-            let parsed = parse_brick_frames_observed(&opened, &sb, &dicts, &mut observe)?;
-            observe(VerifyPhase::Other);
-            if let Some(key) = content_key.as_ref().filter(|_| hash_single_pass) {
-                while let Some(extent) = hash_extents.next_if(|extent| extent.brick_index == i) {
-                    let (_, hasher) = active_hash
-                        .get_or_insert_with(|| (extent.entry_index, KeyedHasher::new(key)));
-                    // The structural pass below reports out-of-range extents
-                    // before any accumulated hash failure is returned.
-                    if let (Ok(start), Ok(end)) = (
-                        usize::try_from(extent.raw_offset),
-                        usize::try_from(extent.raw_offset + extent.length),
-                    ) {
-                        if let Some(bytes) = parsed.logical.get(start..end) {
-                            hasher.update(bytes);
-                        }
-                    }
-                    if hash_extents
-                        .peek()
-                        .is_none_or(|next| next.entry_index != extent.entry_index)
-                    {
-                        if let Some((entry_index, hasher)) = active_hash.take() {
-                            hash_mismatch |= manifest.files[entry_index as usize].content_hash
-                                != Some(hasher.finalize());
-                        }
-                    }
-                }
-            }
-            shapes.push(BrickShape {
-                logical_len: parsed.logical.len() as u64,
-                frames: parsed.frames,
-            });
-        }
+    } else {
+        pipeline::for_each_ordered::<BrickJobOutput, _, _, PaktError>(
+            brick_count,
+            slots,
+            |job| {
+                let mut ignore = |_phase: VerifyPhase| {};
+                decode_brick_verified(&verify_context, job as u64, &mut ignore)
+            },
+            |job, decoded| {
+                scan.consume(job as u64, decoded);
+                Ok(())
+            },
+        )?;
     }
+    let (shapes, leaves, mut hash_mismatch) = scan.finish();
     let root = merkle_root(&leaves)?;
     if root != sb.merkle_root {
         return Err(err(ErrorCode::Merkle, "Merkle root mismatch"));
@@ -1754,6 +1902,19 @@ impl<S: BrickSource> ArchiveReader<S> {
         entry_index: usize,
         out: &mut W,
     ) -> Result<u64, StreamError> {
+        self.stream_file_with_options(entry_index, out, ReadOptions::sequential())
+    }
+
+    /// Stream one member using a bounded ordered decode window over maximal
+    /// consecutive same-brick extent runs. Output is still written strictly in
+    /// manifest extent order on the calling thread.
+    pub fn stream_file_with_options<W: Write + ?Sized>(
+        &self,
+        entry_index: usize,
+        out: &mut W,
+        options: ReadOptions,
+    ) -> Result<u64, StreamError> {
+        options.validate()?;
         let file = self
             .manifest
             .files
@@ -1772,24 +1933,48 @@ impl<S: BrickSource> ArchiveReader<S> {
             }
             None => None,
         };
-        let mut written = 0u64;
-        let mut cache: Option<(u64, ParsedBrick)> = None;
-        visit_extents(
-            &self.source,
-            &self.sb,
-            &self.dek,
-            &self.dicts,
-            &self.manifest.extents_by_file[entry_index],
-            &mut cache,
-            |bytes| {
-                if let Some(hasher) = hasher.as_mut() {
-                    hasher.update(bytes);
+        let extents = &self.manifest.extents_by_file[entry_index];
+        let mut runs: Vec<(u64, usize, usize)> = Vec::new();
+        for (index, extent) in extents.iter().enumerate() {
+            match runs.last_mut() {
+                Some((brick_index, _, end)) if *brick_index == extent.brick_index => {
+                    *end = index + 1;
                 }
-                out.write_all(bytes).map_err(StreamError::Io)?;
-                written = written
-                    .checked_add(bytes.len() as u64)
-                    .ok_or_else(|| format_err("streamed file size overflow"))?;
-                Ok::<(), StreamError>(())
+                _ => runs.push((extent.brick_index, index, index + 1)),
+            }
+        }
+        let dict_table_bytes = dicts_table_bytes(&self.dicts)?;
+        let reserve_kib = u64::from(effective_mem_limit(self.sb.max_decoder_mem_kib));
+        let slots = options
+            .effective_slots(self.sb.total_bricks, reserve_kib)
+            .min(runs.len());
+        let source = &self.source;
+        let sb = &self.sb;
+        let dek: &[u8; 32] = &self.dek;
+        let dicts = &self.dicts;
+        let mut written = 0u64;
+        pipeline::for_each_ordered::<ParsedBrick, _, _, StreamError>(
+            runs.len(),
+            slots,
+            |job| {
+                let (brick_index, _, _) = runs[job];
+                decode_reader_brick(source, sb, dek, dicts, dict_table_bytes, brick_index)
+            },
+            |job, parsed| {
+                let (_, start, end) = runs[job];
+                for extent in &extents[start..end] {
+                    visit_extent_slice(&parsed, extent, &mut |bytes| {
+                        if let Some(hasher) = hasher.as_mut() {
+                            hasher.update(bytes);
+                        }
+                        out.write_all(bytes).map_err(StreamError::Io)?;
+                        written = written
+                            .checked_add(bytes.len() as u64)
+                            .ok_or_else(|| format_err("streamed file size overflow"))?;
+                        Ok::<(), StreamError>(())
+                    })?;
+                }
+                Ok(())
             },
         )?;
         if written != file.size {
@@ -1805,6 +1990,70 @@ impl<S: BrickSource> ArchiveReader<S> {
     }
 }
 
+fn dicts_table_bytes(dicts: &[(u8, Vec<u8>)]) -> Result<u64, PaktError> {
+    dicts.iter().try_fold(0u64, |acc, (_, bytes)| {
+        acc.checked_add(u64::try_from(bytes.len()).map_err(|_| format_err("dict table overflow"))?)
+            .ok_or_else(|| format_err("dict table overflow"))
+    })
+}
+
+fn decode_reader_brick<S: BrickSource + ?Sized>(
+    source: &S,
+    sb: &Superblock,
+    dek: &[u8; 32],
+    dicts: &[(u8, Vec<u8>)],
+    dict_table_bytes: u64,
+    brick_index: u64,
+) -> Result<ParsedBrick, PaktError> {
+    let (handle, payload) = read_brick_budgeted(source, sb, brick_index, dict_table_bytes)?;
+    let opened = open_brick(dek, &handle.header, &payload)?;
+    drop(payload);
+    let expected_len = handle
+        .header
+        .stored_len
+        .checked_sub(16)
+        .ok_or_else(|| format_err("brick stored_len underflow"))?;
+    let pad = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
+    if opened.len() != to_usize(u64::from(expected_len), "brick plaintext overflow")?
+        || opened.len() % pad != 0
+    {
+        return Err(err(ErrorCode::RawLen, "brick plaintext length mismatch"));
+    }
+    parse_brick_frames_with_dicts(&opened, sb, dicts)
+}
+
+fn visit_extent_slice<F, E>(parsed: &ParsedBrick, extent: &Extent, visit: &mut F) -> Result<(), E>
+where
+    E: From<PaktError>,
+    F: FnMut(&[u8]) -> Result<(), E>,
+{
+    let end = extent
+        .raw_offset
+        .checked_add(extent.length)
+        .ok_or_else(|| format_err("extent range overflow"))?;
+    let logical_len = parsed.logical.len() as u64;
+    if end > logical_len {
+        return Err(format_err("extent exceeds brick logical byte stream").into());
+    }
+    let inside_one_frame = parsed.frames.iter().any(|frame| {
+        let Some(frame_end) = frame.raw_start.checked_add(frame.raw_len) else {
+            return false;
+        };
+        extent.raw_offset >= frame.raw_start && extent.raw_offset < frame_end && end <= frame_end
+    });
+    if !inside_one_frame {
+        return Err(format_err("extent must lie entirely within one frame").into());
+    }
+    let start = to_usize(extent.raw_offset, "extent raw_offset overflow")?;
+    let end = to_usize(end, "extent end overflow")?;
+    let slice = parsed
+        .logical
+        .get(start..end)
+        .ok_or_else(|| format_err("extent slice out of range"))?;
+    visit(slice)?;
+    Ok(())
+}
+
 fn visit_extents<S: BrickSource + ?Sized, F, E>(
     source: &S,
     sb: &Superblock,
@@ -1818,10 +2067,7 @@ where
     E: From<PaktError>,
     F: FnMut(&[u8]) -> Result<(), E>,
 {
-    let dict_table_bytes = dicts.iter().try_fold(0u64, |acc, (_, bytes)| {
-        acc.checked_add(u64::try_from(bytes.len()).map_err(|_| format_err("dict table overflow"))?)
-            .ok_or_else(|| format_err("dict table overflow"))
-    })?;
+    let dict_table_bytes = dicts_table_bytes(dicts)?;
     for extent in extents {
         let need_load = match cache {
             Some((index, _)) => *index != extent.brick_index,
@@ -1830,53 +2076,14 @@ where
         if need_load {
             // No extent uses the previous decoded brick after this transition.
             drop(cache.take());
-            let (handle, payload) =
-                read_brick_budgeted(source, sb, extent.brick_index, dict_table_bytes)?;
-            let opened = open_brick(dek, &handle.header, &payload)?;
-            drop(payload);
-            let expected_len = handle
-                .header
-                .stored_len
-                .checked_sub(16)
-                .ok_or_else(|| format_err("brick stored_len underflow"))?;
-            let pad = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
-            if opened.len() != to_usize(u64::from(expected_len), "brick plaintext overflow")?
-                || opened.len() % pad != 0
-            {
-                return Err(err(ErrorCode::RawLen, "brick plaintext length mismatch").into());
-            }
-            let parsed = parse_brick_frames_with_dicts(&opened, sb, dicts)?;
+            let parsed =
+                decode_reader_brick(source, sb, dek, dicts, dict_table_bytes, extent.brick_index)?;
             *cache = Some((extent.brick_index, parsed));
         }
         let (_, parsed) = cache
             .as_ref()
             .ok_or_else(|| format_err("brick cache missing"))?;
-        let end = extent
-            .raw_offset
-            .checked_add(extent.length)
-            .ok_or_else(|| format_err("extent range overflow"))?;
-        let logical_len = parsed.logical.len() as u64;
-        if end > logical_len {
-            return Err(format_err("extent exceeds brick logical byte stream").into());
-        }
-        let inside_one_frame = parsed.frames.iter().any(|frame| {
-            let Some(frame_end) = frame.raw_start.checked_add(frame.raw_len) else {
-                return false;
-            };
-            extent.raw_offset >= frame.raw_start
-                && extent.raw_offset < frame_end
-                && end <= frame_end
-        });
-        if !inside_one_frame {
-            return Err(format_err("extent must lie entirely within one frame").into());
-        }
-        let start = to_usize(extent.raw_offset, "extent raw_offset overflow")?;
-        let end = to_usize(end, "extent end overflow")?;
-        let slice = parsed
-            .logical
-            .get(start..end)
-            .ok_or_else(|| format_err("extent slice out of range"))?;
-        visit(slice)?;
+        visit_extent_slice(parsed, extent, &mut visit)?;
     }
     Ok(())
 }
@@ -2587,5 +2794,484 @@ mod tests {
             decide_dict_auto(&entries64, true, true, false, M1Codec::Zstd),
             Some(DictAutoDecision::Trigger((0..64).collect()))
         );
+    }
+
+    fn build_multi_archive(
+        file_count: usize,
+        file_size: usize,
+        options: &M1PackOptions,
+    ) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let payloads: Vec<Vec<u8>> = (0..file_count)
+            .map(|file| {
+                (0..file_size)
+                    .map(|i| ((i * 31 + file * 47 + i / 251) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        let entries: Vec<M1StreamEntry> = (0..file_count)
+            .map(|file| M1StreamEntry {
+                path: format!("f{file:02}.bin"),
+                kind: 1,
+                size: file_size as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            })
+            .collect();
+        let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let bytes = stream_build(&entries, &refs, options, Secret::Plaintext);
+        (payloads, bytes)
+    }
+
+    fn assert_summary_eq(left: &VerifiedSummary, right: &VerifiedSummary) {
+        assert_eq!(left.merkle_root, right.merkle_root);
+        assert_eq!(left.name_policy, right.name_policy);
+        assert_eq!(left.used_mirror, right.used_mirror);
+        assert_eq!(
+            format!("{:?}", left.entries),
+            format!("{:?}", right.entries)
+        );
+        assert_eq!(
+            format!("{:?}", left.superblock),
+            format!("{:?}", right.superblock)
+        );
+    }
+
+    #[test]
+    fn parallel_verify_matches_sequential_across_codecs_filters_and_dict_solid() {
+        let mut options = M1PackOptions {
+            max_decoder_mem_kib: 4096,
+            max_frame_raw: 128 * 1024,
+            content_hash: true,
+            ..M1PackOptions::default()
+        };
+        let (_, store_archive) = build_multi_archive(3, 768 * 1024, &options);
+        let store_source = MemorySource::new(&store_archive);
+        let store_len = store_archive.len() as u64;
+        let info = inspect_archive_source(&store_source, store_len).unwrap();
+        assert!(
+            info.superblock.total_bricks >= 4,
+            "expected multi-brick fixture, got {}",
+            info.superblock.total_bricks
+        );
+        let sequential =
+            verify_archive_source_full(&store_source, store_len, Secret::Plaintext, None).unwrap();
+        for threads in [1usize, 2, 3, 4, 8, 64] {
+            let parallel = verify_archive_source_with_options(
+                &store_source,
+                store_len,
+                Secret::Plaintext,
+                Some(sequential.merkle_root),
+                ReadOptions::new(threads, 98_304),
+            )
+            .unwrap();
+            assert_summary_eq(&sequential, &parallel);
+        }
+        let wrong_root = [0u8; 32];
+        let seq_err = verify_archive_source_full(
+            &store_source,
+            store_len,
+            Secret::Plaintext,
+            Some(wrong_root),
+        )
+        .unwrap_err();
+        let par_err = verify_archive_source_with_options(
+            &store_source,
+            store_len,
+            Secret::Plaintext,
+            Some(wrong_root),
+            ReadOptions::new(4, 98_304),
+        )
+        .unwrap_err();
+        assert_eq!(seq_err.code, ErrorCode::Merkle);
+        assert_eq!(par_err.code, seq_err.code);
+        assert_eq!(par_err.context, seq_err.context);
+
+        let invalid = verify_archive_source_with_options(
+            &store_source,
+            store_len,
+            Secret::Plaintext,
+            None,
+            ReadOptions::new(0, 98_304),
+        )
+        .unwrap_err();
+        assert_eq!(invalid.code, ErrorCode::Arg);
+
+        let filters = FilterChain::new(&[
+            FilterSpec::new(0x01, 1).expect("delta"),
+            FilterSpec::new(0x02, 2).expect("shuffle"),
+        ])
+        .expect("chain");
+        options.codec = M1Codec::PaktLz;
+        options.filters = filters;
+        options.max_frame_raw = 4096;
+        let (_, filtered_archive) = build_multi_archive(3, 96 * 1024, &options);
+        let filtered_source = MemorySource::new(&filtered_archive);
+        let filtered_len = filtered_archive.len() as u64;
+        let filtered_seq =
+            verify_archive_source_full(&filtered_source, filtered_len, Secret::Plaintext, None)
+                .unwrap();
+        for threads in [2usize, 4, 8] {
+            let filtered_par = verify_archive_source_with_options(
+                &filtered_source,
+                filtered_len,
+                Secret::Plaintext,
+                None,
+                ReadOptions::new(threads, 98_304),
+            )
+            .unwrap();
+            assert_summary_eq(&filtered_seq, &filtered_par);
+        }
+
+        let shared =
+            b"2026-12-22T00:00:00Z INFO worker=1 service=index status=done bytes=8192\n".to_vec();
+        let payloads: Vec<Vec<u8>> = vec![
+            b"s1: 2026-12-22T00:00:00Z INFO worker=1 service=index status=done bytes=8192\nAAA"
+                .to_vec(),
+            b"s2: 2026-12-22T00:00:00Z INFO worker=1 service=index status=done bytes=8192\nBBB"
+                .to_vec(),
+            b"s3: 2026-12-22T00:00:00Z INFO worker=1 service=index status=done bytes=8192\nCCC"
+                .to_vec(),
+        ];
+        let paths = ["s1.log", "s2.log", "s3.log"];
+        let entries: Vec<M1StreamEntry> = paths
+            .iter()
+            .zip(payloads.iter())
+            .map(|(path, data)| M1StreamEntry {
+                path: (*path).to_string(),
+                kind: 1,
+                size: data.len() as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            })
+            .collect();
+        let solid_options = M1PackOptions {
+            codec: M1Codec::PaktLz,
+            max_frame_raw: 180,
+            content_hash: true,
+            ..M1PackOptions::default()
+        };
+        let mut archive = M1StreamingArchive::new_with_plan(
+            Vec::new(),
+            &entries,
+            &solid_options,
+            M1StreamMeta {
+                created_ns: TS,
+                uuid: UUID,
+                salt: SALT,
+                dek: &DEK,
+                secret: Secret::Plaintext,
+            },
+            M1ArchivePlan {
+                dictionary: Some(shared),
+                solid_members: vec![0, 1, 2],
+            },
+        )
+        .unwrap();
+        for (idx, payload) in payloads.iter().enumerate() {
+            archive.begin_file(idx).unwrap();
+            archive.push_file_chunk(payload).unwrap();
+            archive.end_file().unwrap();
+        }
+        let (solid_bytes, _) = archive.finish().unwrap();
+        let solid_source = MemorySource::new(&solid_bytes);
+        let solid_len = solid_bytes.len() as u64;
+        let solid_seq =
+            verify_archive_source_full(&solid_source, solid_len, Secret::Plaintext, None).unwrap();
+        let solid_par = verify_archive_source_with_options(
+            &solid_source,
+            solid_len,
+            Secret::Plaintext,
+            None,
+            ReadOptions::new(4, 98_304),
+        )
+        .unwrap();
+        assert_summary_eq(&solid_seq, &solid_par);
+        let reader = ArchiveReader::open(solid_source, solid_len, Secret::Plaintext).unwrap();
+        for (idx, payload) in payloads.iter().enumerate() {
+            for threads in [1usize, 2, 4] {
+                let mut out = Vec::new();
+                let written = reader
+                    .stream_file_with_options(idx, &mut out, ReadOptions::new(threads, 98_304))
+                    .unwrap();
+                assert_eq!(written, payload.len() as u64);
+                assert_eq!(&out, payload);
+            }
+        }
+    }
+
+    struct GatedFaultSource<'a> {
+        inner: MemorySource<'a>,
+        low: (u64, u64),
+        high: (u64, u64),
+        high_failed: Mutex<bool>,
+        ready: std::sync::Condvar,
+    }
+
+    impl BrickSource for GatedFaultSource<'_> {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), PaktError> {
+            if offset >= self.low.0 && offset < self.low.1 {
+                let mut failed = self.high_failed.lock().unwrap();
+                while !*failed {
+                    failed = self.ready.wait(failed).unwrap();
+                }
+                return Err(err(ErrorCode::BrickHeader, "injected lower brick error"));
+            }
+            if offset >= self.high.0 && offset < self.high.1 {
+                let mut failed = self.high_failed.lock().unwrap();
+                *failed = true;
+                self.ready.notify_all();
+                return Err(err(ErrorCode::RawLen, "injected higher brick error"));
+            }
+            self.inner.read_at(offset, buf)
+        }
+    }
+
+    #[test]
+    fn parallel_verify_returns_lower_brick_error_when_higher_brick_fails_first() {
+        let options = M1PackOptions {
+            max_decoder_mem_kib: 4096,
+            max_frame_raw: 128 * 1024,
+            content_hash: true,
+            ..M1PackOptions::default()
+        };
+        let (_, archive) = build_multi_archive(3, 768 * 1024, &options);
+        let len = archive.len() as u64;
+        let probe = MemorySource::new(&archive);
+        let unlocked = unlock_source(&probe, len, Secret::Plaintext).unwrap();
+        assert!(
+            unlocked.sb.manifest_brick >= 2,
+            "data bricks must precede manifest"
+        );
+        let low_entry = unlocked.directory[0];
+        let high_entry = unlocked.directory[1];
+        let low = (
+            low_entry.brick_offset,
+            low_entry.brick_offset + u64::from(low_entry.stored_len),
+        );
+        let high = (
+            high_entry.brick_offset,
+            high_entry.brick_offset + u64::from(high_entry.stored_len),
+        );
+        let gated = GatedFaultSource {
+            inner: probe,
+            low,
+            high,
+            high_failed: Mutex::new(false),
+            ready: std::sync::Condvar::new(),
+        };
+        let result = verify_archive_source_with_options(
+            &gated,
+            len,
+            Secret::Plaintext,
+            None,
+            ReadOptions::new(4, 98_304),
+        );
+        let error = result.expect_err("injected brick read failures");
+        assert_eq!(error.code, ErrorCode::BrickHeader);
+        assert_eq!(error.context, "injected lower brick error");
+        assert!(*gated.high_failed.lock().unwrap());
+    }
+
+    struct CountingSource<'a> {
+        inner: MemorySource<'a>,
+        active: std::sync::atomic::AtomicUsize,
+        max_active: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BrickSource for CountingSource<'_> {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), PaktError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.active.fetch_add(1, SeqCst) + 1;
+            self.max_active.fetch_max(now, SeqCst);
+            if buf.len() > BRICK_HEADER_LEN {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            let result = self.inner.read_at(offset, buf);
+            self.active.fetch_sub(1, SeqCst);
+            result
+        }
+    }
+
+    #[test]
+    fn parallel_verify_uses_multiple_readers_and_single_thread_stays_inline() {
+        let options = M1PackOptions {
+            max_decoder_mem_kib: 4096,
+            max_frame_raw: 128 * 1024,
+            content_hash: true,
+            ..M1PackOptions::default()
+        };
+        let (_, archive) = build_multi_archive(3, 768 * 1024, &options);
+        let len = archive.len() as u64;
+        let seq_source = CountingSource {
+            inner: MemorySource::new(&archive),
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max_active: std::sync::atomic::AtomicUsize::new(0),
+        };
+        verify_archive_source_with_options(
+            &seq_source,
+            len,
+            Secret::Plaintext,
+            None,
+            ReadOptions::sequential(),
+        )
+        .unwrap();
+        assert_eq!(
+            seq_source
+                .max_active
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let par_source = CountingSource {
+            inner: MemorySource::new(&archive),
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max_active: std::sync::atomic::AtomicUsize::new(0),
+        };
+        verify_archive_source_with_options(
+            &par_source,
+            len,
+            Secret::Plaintext,
+            None,
+            ReadOptions::new(4, 98_304),
+        )
+        .unwrap();
+        let peak = par_source
+            .max_active
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(peak > 1, "expected concurrent reads, peak was {peak}");
+        assert!(peak <= 4, "window exceeded 4 slots: {peak}");
+    }
+
+    struct FailingWriter {
+        written: usize,
+        fail_after: usize,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.written >= self.fail_after {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected write failure",
+                ));
+            }
+            let take = buf.len().min(self.fail_after - self.written);
+            self.written += take;
+            Ok(take)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reader_prefetch_matches_and_preserves_nonbrick_extent_order() {
+        let options = M1PackOptions {
+            max_decoder_mem_kib: 4096,
+            max_frame_raw: 256 * 1024,
+            content_hash: true,
+            ..M1PackOptions::default()
+        };
+        let (payloads, archive) = build_multi_archive(1, 3 * 1024 * 1024, &options);
+        let data = &payloads[0];
+        let len = archive.len() as u64;
+        let info = inspect_archive_source(&MemorySource::new(&archive), len).unwrap();
+        assert!(info.superblock.total_bricks >= 4);
+        let source = MemorySource::new(&archive);
+        let reader = ArchiveReader::open(&source, len, Secret::Plaintext).unwrap();
+        for (threads, budget) in [(1usize, 98_304u64), (2, 98_304), (4, 98_304), (8, 1)] {
+            let mut out = Vec::new();
+            let written = reader
+                .stream_file_with_options(0, &mut out, ReadOptions::new(threads, budget))
+                .unwrap();
+            assert_eq!(written, data.len() as u64);
+            assert_eq!(&out, data);
+        }
+        let mut failing = FailingWriter {
+            written: 0,
+            fail_after: 4096,
+        };
+        let error = reader
+            .stream_file_with_options(0, &mut failing, ReadOptions::new(4, 98_304))
+            .unwrap_err();
+        assert!(matches!(error, StreamError::Io(_)));
+        let invalid = reader
+            .stream_file_with_options(0, &mut Vec::new(), ReadOptions::new(0, 98_304))
+            .unwrap_err();
+        match invalid {
+            StreamError::Pakt(error) => assert_eq!(error.code, ErrorCode::Arg),
+            StreamError::Io(_) => panic!("expected Pakt argument error"),
+        }
+
+        // Non-brick-order extents: reverse the file's extent list inside the
+        // in-memory manifest and confirm output follows extent order, not
+        // brick index order.
+        let mut reader = ArchiveReader::open(&source, len, Secret::Plaintext).unwrap();
+        let original_extents = reader.manifest.extents_by_file[0].clone();
+        let distinct_bricks: Vec<u64> = original_extents
+            .iter()
+            .map(|extent| extent.brick_index)
+            .collect();
+        let mut unique = distinct_bricks.clone();
+        unique.dedup();
+        assert!(unique.len() >= 3, "fixture must span at least 3 bricks");
+        let mut chunks = Vec::new();
+        let mut cursor = 0usize;
+        for extent in &original_extents {
+            let end = cursor + extent.length as usize;
+            chunks.push(data[cursor..end].to_vec());
+            cursor = end;
+        }
+        assert_eq!(cursor, data.len());
+        let mut reversed = original_extents.clone();
+        reversed.reverse();
+        reader.manifest.extents_by_file[0] = reversed.clone();
+        reader.manifest.files[0].content_hash = None;
+        let mut out = Vec::new();
+        let written = reader
+            .stream_file_with_options(0, &mut out, ReadOptions::new(4, 98_304))
+            .unwrap();
+        assert_eq!(written, data.len() as u64);
+        let mut expected = Vec::new();
+        for chunk in chunks.iter().rev() {
+            expected.extend_from_slice(chunk);
+        }
+        assert_eq!(out, expected);
+
+        // Corrupt the brick of the second ordered run. The first run must be
+        // written before that error surfaces, proving prefetch does not reorder
+        // consumption to brick-index order.
+        let first_brick = reversed[0].brick_index;
+        let second_brick = reversed
+            .iter()
+            .find(|extent| extent.brick_index != first_brick)
+            .expect("second run")
+            .brick_index;
+        let unlocked = unlock_source(&MemorySource::new(&archive), len, Secret::Plaintext).unwrap();
+        let entry = unlocked.directory[second_brick as usize];
+        let corrupt_at = (entry.brick_offset as usize) + BRICK_HEADER_LEN + 8;
+        let mut tampered = archive.clone();
+        tampered[corrupt_at] ^= 0x01;
+        let tampered_source = MemorySource::new(&tampered);
+        let mut reader = ArchiveReader::open(&tampered_source, len, Secret::Plaintext).unwrap();
+        reader.manifest.extents_by_file[0] = reversed.clone();
+        reader.manifest.files[0].content_hash = None;
+        let mut partial = Vec::new();
+        let error = reader
+            .stream_file_with_options(0, &mut partial, ReadOptions::new(4, 98_304))
+            .unwrap_err();
+        match error {
+            StreamError::Pakt(error) => assert_eq!(error.code, ErrorCode::BrickAuth),
+            StreamError::Io(_) => panic!("expected brick auth failure"),
+        }
+        let mut expected_prefix = Vec::new();
+        for (offset, extent) in reversed.iter().enumerate() {
+            if extent.brick_index != first_brick {
+                break;
+            }
+            let original_pos = original_extents.len() - 1 - offset;
+            expected_prefix.extend_from_slice(&chunks[original_pos]);
+        }
+        assert_eq!(partial, expected_prefix);
     }
 }

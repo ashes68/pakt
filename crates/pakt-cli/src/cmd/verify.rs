@@ -1,13 +1,13 @@
-//! `pakt verify ARCHIVE (--plaintext | -p PASS | --password-file F) [--expect-root HEX]`
+//! `pakt verify ARCHIVE (--plaintext | -p PASS | --password-file F) [--expect-root HEX] [--threads N]`
 
-use crate::cmd::{resolve_secret, set_once};
+use crate::cmd::{parse_read_options, resolve_secret, set_once};
 use crate::error::CliError;
 use crate::hexutil;
-use crate::stream::{open_archive_source, verify_archive_source_full};
+use crate::stream::{open_archive_source, verify_archive_source_with_options};
 use std::path::Path;
 
 const USAGE: &str =
-    "usage: pakt verify ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--expect-root HEX]";
+    "usage: pakt verify ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--expect-root HEX] [--threads N]";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut plaintext = false;
@@ -15,6 +15,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut password_file: Option<String> = None;
     let mut identity: Option<String> = None;
     let mut expect_root: Option<String> = None;
+    let mut threads: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
@@ -57,6 +58,13 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::arg("missing value for --expect-root"))?;
                 set_once(&mut expect_root, value.clone(), "--expect-root")?;
             }
+            "--threads" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --threads"))?;
+                set_once(&mut threads, value.clone(), "--threads")?;
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::arg(format!("unknown option {other}")));
             }
@@ -67,6 +75,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     if positionals.len() != 1 {
         return Err(CliError::arg(USAGE));
     }
+    let read_options = parse_read_options(threads)?;
     let expected = match expect_root {
         Some(hex) => Some(
             hexutil::decode_32(&hex)
@@ -76,7 +85,13 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     };
     let secret = resolve_secret(plaintext, password, password_file, identity, &[])?;
     let source = open_archive_source(Path::new(&positionals[0]))?;
-    let verified = verify_archive_source_full(&source, source.len(), secret.as_secret(), expected)?;
+    let verified = verify_archive_source_with_options(
+        &source,
+        source.len(),
+        secret.as_secret(),
+        expected,
+        read_options,
+    )?;
     println!("OK");
     println!("merkle_root: {}", hexutil::encode(&verified.merkle_root));
     println!("used_mirror: {}", verified.used_mirror);
