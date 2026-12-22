@@ -9,7 +9,7 @@
 
 use crate::archive::{
     build_m1_brick_plaintext, encode_data_frame, encode_m1_frame, padded_len, secret_material,
-    unlock_slots, InspectInfo, M1PackOptions, Secret, SecretMaterial, M1_GENERATOR,
+    unlock_slots, InspectInfo, M1PackOptions, Secret, SecretMaterial, DEFAULT_ARGON2, M1_GENERATOR,
     M1_MAX_DECODER_MEM_KIB,
 };
 use crate::codec::{effective_mem_limit, M1Codec};
@@ -362,7 +362,13 @@ impl<W: Write> M1StreamingArchive<W> {
             sb_flags,
             slots,
             key_slot_count,
-        } = secret_material(&meta.secret, meta.dek, &meta.salt, &zero_dek)?;
+        } = secret_material(
+            &meta.secret,
+            meta.dek,
+            &meta.salt,
+            &zero_dek,
+            DEFAULT_ARGON2,
+        )?;
         let archive = Self {
             writer,
             options: *options,

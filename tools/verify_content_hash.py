@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Independent verifier for plaintext STORE archives made with --content-hash.
+"""Independent verifier for plaintext STORE archives with content hashes.
 
 Usage: python tools/verify_content_hash.py ARCHIVE --input-root DIRECTORY
 
 Uses the same independent BLAKE3 reference as the existing vector tools and
 their Python dependencies. Use with trusted fixtures: pack a directory with
-`--plaintext --codec store --content-hash` and pass its parent as --input-root.
+`--plaintext --codec store` (content_hash is on by default; pass
+`--content-hash` explicitly if desired) and pass its parent as --input-root.
 
 Checks unfiltered STORE frames and the expected FILES hash flags against the
 original files. Empty and multi-extent files are included. Reads the archive

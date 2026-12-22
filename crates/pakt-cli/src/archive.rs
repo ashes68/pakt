@@ -45,9 +45,20 @@ pub const M0_MAX_DECODER_MEM_KIB: u32 = 24_576;
 pub const M0_GENERATOR: &str = "pakt-m0";
 const M0_PATH_MAX: usize = 4096;
 const FILE_MODE_DEFAULT: u16 = 0o644;
-const ARGON2_M_KIB: u32 = 65_536;
-const ARGON2_T: u32 = 2;
-const ARGON2_P: u8 = 1;
+// M0 legacy builder keeps the original KDF so v0.10b golden bytes stay frozen.
+const LEGACY_M0_ARGON2: Argon2Params = Argon2Params {
+    m_kib: 65_536,
+    t: 2,
+    p: 1,
+};
+// D-M2-12 retune (M2-S6): current password archives default to the desktop
+// target profile (256 MiB / t4 / p2). Slots stay self-describing, so archives
+// created with the earlier 64 MiB/t2/p1 default still unlock.
+pub(crate) const DEFAULT_ARGON2: Argon2Params = Argon2Params {
+    m_kib: 262_144,
+    t: 4,
+    p: 2,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub enum Secret<'a> {
@@ -267,6 +278,7 @@ pub(crate) fn secret_material<'a>(
     dek: &'a [u8; 32],
     salt: &[u8; 32],
     zero_dek: &'a [u8; 32],
+    argon: Argon2Params,
 ) -> Result<SecretMaterial<'a>, PaktError> {
     match secret {
         Secret::Plaintext => Ok(SecretMaterial {
@@ -279,17 +291,7 @@ pub(crate) fn secret_material<'a>(
             if pw.is_empty() {
                 return Err(err(ErrorCode::Arg, "password must not be empty"));
             }
-            let slot = wrap_password_slot(
-                dek,
-                pw,
-                "password",
-                *salt,
-                Argon2Params {
-                    m_kib: ARGON2_M_KIB,
-                    t: ARGON2_T,
-                    p: ARGON2_P,
-                },
-            )?;
+            let slot = wrap_password_slot(dek, pw, "password", *salt, argon)?;
             Ok(SecretMaterial {
                 dek,
                 sb_flags: 0,
@@ -427,7 +429,13 @@ fn build_archive_with_frames(
         sb_flags,
         slots,
         key_slot_count,
-    } = secret_material(&input.secret, input.dek, &input.salt, &zero_dek)?;
+    } = secret_material(
+        &input.secret,
+        input.dek,
+        &input.salt,
+        &zero_dek,
+        LEGACY_M0_ARGON2,
+    )?;
 
     let mut sealed = Vec::with_capacity(frames.len());
     for (idx, frame) in frames.iter().enumerate() {
@@ -611,7 +619,7 @@ pub struct M1PackOptions {
     pub filters: FilterChain,
     /// Opt in to deterministic competition among supported frame encoders.
     pub compete: bool,
-    /// Include the optional per-file content hashes in the manifest.
+    /// Include per-file content hashes in the manifest (D-M2-09 default on).
     pub content_hash: bool,
 }
 
@@ -625,7 +633,7 @@ impl Default for M1PackOptions {
             codec: M1Codec::Store,
             filters: FilterChain::empty(),
             compete: false,
-            content_hash: false,
+            content_hash: true,
         }
     }
 }
@@ -928,7 +936,13 @@ pub fn build_m1_archive_with_options(
         sb_flags,
         slots,
         key_slot_count,
-    } = secret_material(&input.secret, input.dek, &input.salt, &zero_dek)?;
+    } = secret_material(
+        &input.secret,
+        input.dek,
+        &input.salt,
+        &zero_dek,
+        DEFAULT_ARGON2,
+    )?;
     let file_hash_key = if options.content_hash {
         Some(Zeroizing::new(derive::file_hash_key(dek_ref)?))
     } else {
@@ -1698,6 +1712,27 @@ mod tests {
     }
 
     #[test]
+    fn default_password_kdf_matches_desktop_target_profile() {
+        let dek = [0u8; 32];
+        let zero = [0u8; 32];
+        let salt = [0x5au8; 32];
+        let material = secret_material(
+            &Secret::Password("default-kdf-check"),
+            &dek,
+            &salt,
+            &zero,
+            DEFAULT_ARGON2,
+        )
+        .unwrap();
+        let (slot, used) = KeySlot::decode(&material.slots).unwrap();
+        assert_eq!(used, material.slots.len());
+        assert_eq!(
+            (slot.argon2_m_kib, slot.argon2_t, slot.argon2_p),
+            (262_144, 4, 2)
+        );
+    }
+
+    #[test]
     fn empty_file_uses_one_brick_manifest_only_archive() {
         for password_mode in [false, true] {
             let input = fixed_input(
@@ -2288,6 +2323,40 @@ mod tests {
         let archive =
             build_custom_m1_archive(&meta, files, extents, data_bricks, 512, M1_PAD_UNIT)?;
         verify_and_open(&archive, Secret::Plaintext, None)
+    }
+
+    #[test]
+    fn default_options_write_content_hash_and_opt_out_preserves_legacy_flags() {
+        assert!(M1PackOptions::default().content_hash);
+        let payload = b"hashed default";
+        let empty: &[u8] = b"";
+        let entries = [
+            m1_entry("a.txt", 1, payload, TS),
+            m1_entry("empty.bin", 1, empty, TS),
+            m1_entry("sub", 2, empty, TS),
+        ];
+        let input = m1_input(&entries, Secret::Plaintext);
+        for (content_hash, expect_hashes) in [(true, true), (false, false)] {
+            let options = M1PackOptions {
+                max_frame_raw: 256,
+                content_hash,
+                ..M1PackOptions::default()
+            };
+            let bytes = build_m1_archive_with_options(&input, &options).expect("build archive");
+            verify_and_open(&bytes, Secret::Plaintext, None).expect("verify archive");
+            let source = crate::source::MemorySource::new(&bytes);
+            let reader =
+                crate::stream::ArchiveReader::open(&source, bytes.len() as u64, Secret::Plaintext)
+                    .expect("open archive reader");
+            for entry in reader.entries() {
+                assert_eq!(
+                    entry.content_hash.is_some(),
+                    expect_hashes && entry.kind == 1,
+                    "path={} content_hash={content_hash}",
+                    entry.path
+                );
+            }
+        }
     }
 
     #[test]

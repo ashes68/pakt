@@ -1884,6 +1884,119 @@ fn cli_compete_with_shared_dictionary_roundtrip() {
 }
 
 #[test]
+fn cli_content_hash_defaults_on_with_explicit_opt_out() {
+    let dir = TestDir::new("content-hash-default");
+    let inputs = dir.path().join("files");
+    fs::create_dir_all(inputs.join("nested")).unwrap();
+    fs::write(inputs.join("a.txt"), b"default hash").unwrap();
+    fs::write(inputs.join("empty.bin"), b"").unwrap();
+    fs::write(inputs.join("nested/b.bin"), vec![0x5a; 6000]).unwrap();
+    let root = inputs.to_str().unwrap();
+
+    let open_hashes = |archive: &Path| -> Vec<(String, bool, bool)> {
+        let source = pakt_cli::source::FileSource::open(archive).unwrap();
+        let reader = pakt_cli::stream::ArchiveReader::open(
+            &source,
+            source.len(),
+            pakt_cli::archive::Secret::Plaintext,
+        )
+        .unwrap();
+        reader
+            .entries()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.path.clone(),
+                    entry.kind == 1,
+                    entry.content_hash.is_some(),
+                )
+            })
+            .collect()
+    };
+
+    let default_archive = dir.path().join("default.pakt");
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            default_archive.to_str().unwrap(),
+            "--plaintext",
+            "--codec",
+            "store",
+            root,
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = run(
+        &["verify", default_archive.to_str().unwrap(), "--plaintext"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let default_hashes = open_hashes(&default_archive);
+    assert!(default_hashes
+        .iter()
+        .all(|(_, file, hashed)| *hashed == *file));
+
+    let opt_out_archive = dir.path().join("opt-out.pakt");
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            opt_out_archive.to_str().unwrap(),
+            "--plaintext",
+            "--codec",
+            "store",
+            "--no-content-hash",
+            root,
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = run(
+        &["verify", opt_out_archive.to_str().unwrap(), "--plaintext"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(open_hashes(&opt_out_archive)
+        .iter()
+        .all(|(_, _, hashed)| !hashed));
+
+    let explicit_archive = dir.path().join("explicit.pakt");
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            explicit_archive.to_str().unwrap(),
+            "--plaintext",
+            "--codec",
+            "store",
+            "--content-hash",
+            root,
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(open_hashes(&explicit_archive)
+        .iter()
+        .all(|(_, file, hashed)| *hashed == *file));
+
+    let bad_archive = dir.path().join("bad.pakt");
+    let bad_archive_s = bad_archive.to_str().unwrap();
+    for flags in [
+        vec!["--content-hash", "--no-content-hash"],
+        vec!["--no-content-hash", "--content-hash"],
+        vec!["--no-content-hash", "--no-content-hash"],
+    ] {
+        let mut args = vec!["pack", "-o", bad_archive_s, "--plaintext"];
+        args.extend(flags.iter());
+        args.push(root);
+        let out = run(&args, &[]);
+        assert_eq!(out.status.code(), Some(2), "flags={flags:?}");
+    }
+}
+
+#[test]
 fn cli_zstd_large_incompressible_file_stays_within_budget() {
     let dir = TestDir::new("zstd-budget");
     let input = dir.path().join("big.bin");

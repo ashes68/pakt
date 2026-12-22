@@ -647,6 +647,8 @@ fn build_v302() -> Result<VectorFile, PaktError> {
         codec: M1Codec::PaktLz,
         max_frame_raw: V3_MAX_FRAME_RAW,
         max_decoder_mem_kib: V3_MAX_DECODER_MEM_KIB,
+        // v3 was frozen before D-M2-09 made content hashes the default.
+        content_hash: false,
         ..M1PackOptions::default()
     };
     let plan = M1ArchivePlan {

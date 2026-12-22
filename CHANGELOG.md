@@ -4,6 +4,17 @@
 
 ## M2（2026-12-22 ~ ）— 压缩竞争力 + 收件人路径
 
+### M2-S6 竞争编码/整砖预算、默认 `content_hash`、KDF 重标定与 `vectors/v6`（2026-12-22，本地完成；未推送）
+
+- 默认策略收口：按 D-M2-09 官方编码器默认写出 `content_hash`（`M1PackOptions::default().content_hash=true`）；`pack` 新增 `--no-content-hash` 显式退出，`--content-hash`/`--no-content-hash` 重复或同时出现返回 `E_ARG`（exit 2）；M0 v0.10b 金标构造器保持原 KDF/原字节，`vectors/v3` 构造器显式 `content_hash:false` 以保持冻结字节，`vectors/v0`、`v1`、`v2`、`v4`、`v5` 未改。
+- 竞争策略 META 收口：维持不扩展固定 META 结构；`--compete` 写入 `META.tier_id=2`，各帧头记录实际 codec/filter 链，复现需相同输入与显式参数；固定元数据下逐字节可复现测试作为 M2-A5 记录。
+- KDF D-M2-12 调参：`bench kdf` desktop 档与 `pack` 默认口令槽统一为 **256 MiB/t4/p2**；新 5 次实测 `docs/bench-results/m2/m2-s6-kdf.json` 中位 min 89.352 / android 126.430 / **desktop 669.161（[500,1000] ms，`within_target=true`）** / paranoid 2785.424 ms；旧 128 MiB/t3/p2 242.603 ms 证据保留为 `m2-s6-kdf-pre-retune.json`。KeySlot 自描述参数，旧 64 MiB/t2/p1 归档仍可解锁。新增默认 KDF 参数单测；`Cargo.toml` 增加 `[profile.dev.package.argon2] opt-level = 3` 控制调试测试耗时（`Cargo.lock` 未变）。
+- 整砖解码内存预算：统一公式覆盖密文/明文并存、codec 工作集、DICTS 表、SHUFFLE 位图与多帧输出；编码器按预算拆砖/回退，解码端分配前预检超限返回 `E_LOCAL_BUDGET`。默认哈希生效后最终 release 二进制复测 `m2-s6-archive-budget-default.json`/`m2-s6-archive-budget-stress.json`：固定语料堆峰值 20,933.28/21,181.28 KiB，低可压缩单帧 20,553.20 KiB、双 4 MiB 拆两砖 12,361.52 KiB（均 ≤24,576 KiB）；默认哈希前样本保留为 `…-pre-default-hash.json`。
+- 向量与独立校验：`crates/pakt-conformance/src/vectors_v6.rs` 生成 `vectors/v6/`（V6.00 默认哈希归档 25,951 B/6 砖/`hashed_files=3`、V6.01 退出归档 21,807 B/5 砖/`hashed_files=0`，含 `MANIFEST.txt`/`README.md`）；新增 `tools/verify_vectors_v6.py`（不调用 Rust，独立校验超块/目录/槽/MAC/Merkle/砖/清单/META/文件哈希与多 extent 重组）→ `ALL 2 V6 VECTORS OK`；Rust `check vectors/v6` → `ALL 2 VECTORS OK`。
+- CI/工具：`.github/workflows/ci.yml` 接入 Rust/Python v6 校验，内容哈希 smoke 改为 `pack` 默认写出（`verify_content_hash.py` 校验）；`tools/bench_m2_s6_hash_large.py` 改为默认开启/`--no-content-hash` 对照以便复跑；`tools/verify_content_hash.py` 文档同步。`actionlint` 通过。
+- 本地门禁（Windows rustc 1.100.1/MSVC，最终代码）：fmt/clippy（`-D warnings`）通过；workspace tests **227 passed, 0 failed**（pakt-cli 88 + CLI 集成 22 + codec 互操作 2 + conformance 16 + crypto 30 + filters 7 + spec 58 + 属性 4）；release workspace 构建；Rust 向量 v0 13/13、v1 1/1、v2 3/3、v3 3/3、v4 2/2、v5 3/3、v6 2/2；独立 Python v0–v6 全通过；`verify_content_hash.py` 默认哈希 smoke 与 `--no-content-hash` 打包通过；`cargo deny check`、`cargo audit --deny warnings`、`actionlint`、`git diff --check` 通过；无新增依赖、`Cargo.lock` 未变。
+- 边界：10 GiB 哈希 A/B 仍是单机明文 STORE 证据，不重算为新默认归档的独立基准；KDF 256 MiB 为本机标定、低内存 Android/弱设备需后续显式档位与跨设备评估；0x02 HC 编码器未实现不变；本轮未推送（本地为主）。
+
 ### M2-S5 DICTS/SOLID、原始字典、`--dict auto`/`--isolate`/`--dedupe` 与 `vectors/v3`（2026-12-22，本地完成；未推送）
 
 - 先冻结再落地：`docs/Pakt-M2-勘误-v0.2.md` E-M2-12 冻结帧 `codec_params[0]`/`dict_ref`、DICTS/SOLID 字节与跨表约束、`--dict auto` 阈值/训练/固实组布局、`--isolate`/`--dedupe` 边界与 `vectors/v3` 交付项；未改规格既有字节、PZL1 位流与 `vectors/v0`、`v1`、`v2`、`v4`、`v5`。

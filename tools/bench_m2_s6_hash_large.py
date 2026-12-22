@@ -119,8 +119,8 @@ def check_member(destination, member, expected):
 
 def benchmark(pakt, work, external):
     _, help_text = run_cli([pakt, "pack", "--help"])
-    if "--content-hash" not in help_text:
-        raise RuntimeError(f"{pakt} does not advertise pack --content-hash")
+    if "--content-hash" not in help_text or "--no-content-hash" not in help_text:
+        raise RuntimeError(f"{pakt} does not advertise content_hash options")
     _, version = run_cli([pakt, "--version"])
     print("Checking frozen corpus (generating one if not supplied)...", flush=True)
     root, corpus = get_corpus(work, external)
@@ -128,9 +128,10 @@ def benchmark(pakt, work, external):
     archives = {variant: work / f"hash-{variant}.pakt" for variant in VARIANTS}
     results = {}
     for variant, archive in archives.items():
-        print(f"Packing STORE with --content-hash {variant}...", flush=True)
+        print(f"Packing STORE content_hash={variant}...", flush=True)
         enabled = variant == "on"
-        options = ["--content-hash"] if enabled else []
+        # D-M2-09 makes hashes the default; the off arm now opts out explicitly.
+        options = [] if enabled else ["--no-content-hash"]
         pack, _ = run_cli([
             pakt, "pack", "-o", archive, "--plaintext", "--codec", "store", *options,
             *(root / category for category in CATEGORIES),

@@ -60,6 +60,7 @@ jobs:
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v3
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v4
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v5
+          cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v6
 
       - name: Build release CLI
         run: cargo build --release --locked -p pakt-cli
@@ -94,7 +95,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Independent Python verification (clean venv, v0–v5 and content hashes)
+      - name: Independent Python verification (clean venv, v0–v6 and content hashes)
         run: |
           python -m venv .venv-verify
           if [ "$RUNNER_OS" = "Windows" ]; then PY=".venv-verify/Scripts/python.exe"; else PY=".venv-verify/bin/python"; fi
@@ -105,12 +106,13 @@ jobs:
           "$PY" tools/verify_vectors_v3.py vectors/v3
           "$PY" tools/verify_vectors_v4.py
           "$PY" tools/verify_vectors_v5.py
+          "$PY" tools/verify_vectors_v6.py vectors/v6
           BIN=target/release/pakt
           if [ "$RUNNER_OS" = "Windows" ]; then BIN=target/release/pakt.exe; fi
           mkdir -p ci-smoke/hash-input
           printf 'content hash CI fixture\n' > ci-smoke/hash-input/data.txt
           touch ci-smoke/hash-input/empty.bin
-          "$BIN" pack -o ci-smoke/hashed.pakt --plaintext --codec store --content-hash ci-smoke/hash-input
+          "$BIN" pack -o ci-smoke/hashed.pakt --plaintext --codec store ci-smoke/hash-input
           "$PY" tools/verify_content_hash.py ci-smoke/hashed.pakt --input-root ci-smoke
 
   supply-chain:

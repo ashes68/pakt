@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 const USAGE: &str = "\
 usage: pakt bench kdf [--tier <min|android|desktop|paranoid>]... [--runs N] [--json]
-  tiers: min=64 MiB/t2/p1, android=64 MiB/t3/p2, desktop=128 MiB/t3/p2, paranoid=1 GiB/t4/p4
+  tiers: min=64 MiB/t2/p1, android=64 MiB/t3/p2, desktop=256 MiB/t4/p2, paranoid=1 GiB/t4/p4
   default tiers: desktop, android, paranoid; default runs: 1 (JSON contains raw samples and median)";
 
 const BENCH_PASSWORD: &[u8] = b"pakt-bench-kdf";
@@ -56,7 +56,7 @@ impl Tier {
         match self {
             Self::Min => (65_536, 2, 1),
             Self::Android => (65_536, 3, 2),
-            Self::Desktop => (131_072, 3, 2),
+            Self::Desktop => (262_144, 4, 2),
             Self::Paranoid => (1_048_576, 4, 4),
         }
     }
@@ -449,7 +449,7 @@ mod tests {
     fn tier_parameters_match_spec_profiles() {
         assert_eq!(Tier::Min.params(), (65_536, 2, 1));
         assert_eq!(Tier::Android.params(), (65_536, 3, 2));
-        assert_eq!(Tier::Desktop.params(), (131_072, 3, 2));
+        assert_eq!(Tier::Desktop.params(), (262_144, 4, 2));
         assert_eq!(Tier::Paranoid.params(), (1_048_576, 4, 4));
         assert_eq!(Tier::parse("desktop"), Some(Tier::Desktop));
         assert_eq!(Tier::parse("unknown"), None);

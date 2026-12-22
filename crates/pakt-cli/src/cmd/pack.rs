@@ -25,7 +25,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--loose-names] [--codec <store|paktlz|zstd|xz>] [--compete] [--content-hash] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] [--dict auto] [--isolate] [--dedupe] INPUT...\nnote: --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --codec defaults to store; paktlz selects FAST (4 MiB frames, 8 MiB window); --filter may repeat up to 8 in frame-header order; --dict auto trains a shared dictionary and one solid group when >=64 small files, >=1 MiB eligible data and >=30% of manifest entries (paktlz/zstd only; otherwise one-line fallback); --isolate disables shared dictionary, solid groups and dedupe and conflicts with --dedupe; --dedupe is accepted as a no-op in M2";
+const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--loose-names] [--codec <store|paktlz|zstd|xz>] [--compete] [--content-hash | --no-content-hash] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] [--dict auto] [--isolate] [--dedupe] INPUT...\nnote: --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --codec defaults to store; paktlz selects FAST (4 MiB frames, 8 MiB window); --content-hash is the default and --no-content-hash opts out; --filter may repeat up to 8 in frame-header order; --dict auto trains a shared dictionary and one solid group when >=64 small files, >=1 MiB eligible data and >=30% of manifest entries (paktlz/zstd only; otherwise one-line fallback); --isolate disables shared dictionary, solid groups and dedupe and conflicts with --dedupe; --dedupe is accepted as a no-op in M2";
 const MAX_ARCHIVE_PATH_LEN: usize = 4096;
 const MAX_WALK_DEPTH: usize = 256;
 const STREAM_READ_BUF: usize = 1024 * 1024;
@@ -45,7 +45,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut loose_names = false;
     let mut codec: Option<M1Codec> = None;
     let mut compete = false;
-    let mut content_hash = false;
+    let mut content_hash: Option<bool> = None;
     let mut password: Option<String> = None;
     let mut password_file: Option<String> = None;
     let mut recipients: Vec<String> = Vec::new();
@@ -99,10 +99,26 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 compete = true;
             }
             "--content-hash" => {
-                if content_hash {
+                if content_hash == Some(true) {
                     return Err(CliError::arg("duplicate option --content-hash"));
                 }
-                content_hash = true;
+                if content_hash == Some(false) {
+                    return Err(CliError::arg(
+                        "--content-hash conflicts with --no-content-hash",
+                    ));
+                }
+                content_hash = Some(true);
+            }
+            "--no-content-hash" => {
+                if content_hash == Some(false) {
+                    return Err(CliError::arg("duplicate option --no-content-hash"));
+                }
+                if content_hash == Some(true) {
+                    return Err(CliError::arg(
+                        "--no-content-hash conflicts with --content-hash",
+                    ));
+                }
+                content_hash = Some(false);
             }
             "-p" | "--password" => {
                 i += 1;
@@ -249,7 +265,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         name_policy,
         codec,
         compete,
-        content_hash,
+        content_hash: content_hash.unwrap_or(true),
         filters: FilterChain::new(&filters).map_err(|_| CliError::arg("invalid --filter chain"))?,
         ..M1PackOptions::default()
     };

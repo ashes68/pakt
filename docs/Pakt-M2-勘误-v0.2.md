@@ -1,7 +1,7 @@
 # Pakt — M2 勘误与实施约定 v0.2
 
 日期：2026-12-22
-状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1；M2-S3 冻结并本地实现五个必选过滤器与帧头过滤链；M2-S4 落地 PaktLZ 0x01 FAST 编码器、CLI `--codec paktlz`/`bench codec` 与 G1 基准证据；M2-S5 落地 DICTS/SOLID、帧 `dict_ref`/原始字典、`--dict auto`/`--isolate`/`--dedupe` 与 `vectors/v3`）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
+状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1；M2-S3 冻结并本地实现五个必选过滤器与帧头过滤链；M2-S4 落地 PaktLZ 0x01 FAST 编码器、CLI `--codec paktlz`/`bench codec` 与 G1 基准证据；M2-S5 落地 DICTS/SOLID、帧 `dict_ref`/原始字典、`--dict auto`/`--isolate`/`--dedupe` 与 `vectors/v3`；M2-S6 落地帧级竞争编码、`content_hash` 默认开启与 `--no-content-hash`、整砖解码内存预算、KDF 默认重标定与 `vectors/v6`）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M2范围冻结-v1.md`、`docs/M1签核记录-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`
 
 ## 0. 变更记录
@@ -12,6 +12,7 @@
 - 2026-12-22 M2-S3：冻结 E-M2-03 公共约定/五过滤器伪代码/样本向量与 `vector_set=v5` 决定，随后落地 `pakt-filters`、帧头过滤链、归档/CLI `--filter` 接线、`vectors/v5`（V5.00–V5.02）、独立 `tools/verify_vectors_v5.py` 与 `fuzz-filters`；落实记录见 E-M2-03.3。本轮未改 `docs/spec-pakt-1.md` 与 `vectors/v0`、`v1`、`v2`、`v4`。
 - 2026-12-22 M2-S4：按 E-M2-11 落地 PaktLZ 0x01 FAST 确定性编码器、CLI `pack --codec paktlz` 与 `bench codec`、固定语料 `m2-codec-v1`/7z 基线/G1 原始 JSON 与解码内存探针；随后完成热路径优化复测，最终 G1 PASS（解码 5 次中位 **583.480 MB/s**，体积 **1.072553×7z**）；落实记录、优化与边界见 E-M2-11 末尾。本轮未改 E-M2-02 冻结的 PZL1 位流、`vectors/v0`、`v1`、`v2`、`v4`、`v5` 或依赖。
 - 2026-12-22 M2-S5：按 E-M2-12 落地 DICTS/SOLID 清单节与跨表校验、帧 `codec_params[0]` → `dict_ref`、PaktLZ/ZSTD 原始内容字典、固实组每帧独占一砖、`--dict auto` 阈值/回退、`--isolate` 三禁与 `--dedupe` 冲突、`vectors/v3`（V3.00–V3.02）、独立 `tools/verify_vectors_v3.py` 与 `fuzz-dict-solid`/扩展 `fuzz-paktlz`/`fuzz-manifest-multibrick`。为不改冻结 `vectors/v5`，`FrameHeader::decode_m1` 保持旧严格语义，新增 `decode_m1_with_dict` 供 M2-S5 解析使用。本轮未改 PZL1 位流、`docs/spec-pakt-1.md` 与 `vectors/v0`、`v1`、`v2`、`v4`、`v5`。
+- 2026-12-22 M2-S6：落地 E-M2-04.1 帧级竞争编码（固定元数据下逐字节复现、`META.tier_id=2` 记录策略）与整砖解码内存预算；按 D-M2-09 将 `content_hash` 改为官方编码器默认写出、新增 `--no-content-hash` 显式退出，新增 `vectors/v6`（V6.00 默认写出/V6.01 显式退出）与独立 `tools/verify_vectors_v6.py`；按 D-M2-12 决定调参而非降低目标，将 `bench kdf` desktop 档与 `pack` 默认口令槽统一为 256 MiB/t4/p2，官方 5 次中位 669.161 ms 落入 [500,1000] ms；M0 v0.10b 金标构造器保留 64 MiB/t2/p1 原字节。本轮未改 `docs/spec-pakt-1.md` 与 `vectors/v0`、`v1`、`v2`、`v4`、`v5` 的冻结字节，未改 PZL1 位流。
 
 ## 1. 基线与适用范围
 
@@ -243,7 +244,7 @@ M1 最终提交 `33102e3` 已于 2026-12-22 推送，用户确认 GitHub Actions
 - `pack --compete` 显式启用，未启用时保留既有 `--codec`、过滤链和默认 STORE；启用时 `META.tier_id=2`，单帧上限 8 MiB，`--codec paktlz` 仍维持 4 MiB FAST 分帧。`--codec` 在竞争模式用于确定 `--dict auto` 的字典归属，不限制候选集。清单帧和字典砖写法不变。
 - 候选为 STORE、PaktLZ FAST（整帧至多 4 MiB）、ZSTD、XZ，各比较空过滤链与显式 `--filter` 链（若非空）；不隐式猜测链。字典只给匹配其 codec 的候选，其余写 `dict_ref=0`，固实帧同规则。已有格式字段可表示这些组合，不改既有向量。
 - ≤64 KiB 的帧全试；更大的帧先编码前 64 KiB 样本，保留排名最前两个非 STORE 候选做整帧实测，并始终实测无过滤 STORE 作为后备。排名比较完整帧字节长度（包含头部，不计外层砖填充），然后 `codec_id` 和过滤链 `(id,param)` 字典序。淘汰超过砖容纳上限的候选；任何拟选中的帧都要用生产解码器和预算解开、逆过滤并逐字节复验，失败就不写入。不以样本大小直接写入，编码失败仍上报。
-- 竞争策略暂不扩展固定 META 结构；META 记录所用档位，各帧头记录实际 codec 和过滤链。完整策略在归档中持久化与否仍是 M2-A5 待决项。
+- M2-S6 收口决定：不扩展固定 META 结构，也不改变既有清单字节；`--compete` 写入 `META.tier_id=2`，各帧头记录实际选中的 `codec_id`、`codec_params` 与过滤链。完整候选/筛选策略不持久化到归档，复现需相同输入、显式 `--compete`/`--filter`/`--dict auto` 参数与固定随机源。`competition_reproduces_whole_archive_with_fixed_metadata` 验证固定元数据下两次打包逐字节一致、META `tier_id=2` 与成员提取一致；该边界作为 M2-A5 的最终记录。
 
 ### E-M2-05 DICTS / SOLID / 字典与隔离
 
@@ -273,18 +274,17 @@ M1 最终提交 `33102e3` 已于 2026-12-22 推送，用户确认 GitHub Actions
 
 ### E-M2-08 `content_hash` 默认与预算/默认档收口
 
-- D-M2-09 原定 M2 起官方编码器默认写 `content_hash`（FILES 条目 flags bit0，每文件 +32 B；解码器 M1 已支持并负向验证）。v0/v1 向量与旧夹具保留原字节；默认启用前补写入、校验、篡改负向测试及独立 Python 验证。
-- S6 实施决定：保留 `pack --content-hash` 显式开启，暂缓 D-M2-09 的默认写入目标。固定小文件语料上，单遍校验已消除因哈希新增的砖读取，全档校验中位仍增加约 9%–15%。冻结 10 GiB 语料的明文 STORE 归档 A/B（`docs/bench-results/m2/m2-s6-content-hash-10gib.json`）中，全档校验五轮中位由 28.848 s 增至 31.058 s（耗时 +7.7%，换算吞吐约 −7.1%，超过 5% 复查线）；五对按成员提取均逐字节通过，归档增加 24,576 B。单成员耗时受缓存与进程启动影响，打包每组仅一次测量。CI 加入独立 Python 内容哈希核验；新增冻结向量和默认写入决定留待 M2 签核。
+- D-M2-09（M2-S6 收口）：官方编码器新归档默认写出 `content_hash`（FILES 条目 flags bit0，每文件 +32 B）；`pack` 提供 `--no-content-hash` 显式退出，`--content-hash` 仍可显式开启，二者重复或同时出现报 `E_ARG`。`M1PackOptions::default().content_hash=true`；M0 v0.10b 金标构造器保持旧字节，`vectors/v0`、`v1`、`v2`、`v4`、`v5` 原字节不变。
+- 历史实施过程（原暂缓决定保留记录）：S6 中途曾保留 `pack --content-hash` 显式开启、暂缓 D-M2-09。固定小文件语料上单遍校验虽消除哈希新增的砖读取，全档校验耗时仍增加约 9%–15%。冻结 10 GiB 语料的明文 STORE 归档 A/B（`docs/bench-results/m2/m2-s6-content-hash-10gib.json`）中，全档校验五轮中位由 28.848 s 增至 31.058 s（耗时 +7.7%，换算吞吐约 −7.1%，超过 5% 复查线）；五对按成员提取均逐字节通过，归档增加 24,576 B。最终按项目“默认安全/按成员提取可校验”定位恢复默认开启；该 A/B 即 `--no-content-hash` 与默认开启的对比，旧结果保留为历史证据。新增 `vectors/v6/`：V6.00 默认写出（25,951 B、6 砖、`hashed_files=3`）与 V6.01 显式退出（21,807 B、5 砖、`hashed_files=0`）；`tools/verify_vectors_v6.py` 不调用 Rust 独立校验超块/目录/槽/MAC/Merkle/砖/清单/META/文件哈希与重组，Rust `pakt-vectors check vectors/v6` 输出 `ALL 2 VECTORS OK`；CI 接入 v6 与默认写出 smoke。
 - XZ 32 MiB 字典实测：若解码工作集 >64 MiB 或体积目标 1.02–1.08×7z 明显不达，默认字典降到 16 MiB 并更新 `max_decoder_mem_kib` 声明/文档；只改档位参数与声明，不改冻结字节。
 - M2-S6 初步实验：冻结 `m2-codec-v1` 拼接流经逐文件和聚合 SHA-256 核对，按 8 MiB 分成两个独立帧。`lzma-rust2` preset 6/CRC64 单 Block 的 8/16/32 MiB 字典均输出 5,273,028 B；五次解码中位 126.462/126.813/126.106 MB/s，满帧独立进程峰值 RSS 中位 24.730/24.730/24.711 MiB。原始数据见 `docs/bench-results/m2/m2-s6-xz-experiment.json`。现阶段保留生产 8 MiB 字典和 24 MiB codec 预检：较大字典在独立 8 MiB 帧边界下未带来体积收益。单独 XZ 探针不能代替完整砖（输入、解封、过滤、聚合）的预算门禁或 7z 端到端对比；BALANCED 资源契约尚未签核。
-- KDF 标定：`bench kdf` desktop 240.602 ms 低于 [500,1000] ms；M2 收口前复测候选档位并在 M2 签核/勘误写明“调参或调整目标”的结论；未定前不改 `pack` 默认 KDF（64 MiB/t2/p1）。
-- S6 用现行四档各复测 5 次：min 82.587、android 119.001、desktop 242.603、paranoid 2706.640 ms（本机 Windows release，`docs/bench-results/m2/m2-s6-kdf.json`）。desktop 仍未达到原延迟目标；本轮不更改 KDF 参数、CLI 默认或目标，不将单机结果当作跨设备标定结论。
+- KDF 标定（D-M2-12，M2-S6 收口）：决定**调参**而非降低 [500,1000] ms 桌面目标。原 desktop 档 128 MiB/t3/p2 实测中位 242.603 ms（`docs/bench-results/m2/m2-s6-kdf-pre-retune.json`，保留历史）；候选探针确认 256 MiB/t4/p2 可稳定落入目标后，将 `bench kdf` desktop 档与 `pack` 默认口令槽参数统一为 **256 MiB / t4 / p2**。官方 `bench kdf --runs 5` 新证据（`docs/bench-results/m2/m2-s6-kdf.json`，Windows release / i5-10400）四档中位：min 89.352 ms、android 126.430 ms、desktop **669.161 ms（`within_target=true`）**、paranoid 2785.424 ms。`pack` 默认口令槽自 S6 起写出 256 MiB/t4/p2；旧 64 MiB/t2/p1 归档因 KeySlot 自描述参数仍可解锁；M0 v0.10b 金标构造器保留 64 MiB/t2/p1 原字节不重算向量。新增默认 KDF 参数单测；dev profile 仅对 `argon2` 依赖开 `opt-level=3` 控制该测试耗时。边界：本机 release unlock 约 0.67 s、单次临时 KDF 内存约 256 MiB；这是单机标定，低内存 Android/弱设备需后续显式档位与跨设备评估，不当作跨设备结论。
 - `max_decoder_mem_kib` 保持单砖峰值契约；解锁后复核清单 META 与超块的 `pad_unit`/`max_decoder_mem_kib` 一致性（已有）；多线程总 RSS 单独报告。
 - 整砖预算收口公式（KiB 向上取整）：`open = ceil((P+16)/1024) + ceil(P/1024) + ceil(D/1024)`；`base = ceil(P/1024) + ceil(D/1024) + ceil(Σraw_len/1024) + (多帧 ? ceil(max_raw_len/1024) : 0)`；`peak = max(open, base + max(codec_workspace), base + max(filter_workspace)) + 2048`。`P` 为按 `pad_unit` 对齐的砖明文，`D` 为常驻 DICTS 表；codec 工作集 STORE=0、PaktLZ/HC=1024 KiB、Zstd=`window_size+dict_len`、XZ=`max(lzma2_get_memory_usage(dict), dict_KiB)`；SHUFFLE 位图为 `8 × ceil(raw_len/64)` 字节；多帧逻辑输出按精确 `Σraw_len` 预分配并加当前帧输出，单帧解码输出直接复用为逻辑输出。清单解析、KDF、Merkle/归档级元数据与进程启动基线不在预算内；多线程总 RSS 另行报告。
 - 执行点：解码端在读取 payload 前检查 open 峰值（`read_brick_budgeted`），并在扫描全部帧头后、分配任何解码输出前检查整砖峰值（`parse_brick_frames_observed`）；字典砖与字典表累计、清单砖同样预检，超限返回 `E_LOCAL_BUDGET`。内存与流式编码器逐帧累计候选砖预算，超限先封砖；单帧仍超预算返回 `E_LOCAL_BUDGET`，竞争编码跳过超预算候选；PaktLZ/Zstd 非竞争路径使用 4 MiB 帧上限。XZ 低可压缩单帧按整砖口径估算后回退 4 MiB 字典。
 
 - 生产路径实测（预算收口前历史口径）：Windows release 进程在打开归档前统计 Rust 活跃堆。固定 `m2-codec-v1` 的堆增量峰值为 20,932.87/21,180.87 KiB，工作集峰值中位 25,568/25,816 KiB（`docs/bench-results/m2/m2-s6-archive-heap-pre-budget.json`）；低可压缩 8 MiB 压测单帧/同砖双帧堆增量峰值为 24,648.78/20,553.04 KiB，单帧超出 24 MiB 约 73 KiB；分阶段探针定位峰值在 XZ 解码（`docs/bench-results/m2/m2-s6-archive-heap-phases-pre-budget.json`）。这些历史数据证明仅靠 codec 预检不足，原始压测样本已由新口径文件替换。
-- 整砖预算收口后实测（Windows release，5 对交错、新进程，`docs/bench-results/m2/m2-s6-archive-budget-default.json` 与 `m2-s6-archive-budget-stress.json`）：固定语料无过滤/SHUFFLE 的堆增量峰值 20,933.22/21,181.22 KiB、工作集峰值中位 27,172/27,408 KiB；低可压缩 8 MiB 单帧回退 4 MiB 字典后堆增量峰值 20,553.13 KiB（工作集中位 26,764 KiB、打包 4.455 s），双 4 MiB 文件拆成 2 个数据砖后堆增量峰值 12,361.42 KiB（工作集中位 18,572 KiB、打包 1.907 s）；两组均未超过 24,576 KiB 的声明预算。堆与工作集均为经验样本，公式才是预检上界。
+- 整砖预算收口后实测（Windows release，5 对交错、新进程）：默认哈希生效后最终二进制（pakt `05bb3d6b…`、archive_rss_probe `24600599…`）复测 `docs/bench-results/m2/m2-s6-archive-budget-default.json` 与 `m2-s6-archive-budget-stress.json`：固定语料无过滤/SHUFFLE 的堆增量峰值 20,933.28/21,181.28 KiB、工作集峰值中位 27,188/27,436 KiB；低可压缩 8 MiB 单帧回退 4 MiB 字典后堆增量峰值 20,553.20 KiB（工作集中位 26,832 KiB、打包约 4.4 s），双 4 MiB 文件拆成 2 个数据砖后堆增量峰值 12,361.52 KiB（工作集中位 18,596 KiB、打包约 1.8–1.9 s）；两组均未超过 24,576 KiB 的声明预算，归档体积与默认哈希前一致（清单增长落在既有砖填充内）。旧默认哈希口径样本保留为 `m2-s6-archive-budget-default-pre-default-hash.json` 与 `m2-s6-archive-budget-stress-pre-default-hash.json`（堆峰值 20,933.22/21,181.22、20,553.13/12,361.42 KiB），数值差在测量噪声内。堆与工作集均为经验样本，公式才是预检上界。
 - 兼容决定：不改冻结规格或本地 24 MiB 上限。旧归档若按新整砖公式超过声明预算（典型为旧编码器写出的低可压缩 8 MiB XZ 单帧 + 8 MiB 字典），解码/校验返回 `E_LOCAL_BUDGET`，需用当前编码器重打包；常规旧夹具与冻结向量不受影响。XZ 回退代价是低可压缩大帧多一次编码（上例打包 2.73→4.50 s 历史对照，最终新口径样本 4.455 s）。编码重试耗时登记为已知代价，不改变默认策略。
 
 ### E-M2-09 向量、独立校验与测试纪律
