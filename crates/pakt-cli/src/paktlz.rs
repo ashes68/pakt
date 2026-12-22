@@ -454,13 +454,19 @@ fn decode_o0_chunk(
 struct ExtraReader<'a> {
     bytes: &'a [u8],
     bit_pos: usize,
+    bit_len: usize,
 }
 
 impl<'a> ExtraReader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, bit_pos: 0 }
+        Self {
+            bytes,
+            bit_pos: 0,
+            bit_len: bytes.len().saturating_mul(8),
+        }
     }
 
+    #[inline(always)]
     fn read_bits(&mut self, count: u32) -> Result<u32, PaktError> {
         if count == 0 {
             return Ok(0);
@@ -469,7 +475,7 @@ impl<'a> ExtraReader<'a> {
             return Err(codec_err("paktlz extra bit count exceeds 32"));
         }
         let end = self.bit_pos + count as usize;
-        if end > self.bytes.len().saturating_mul(8) {
+        if end > self.bit_len {
             return Err(codec_err("paktlz extra bits truncated"));
         }
         let byte_index = self.bit_pos >> 3;
@@ -502,7 +508,7 @@ impl<'a> ExtraReader<'a> {
         if consumed_bytes != self.bytes.len() {
             return Err(codec_err("paktlz extra bytes length mismatch"));
         }
-        let total_bits = self.bytes.len() * 8;
+        let total_bits = self.bit_len;
         for bit_pos in self.bit_pos..total_bits {
             let byte = self.bytes[bit_pos >> 3];
             if (byte >> (bit_pos & 7)) & 1 != 0 {
@@ -513,6 +519,7 @@ impl<'a> ExtraReader<'a> {
     }
 }
 
+#[inline(always)]
 fn decode_length(symbol: u8, extra: &mut ExtraReader<'_>) -> Result<u64, PaktError> {
     if symbol < 64 {
         Ok(u64::from(symbol))
@@ -600,6 +607,48 @@ pub fn decode(
     Ok(out)
 }
 
+trait LiteralModel {
+    fn decode_literals(
+        &self,
+        stream: &mut RansStream<'_>,
+        dst: &mut [u8],
+        ctx: &mut u8,
+    ) -> Result<(), PaktError>;
+}
+
+impl LiteralModel for Order0Table {
+    #[inline(always)]
+    fn decode_literals(
+        &self,
+        stream: &mut RansStream<'_>,
+        dst: &mut [u8],
+        _ctx: &mut u8,
+    ) -> Result<(), PaktError> {
+        stream.decode_symbols_o0_raw(self, dst)
+    }
+}
+
+impl LiteralModel for Order1Table {
+    #[inline(always)]
+    fn decode_literals(
+        &self,
+        stream: &mut RansStream<'_>,
+        dst: &mut [u8],
+        ctx: &mut u8,
+    ) -> Result<(), PaktError> {
+        let mut current_ctx = *ctx;
+        for slot in dst.iter_mut() {
+            let offset = self.row_offset(current_ctx)?;
+            let row = &self.rows[offset..offset + 1024];
+            let value = stream.decode_symbol_order1_raw(row)?;
+            *slot = value;
+            current_ctx = value;
+        }
+        *ctx = current_ctx;
+        Ok(())
+    }
+}
+
 fn decode_block(
     cur: &mut Cursor<'_>,
     raw_len: u64,
@@ -648,6 +697,53 @@ fn decode_block(
         1 => LiteralTable::Order1(Box::new(parse_order1_table(cur)?)),
         _ => return Err(codec_err("paktlz literal_model must be 0 or 1")),
     };
+    match &literal_table {
+        LiteralTable::Order0(table) => decode_block_sequences(
+            &**table,
+            cur,
+            raw_len,
+            window_size,
+            seq_count,
+            literal_count,
+            match_count,
+            &mut extra,
+            out,
+            out_len,
+            dict,
+            rep,
+        ),
+        LiteralTable::Order1(table) => decode_block_sequences(
+            &**table,
+            cur,
+            raw_len,
+            window_size,
+            seq_count,
+            literal_count,
+            match_count,
+            &mut extra,
+            out,
+            out_len,
+            dict,
+            rep,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_block_sequences<L: LiteralModel>(
+    literal_model: &L,
+    cur: &mut Cursor<'_>,
+    raw_len: u64,
+    window_size: u64,
+    seq_count: u64,
+    literal_count: u64,
+    match_count: u64,
+    extra: &mut ExtraReader<'_>,
+    out: &mut [u8],
+    out_len: &mut usize,
+    dict: &[u8],
+    rep: &mut [u64; 4],
+) -> Result<(), PaktError> {
     let mut lit_stream = RansStream::parse(cur, literal_count)?;
     let litlen_table = parse_order0_table(cur)?;
     let mut litlen_stream = RansStream::parse(cur, seq_count)?;
@@ -662,6 +758,7 @@ fn decode_block(
         let dist_table = parse_order0_table(cur)?;
         let mut dist_stream = RansStream::parse(cur, match_count)?;
         let dict_len = dict.len();
+        let dict_len_u64 = dict_len as u64;
         let mut remaining_matches = match_count;
         let mut litlen_chunk = [0u8; 1024];
         let mut matchlen_chunk = [0u8; 1024];
@@ -673,13 +770,13 @@ fn decode_block(
             decode_o0_chunk(&mut dist_stream, &dist_table, &mut dist_chunk[..take])?;
             for index in 0..take {
                 let lit_len_symbol = litlen_chunk[index];
-                let lit_len = decode_length(lit_len_symbol, &mut extra)?;
+                let lit_len = decode_length(lit_len_symbol, extra)?;
                 decode_literal_run(
                     raw_len,
                     literal_count,
                     &mut literal_decoded,
                     lit_len,
-                    &literal_table,
+                    literal_model,
                     &mut lit_stream,
                     out,
                     &mut produced,
@@ -687,7 +784,7 @@ fn decode_block(
                 )?;
 
                 let match_len_symbol = matchlen_chunk[index];
-                let match_len_base = decode_length(match_len_symbol, &mut extra)?;
+                let match_len_base = decode_length(match_len_symbol, extra)?;
                 let match_len = match_len_base
                     .checked_add(3)
                     .ok_or_else(|| codec_err("paktlz match_len overflow"))?;
@@ -716,22 +813,34 @@ fn decode_block(
                 } else {
                     return Err(codec_err("paktlz distance symbol out of range"));
                 };
-                let history_len = dict_len as u64 + produced as u64;
+                let history_len = dict_len_u64 + produced as u64;
                 if dist == 0 || dist > window_size || dist > history_len {
                     return Err(codec_err("paktlz distance exceeds window or history"));
                 }
-                if let Some(r) = rep_index {
-                    if r > 0 {
-                        for index in (1..=r).rev() {
-                            rep[index] = rep[index - 1];
-                        }
+                match rep_index {
+                    Some(0) => {}
+                    Some(1) => {
+                        rep[1] = rep[0];
                         rep[0] = dist;
                     }
-                } else {
-                    rep[3] = rep[2];
-                    rep[2] = rep[1];
-                    rep[1] = rep[0];
-                    rep[0] = dist;
+                    Some(2) => {
+                        rep[2] = rep[1];
+                        rep[1] = rep[0];
+                        rep[0] = dist;
+                    }
+                    Some(3) => {
+                        rep[3] = rep[2];
+                        rep[2] = rep[1];
+                        rep[1] = rep[0];
+                        rep[0] = dist;
+                    }
+                    Some(_) => return Err(codec_err("paktlz rep distance index out of range")),
+                    None => {
+                        rep[3] = rep[2];
+                        rep[2] = rep[1];
+                        rep[1] = rep[0];
+                        rep[0] = dist;
+                    }
                 }
 
                 let match_len_usize = usize::try_from(match_len)
@@ -746,7 +855,12 @@ fn decode_block(
                         let value = out[src];
                         out[dst..dst + match_len_usize].fill(value);
                     } else if dist_usize >= match_len_usize {
-                        if match_len_usize <= 16 && dist_usize >= 16 && dst + 16 <= out.len() {
+                        if match_len_usize <= 4 && dist_usize >= 4 && dst + 4 <= out.len() {
+                            out.copy_within(src..src + 4, dst);
+                        } else if match_len_usize <= 8 && dist_usize >= 8 && dst + 8 <= out.len() {
+                            out.copy_within(src..src + 8, dst);
+                        } else if match_len_usize <= 16 && dist_usize >= 16 && dst + 16 <= out.len()
+                        {
                             out.copy_within(src..src + 16, dst);
                         } else if match_len_usize <= 32 && dist_usize >= 32 && dst + 32 <= out.len()
                         {
@@ -785,13 +899,13 @@ fn decode_block(
     let mut litlen_tail = [0u8; 1];
     decode_o0_chunk(&mut litlen_stream, &litlen_table, &mut litlen_tail)?;
     let lit_len_symbol = litlen_tail[0];
-    let lit_len = decode_length(lit_len_symbol, &mut extra)?;
+    let lit_len = decode_length(lit_len_symbol, extra)?;
     decode_literal_run(
         raw_len,
         literal_count,
         &mut literal_decoded,
         lit_len,
-        &literal_table,
+        literal_model,
         &mut lit_stream,
         out,
         &mut produced,
@@ -813,24 +927,25 @@ fn decode_block(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn decode_literal_run(
+fn decode_literal_run<L: LiteralModel>(
     raw_len: u64,
     literal_count: u64,
     literal_decoded: &mut u64,
     lit_len: u64,
-    literal_table: &LiteralTable,
+    literal_model: &L,
     lit_stream: &mut RansStream<'_>,
     out: &mut [u8],
     produced: &mut usize,
     literal_ctx: &mut u8,
 ) -> Result<(), PaktError> {
+    if lit_len == 0 {
+        return Ok(());
+    }
     if lit_len > raw_len - *produced as u64 {
         return Err(raw_len_err("paktlz literal run exceeds raw_len"));
     }
-    let next_literal_total = literal_decoded
-        .checked_add(lit_len)
-        .ok_or_else(|| codec_err("paktlz literal count overflow"))?;
-    if next_literal_total > literal_count {
+    let remaining_literals = literal_count - *literal_decoded;
+    if lit_len > remaining_literals {
         return Err(codec_err(
             "paktlz literal_count does not match literal runs",
         ));
@@ -841,25 +956,10 @@ fn decode_literal_run(
     let lit_len_usize =
         usize::try_from(lit_len).map_err(|_| raw_len_err("paktlz literal run overflow"))?;
     let dst = &mut out[*produced..*produced + lit_len_usize];
-    match literal_table {
-        LiteralTable::Order0(table) => {
-            lit_stream.decode_symbols_o0_raw(table, dst)?;
-        }
-        LiteralTable::Order1(table) => {
-            let mut ctx = *literal_ctx;
-            for slot in dst.iter_mut() {
-                let offset = table.row_offset(ctx)?;
-                let row = &table.rows[offset..offset + 1024];
-                let value = lit_stream.decode_symbol_order1_raw(row)?;
-                *slot = value;
-                ctx = value;
-            }
-            *literal_ctx = ctx;
-        }
-    }
+    literal_model.decode_literals(lit_stream, dst, literal_ctx)?;
     lit_stream.remaining -= lit_len;
     *produced += lit_len_usize;
-    *literal_decoded = next_literal_total;
+    *literal_decoded += lit_len;
     Ok(())
 }
 
@@ -1349,7 +1449,7 @@ const PAKTLZ_FAST_MAX_CHAIN: usize = 64;
 const PAKTLZ_FAST_NICE_LEN: usize = 128;
 const PAKTLZ_FAST_LAZY_MAX: usize = 48;
 const PAKTLZ_FAST_MIN_HASH_BITS: u32 = 12;
-const PAKTLZ_FAST_MAX_HASH_BITS: u32 = 20;
+const PAKTLZ_FAST_MAX_HASH_BITS: u32 = 22;
 
 #[derive(Debug, Clone, Copy)]
 struct FastMatch {
@@ -1652,6 +1752,23 @@ pub fn encode_fast(raw: &[u8]) -> Result<Vec<u8>, PaktError> {
         else {
             fast_hash_insert(raw, pos, hash_bits, &mut head, &mut prev);
             pos += 1;
+            let pending_literals = pos - lit_start;
+            if pos < raw.len() && block_raw_len + pending_literals >= PAKTLZ_FAST_BLOCK_TARGET {
+                let lit_len_u32 = u32::try_from(pending_literals)
+                    .map_err(|_| codec_err("paktlz fast literal run exceeds u32"))?;
+                literals.extend_from_slice(&raw[lit_start..pos]);
+                push_length_symbol(&mut lit_lens, &mut bits, lit_len_u32)?;
+                lit_start = pos;
+                encode_fast_flush_block(
+                    &mut blocks,
+                    &mut literals,
+                    &mut lit_lens,
+                    &mut match_lens,
+                    &mut distances,
+                    &mut bits,
+                    &mut block_raw_len,
+                )?;
+            }
             continue;
         };
         let mut pos_inserted = false;
@@ -1847,6 +1964,24 @@ mod tests {
         let boundary = vec![0u8; PAKTLZ_FAST_MAX_FRAME_RAW];
         let body = encode_fast(&boundary).unwrap();
         assert_eq!(fast_decode(&body, boundary.len()), boundary);
+    }
+
+    #[test]
+    fn fast_encoder_splits_literal_only_run_at_block_target() {
+        let mut raw = Vec::with_capacity(150_000 * 4);
+        for value in 0..150_000u32 {
+            raw.push(0xA5);
+            raw.extend_from_slice(&value.to_le_bytes()[..3]);
+        }
+        assert!(raw.len() > PAKTLZ_FAST_BLOCK_TARGET);
+        assert!(raw.len() <= PAKTLZ_FAST_MAX_FRAME_RAW);
+        let body = encode_fast(&raw).unwrap();
+        let (blocks, _) = varint::decode(&body[6..]).unwrap();
+        assert!(
+            blocks == 2,
+            "expected 512 KiB literal target split, got {blocks} blocks"
+        );
+        assert_eq!(fast_decode(&body, raw.len()), raw);
     }
 
     #[test]

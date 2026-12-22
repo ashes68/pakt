@@ -14,8 +14,8 @@
     {
       "codec": "paktlz",
       "runs": 5,
-      "median_delta_peak_kib": 4204.0,
-      "max_delta_peak_kib": 4204.0
+      "median_delta_peak_kib": 4208.0,
+      "max_delta_peak_kib": 4208.0
     }
   ],
   "runs": [
@@ -23,19 +23,19 @@
       "codec": "paktlz",
       "run": 1,
       "frame_bytes": 36929,
-      "baseline_ws_kib": 4928.0,
-      "peak_ws_kib": 9132.0,
-      "delta_peak_kib": 4204.0,
-      "hold_ws_kib": 9128.0
+      "baseline_ws_kib": 4916.0,
+      "peak_ws_kib": 9124.0,
+      "delta_peak_kib": 4208.0,
+      "hold_ws_kib": 9088.0
     },
     {
       "codec": "paktlz",
       "run": 2,
       "frame_bytes": 36929,
-      "baseline_ws_kib": 4920.0,
-      "peak_ws_kib": 9108.0,
-      "delta_peak_kib": 4188.0,
-      "hold_ws_kib": 9080.0
+      "baseline_ws_kib": 4952.0,
+      "peak_ws_kib": 9156.0,
+      "delta_peak_kib": 4204.0,
+      "hold_ws_kib": 9124.0
     },
     {
       "codec": "paktlz",
@@ -44,25 +44,25 @@
       "baseline_ws_kib": 4940.0,
       "peak_ws_kib": 9144.0,
       "delta_peak_kib": 4204.0,
-      "hold_ws_kib": 9140.0
+      "hold_ws_kib": 9108.0
     },
     {
       "codec": "paktlz",
       "run": 4,
       "frame_bytes": 36929,
-      "baseline_ws_kib": 4924.0,
-      "peak_ws_kib": 9128.0,
-      "delta_peak_kib": 4204.0,
-      "hold_ws_kib": 9124.0
+      "baseline_ws_kib": 4936.0,
+      "peak_ws_kib": 9144.0,
+      "delta_peak_kib": 4208.0,
+      "hold_ws_kib": 9108.0
     },
     {
       "codec": "paktlz",
       "run": 5,
       "frame_bytes": 36929,
-      "baseline_ws_kib": 4952.0,
-      "peak_ws_kib": 9156.0,
-      "delta_peak_kib": 4204.0,
-      "hold_ws_kib": 9152.0
+      "baseline_ws_kib": 4936.0,
+      "peak_ws_kib": 9144.0,
+      "delta_peak_kib": 4208.0,
+      "hold_ws_kib": 9108.0
     }
   ]
 }
