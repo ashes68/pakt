@@ -94,7 +94,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Independent Python vector verifier (clean venv, v0+v1+v2+v4+v5)
+      - name: Independent Python verification (clean venv, v0–v5 and content hashes)
         run: |
           python -m venv .venv-verify
           if [ "$RUNNER_OS" = "Windows" ]; then PY=".venv-verify/Scripts/python.exe"; else PY=".venv-verify/bin/python"; fi
@@ -105,6 +105,13 @@ jobs:
           "$PY" tools/verify_vectors_v3.py vectors/v3
           "$PY" tools/verify_vectors_v4.py
           "$PY" tools/verify_vectors_v5.py
+          BIN=target/release/pakt
+          if [ "$RUNNER_OS" = "Windows" ]; then BIN=target/release/pakt.exe; fi
+          mkdir -p ci-smoke/hash-input
+          printf 'content hash CI fixture\n' > ci-smoke/hash-input/data.txt
+          touch ci-smoke/hash-input/empty.bin
+          "$BIN" pack -o ci-smoke/hashed.pakt --plaintext --codec store --content-hash ci-smoke/hash-input
+          "$PY" tools/verify_content_hash.py ci-smoke/hashed.pakt --input-root ci-smoke
 
   supply-chain:
     name: supply-chain

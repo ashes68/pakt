@@ -1820,3 +1820,103 @@ fn cli_dict_auto_trigger_and_fallback_contracts() {
     );
     assert_eq!(bad.status.code(), Some(2));
 }
+
+#[test]
+fn cli_compete_with_shared_dictionary_roundtrip() {
+    let dir = TestDir::new("compete-dict");
+    let inputs = dir.path().join("files");
+    fs::create_dir(&inputs).unwrap();
+    for index in 0..64 {
+        let mut content = format!("process={index} status=success ").into_bytes();
+        content.extend_from_slice(&vec![b'a' + (index % 26) as u8; 16 * 1024]);
+        fs::write(inputs.join(format!("f{index:03}")), content).unwrap();
+    }
+    let archive = dir.path().join("competitive.pakt");
+    let archive_s = archive.to_str().unwrap();
+    let args = [
+        "pack",
+        "-o",
+        archive_s,
+        "--plaintext",
+        "--compete",
+        "--content-hash",
+        "--codec",
+        "zstd",
+        "--dict",
+        "auto",
+        "--filter",
+        "delta:0",
+        inputs.to_str().unwrap(),
+    ];
+    let out = run(&args, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("--dict auto fallback:"));
+    let out = run(&["verify", archive_s, "--plaintext"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let target = dir.path().join("target");
+    let out = run(
+        &[
+            "extract",
+            archive_s,
+            "-C",
+            target.to_str().unwrap(),
+            "--plaintext",
+            "files/f031",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        fs::read(target.join("files/f031")).unwrap(),
+        fs::read(inputs.join("f031")).unwrap()
+    );
+    let source = pakt_cli::source::FileSource::open(&archive).unwrap();
+    let reader = pakt_cli::stream::ArchiveReader::open(
+        &source,
+        source.len(),
+        pakt_cli::archive::Secret::Plaintext,
+    )
+    .unwrap();
+    assert!(reader
+        .entries()
+        .iter()
+        .all(|entry| entry.content_hash.is_some() == (entry.kind == 1)));
+}
+
+#[test]
+fn cli_zstd_large_incompressible_file_stays_within_budget() {
+    let dir = TestDir::new("zstd-budget");
+    let input = dir.path().join("big.bin");
+    let mut state = 0x1234_5678u32;
+    let mut data = vec![0u8; 8 * 1024 * 1024];
+    for byte in &mut data {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        *byte = state as u8;
+    }
+    fs::write(&input, &data).unwrap();
+    let archive = dir.path().join("zstd-budget.pakt");
+    let archive_s = archive.to_str().unwrap();
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive_s,
+            "--plaintext",
+            "--codec",
+            "zstd",
+            input.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = run(&["verify", archive_s, "--plaintext"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let source = pakt_cli::source::FileSource::open(&archive).unwrap();
+    let info = pakt_cli::stream::inspect_archive_source(&source, source.len()).unwrap();
+    assert!(
+        info.superblock.total_bricks >= 2,
+        "large incompressible zstd input must split into budgeted bricks"
+    );
+}

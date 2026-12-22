@@ -1,0 +1,191 @@
+{
+  "probe": "M2-S6 Windows release plaintext full-archive verify working set",
+  "timestamp_utc": "2026-12-22T11:01:06.118681+00:00",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "architecture": "AMD64",
+  "python": "3.15.3",
+  "binaries": {
+    "pakt": {
+      "name": "pakt.exe",
+      "sha256": "5bdf7e689623dc2feace174f590f414d7aa41e52c64eec15bde30eab2f35218e"
+    },
+    "archive_rss_probe": {
+      "name": "archive_rss_probe.exe",
+      "sha256": "9f94c8280deab065ef2ad33628039753a54044950824f779c9a13c9033dfb18f"
+    }
+  },
+  "corpus": {
+    "name": "m2-codec-v1 concatenated as one file",
+    "bytes": 13652786,
+    "sha256": "3fa471ab6c516ef609b0343e48bb3791555306236afefd6e06b20239bd9876b1"
+  },
+  "codec": "xz",
+  "max_frame_raw": 8388608,
+  "scope": "Production pack --plaintext --codec xz, default settings except optional shuffle:2 (4-byte elements); independent pack timestamps/UUIDs and filter-dependent compressed sizes. Same one-file corpus and production positional file-source full verify in both cases.",
+  "method": "Five alternating-order pairs; fresh release example process for every invocation, no process warm-up or filesystem cache eviction. No in-memory archive preload. Baseline is current process working set before archive open; peak is lifetime high-water through successful full verification, sampled before output.",
+  "limits": "Peak minus baseline is not a phase-local high-water or allocation count. Process RSS includes startup, file I/O buffers, brick verification, codecs and filters; excludes packing, extraction, password KDF and system page cache. It is not the codec-only memory estimate/limit or proof of a worst-case bound.",
+  "summary": [
+    {
+      "filter": "unfiltered",
+      "archive_bytes": 5280975,
+      "archive_sha256": "1809c6370fbd62ee65e143bf7982b9cdf12fe372d9797734783e81e65ec84c81",
+      "runs": 5,
+      "median_peak_ws_kib": 25552.0,
+      "max_peak_ws_kib": 25772.0,
+      "median_delta_peak_ws_kib": 22396.0,
+      "max_delta_peak_ws_kib": 22400.0
+    },
+    {
+      "filter": "shuffle:2",
+      "archive_bytes": 6001871,
+      "archive_sha256": "b8edc0bfa4f7a94dbdb0f17c8dbb5721026135cab392a21ea6750a206f1e33d6",
+      "runs": 5,
+      "median_peak_ws_kib": 25800.0,
+      "max_peak_ws_kib": 25804.0,
+      "median_delta_peak_ws_kib": 22652.0,
+      "max_delta_peak_ws_kib": 22652.0
+    }
+  ],
+  "runs": [
+    {
+      "filter": "unfiltered",
+      "pair": 1,
+      "archive_bytes": 5280975,
+      "max_frame_raw": 8388608,
+      "declared_max_decoder_mem_kib": 24576,
+      "data_bricks": 2,
+      "manifest_bricks": 1,
+      "baseline_ws_bytes": 3477504,
+      "pre_verify_peak_ws_bytes": 3481600,
+      "post_verify_ws_bytes": 3964928,
+      "peak_ws_bytes": 26390528,
+      "delta_peak_ws_bytes": 22913024
+    },
+    {
+      "filter": "shuffle:2",
+      "pair": 1,
+      "archive_bytes": 6001871,
+      "max_frame_raw": 8388608,
+      "declared_max_decoder_mem_kib": 24576,
+      "data_bricks": 2,
+      "manifest_bricks": 1,
+      "baseline_ws_bytes": 3227648,
+      "pre_verify_peak_ws_bytes": 3231744,
+      "post_verify_ws_bytes": 3747840,
+      "peak_ws_bytes": 26419200,
+      "delta_peak_ws_bytes": 23191552
+    },
+    {
+      "filter": "shuffle:2",
+      "pair": 2,
+      "archive_bytes": 6001871,
+      "max_frame_raw": 8388608,
+      "declared_max_decoder_mem_kib": 24576,
+      "data_bricks": 2,
+      "manifest_bricks": 1,
+      "baseline_ws_bytes": 3227648,
+      "pre_verify_peak_ws_bytes": 3231744,
+      "post_verify_ws_bytes": 3747840,
+      "peak_ws_bytes": 26419200,
+      "delta_peak_ws_bytes": 23191552
+    },
+    {
+      "filter": "unfiltered",
+      "pair": 2,
+      "archive_bytes": 5280975,
+      "max_frame_raw": 8388608,
+      "declared_max_decoder_mem_kib": 24576,
+      "data_bricks": 2,
+      "manifest_bricks": 1,
+      "baseline_ws_bytes": 3227648,
+      "pre_verify_peak_ws_bytes": 3231744,
+      "post_verify_ws_bytes": 3735552,
+      "peak_ws_bytes": 26161152,
+      "delta_peak_ws_bytes": 22933504
+    },
+    {
+      "filter": "unfiltered",
+      "pair": 3,
+      "archive_bytes": 5280975,
+      "max_frame_raw": 8388608,
+      "declared_max_decoder_mem_kib": 24576,
+      "data_bricks": 2,
+      "manifest_bricks": 1,
+      "baseline_ws_bytes": 3223552,
+      "pre_verify_peak_ws_bytes": 3227648,
+      "post_verify_ws_bytes": 3735552,
+      "peak_ws_bytes": 26161152,
+      "delta_peak_ws_bytes": 22937600
+    },
+    {
+      "filter": "shuffle:2",
+      "pair": 3,
+      "archive_bytes": 6001871,
+      "max_frame_raw": 8388608,
+      "declared_max_decoder_mem_kib": 24576,
+      "data_bricks": 2,
+      "manifest_bricks": 1,
+      "baseline_ws_bytes": 3223552,
+      "pre_verify_peak_ws_bytes": 3227648,
+      "post_verify_ws_bytes": 3747840,
+      "peak_ws_bytes": 26419200,
+      "delta_peak_ws_bytes": 23195648
+    },
+    {
+      "filter": "shuffle:2",
+      "pair": 4,
+      "archive_bytes": 6001871,
+      "max_frame_raw": 8388608,
+      "declared_max_decoder_mem_kib": 24576,
+      "data_bricks": 2,
+      "manifest_bricks": 1,
+      "baseline_ws_bytes": 3227648,
+      "pre_verify_peak_ws_bytes": 3231744,
+      "post_verify_ws_bytes": 3751936,
+      "peak_ws_bytes": 26423296,
+      "delta_peak_ws_bytes": 23195648
+    },
+    {
+      "filter": "unfiltered",
+      "pair": 4,
+      "archive_bytes": 5280975,
+      "max_frame_raw": 8388608,
+      "declared_max_decoder_mem_kib": 24576,
+      "data_bricks": 2,
+      "manifest_bricks": 1,
+      "baseline_ws_bytes": 3227648,
+      "pre_verify_peak_ws_bytes": 3231744,
+      "post_verify_ws_bytes": 3739648,
+      "peak_ws_bytes": 26165248,
+      "delta_peak_ws_bytes": 22937600
+    },
+    {
+      "filter": "unfiltered",
+      "pair": 5,
+      "archive_bytes": 5280975,
+      "max_frame_raw": 8388608,
+      "declared_max_decoder_mem_kib": 24576,
+      "data_bricks": 2,
+      "manifest_bricks": 1,
+      "baseline_ws_bytes": 3239936,
+      "pre_verify_peak_ws_bytes": 3244032,
+      "post_verify_ws_bytes": 3743744,
+      "peak_ws_bytes": 26169344,
+      "delta_peak_ws_bytes": 22929408
+    },
+    {
+      "filter": "shuffle:2",
+      "pair": 5,
+      "archive_bytes": 6001871,
+      "max_frame_raw": 8388608,
+      "declared_max_decoder_mem_kib": 24576,
+      "data_bricks": 2,
+      "manifest_bricks": 1,
+      "baseline_ws_bytes": 3227648,
+      "pre_verify_peak_ws_bytes": 3231744,
+      "post_verify_ws_bytes": 3751936,
+      "peak_ws_bytes": 26423296,
+      "delta_peak_ws_bytes": 23195648
+    }
+  ]
+}

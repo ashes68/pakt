@@ -1,0 +1,443 @@
+{
+  "schema": "pakt-m2-s6-xz-experiment-v1",
+  "codec_only": true,
+  "measured_at_utc": "2026-12-22T10:29:57.835224+00:00",
+  "environment": {
+    "platform": "Windows-10-10.0.19045-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 165 Stepping 3, GenuineIntel",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "python": "3.15.3",
+    "git_head": "10a5b56fb406067b8b3fe3145b9bc0db4c4467e3",
+    "git_dirty": true,
+    "probe_sha256": "d424614f6894a13af836547e05a3e8c50734bd9f181769b3563741b4d82d235d"
+  },
+  "build_command": "cargo build --release --locked --offline -p pakt-cli --example xz_dict_probe",
+  "run_command": "python tools/bench_m2_s6_xz.py --corpus-bin <verified-frozen-corpus.bin>",
+  "corpus": {
+    "manifest": "docs/bench-results/m2/corpus-manifest.json",
+    "source": "supplied concatenation",
+    "version": "m2-codec-v1",
+    "total_bytes": 13652786,
+    "files_verified": 55,
+    "aggregate_sha256": "3fa471ab6c516ef609b0343e48bb3791555306236afefd6e06b20239bd9876b1",
+    "expected_aggregate_sha256": "3fa471ab6c516ef609b0343e48bb3791555306236afefd6e06b20239bd9876b1"
+  },
+  "configuration": {
+    "codec": "lzma-rust2 =0.27.0",
+    "preset": 6,
+    "check": "CRC64",
+    "blocks_per_frame": 1,
+    "max_raw_frame_bytes": 8388608,
+    "warmups": 1,
+    "timed_decode_runs": 5,
+    "rss_runs_per_frame": 5
+  },
+  "timing_scope": "In-memory XZ decoder setup, allocation, decode and finish; excludes input I/O, byte comparison, and dropping the output. One process per dictionary, frame times summed per run.",
+  "rss_scope": "Win32 process working set (resident bytes). Fresh process per frame/sample; encoded input preloaded before baseline, no original input or encoder in child. Kernel lifetime peak captured before and after decode with output retained; includes startup, and post-minus-baseline is an estimate, not a resettable phase peak.",
+  "seven_zip_reference": {
+    "file": "docs/bench-results/m2/7z-baseline-mx9.json",
+    "archive_size_bytes": 5279118,
+    "command": "7z a -t7z -mx9 -mmt=1 -bd corpus.7z corpus.bin"
+  },
+  "dictionaries": [
+    {
+      "dict_mib": 8,
+      "frames": [
+        {
+          "index": 0,
+          "raw_bytes": 8388608,
+          "compressed_bytes": 4573816,
+          "encode_ns": 2303354700,
+          "xz_blocks": 1,
+          "xz_check": "CRC64",
+          "lzma2_dict_bytes": 8388608,
+          "xz_sha256": "6f204c8ba8b10f40a6269a32fb2e3a352d127fc95f512806c8303d6f85372002",
+          "rss": {
+            "samples": [
+              {
+                "working_set_before_bytes": 7892992,
+                "peak_before_bytes": 7897088,
+                "working_set_after_bytes": 16424960,
+                "peak_after_bytes": 25935872,
+                "lifetime_peak_increase_bytes": 18038784,
+                "peak_minus_baseline_bytes": 18042880
+              },
+              {
+                "working_set_before_bytes": 7892992,
+                "peak_before_bytes": 7897088,
+                "working_set_after_bytes": 16424960,
+                "peak_after_bytes": 25931776,
+                "lifetime_peak_increase_bytes": 18034688,
+                "peak_minus_baseline_bytes": 18038784
+              },
+              {
+                "working_set_before_bytes": 7897088,
+                "peak_before_bytes": 7901184,
+                "working_set_after_bytes": 16429056,
+                "peak_after_bytes": 25927680,
+                "lifetime_peak_increase_bytes": 18026496,
+                "peak_minus_baseline_bytes": 18030592
+              },
+              {
+                "working_set_before_bytes": 7913472,
+                "peak_before_bytes": 7917568,
+                "working_set_after_bytes": 16441344,
+                "peak_after_bytes": 25927680,
+                "lifetime_peak_increase_bytes": 18010112,
+                "peak_minus_baseline_bytes": 18014208
+              },
+              {
+                "working_set_before_bytes": 7909376,
+                "peak_before_bytes": 7913472,
+                "working_set_after_bytes": 16437248,
+                "peak_after_bytes": 25931776,
+                "lifetime_peak_increase_bytes": 18018304,
+                "peak_minus_baseline_bytes": 18022400
+              }
+            ],
+            "median_peak_bytes": 25931776,
+            "median_peak_minus_baseline_bytes": 18030592
+          }
+        },
+        {
+          "index": 1,
+          "raw_bytes": 5264178,
+          "compressed_bytes": 699212,
+          "encode_ns": 2280092500,
+          "xz_blocks": 1,
+          "xz_check": "CRC64",
+          "lzma2_dict_bytes": 8388608,
+          "xz_sha256": "bfcbeea5ac7009c2c86a2dd0babfc78d5c2cbb98d8bf8db8420d9c892220c272",
+          "rss": {
+            "samples": [
+              {
+                "working_set_before_bytes": 4018176,
+                "peak_before_bytes": 4022272,
+                "working_set_after_bytes": 9437184,
+                "peak_after_bytes": 17907712,
+                "lifetime_peak_increase_bytes": 13885440,
+                "peak_minus_baseline_bytes": 13889536
+              },
+              {
+                "working_set_before_bytes": 4018176,
+                "peak_before_bytes": 4022272,
+                "working_set_after_bytes": 9437184,
+                "peak_after_bytes": 17911808,
+                "lifetime_peak_increase_bytes": 13889536,
+                "peak_minus_baseline_bytes": 13893632
+              },
+              {
+                "working_set_before_bytes": 4034560,
+                "peak_before_bytes": 4038656,
+                "working_set_after_bytes": 9453568,
+                "peak_after_bytes": 17915904,
+                "lifetime_peak_increase_bytes": 13877248,
+                "peak_minus_baseline_bytes": 13881344
+              },
+              {
+                "working_set_before_bytes": 4018176,
+                "peak_before_bytes": 4022272,
+                "working_set_after_bytes": 9437184,
+                "peak_after_bytes": 17960960,
+                "lifetime_peak_increase_bytes": 13938688,
+                "peak_minus_baseline_bytes": 13942784
+              },
+              {
+                "working_set_before_bytes": 4018176,
+                "peak_before_bytes": 4022272,
+                "working_set_after_bytes": 9437184,
+                "peak_after_bytes": 17940480,
+                "lifetime_peak_increase_bytes": 13918208,
+                "peak_minus_baseline_bytes": 13922304
+              }
+            ],
+            "median_peak_bytes": 17915904,
+            "median_peak_minus_baseline_bytes": 13893632
+          }
+        }
+      ],
+      "compressed_bytes": 5273028,
+      "compressed_to_raw_ratio": 0.38622358835771686,
+      "codec_bytes_to_frozen_7z_archive_ratio": 0.9988463982051548,
+      "encode_total_ns": 4583447200,
+      "hot_decode_ns": [
+        108894200,
+        108084400,
+        107357800,
+        107959800,
+        107475700
+      ],
+      "hot_decode_median_ns": 107959800,
+      "hot_decode_median_decimal_mb_s": 126.46175706142472,
+      "byte_for_byte_verified_every_run": true
+    },
+    {
+      "dict_mib": 16,
+      "frames": [
+        {
+          "index": 0,
+          "raw_bytes": 8388608,
+          "compressed_bytes": 4573816,
+          "encode_ns": 2308868000,
+          "xz_blocks": 1,
+          "xz_check": "CRC64",
+          "lzma2_dict_bytes": 16777216,
+          "xz_sha256": "721ac7e694a8837c540802b068f495d2406d257b423c44e0b0175a2921a9a1af",
+          "rss": {
+            "samples": [
+              {
+                "working_set_before_bytes": 7892992,
+                "peak_before_bytes": 7897088,
+                "working_set_after_bytes": 16424960,
+                "peak_after_bytes": 25903104,
+                "lifetime_peak_increase_bytes": 18006016,
+                "peak_minus_baseline_bytes": 18010112
+              },
+              {
+                "working_set_before_bytes": 7892992,
+                "peak_before_bytes": 7897088,
+                "working_set_after_bytes": 16424960,
+                "peak_after_bytes": 25939968,
+                "lifetime_peak_increase_bytes": 18042880,
+                "peak_minus_baseline_bytes": 18046976
+              },
+              {
+                "working_set_before_bytes": 7909376,
+                "peak_before_bytes": 7913472,
+                "working_set_after_bytes": 16437248,
+                "peak_after_bytes": 25923584,
+                "lifetime_peak_increase_bytes": 18010112,
+                "peak_minus_baseline_bytes": 18014208
+              },
+              {
+                "working_set_before_bytes": 7888896,
+                "peak_before_bytes": 7892992,
+                "working_set_after_bytes": 16416768,
+                "peak_after_bytes": 25931776,
+                "lifetime_peak_increase_bytes": 18038784,
+                "peak_minus_baseline_bytes": 18042880
+              },
+              {
+                "working_set_before_bytes": 7892992,
+                "peak_before_bytes": 7897088,
+                "working_set_after_bytes": 16424960,
+                "peak_after_bytes": 25931776,
+                "lifetime_peak_increase_bytes": 18034688,
+                "peak_minus_baseline_bytes": 18038784
+              }
+            ],
+            "median_peak_bytes": 25931776,
+            "median_peak_minus_baseline_bytes": 18038784
+          }
+        },
+        {
+          "index": 1,
+          "raw_bytes": 5264178,
+          "compressed_bytes": 699212,
+          "encode_ns": 2229376100,
+          "xz_blocks": 1,
+          "xz_check": "CRC64",
+          "lzma2_dict_bytes": 16777216,
+          "xz_sha256": "ba1b16d63cb19488f6490ec32e2262be419316e36f71c1315636fc8328d25ab7",
+          "rss": {
+            "samples": [
+              {
+                "working_set_before_bytes": 4014080,
+                "peak_before_bytes": 4018176,
+                "working_set_after_bytes": 9433088,
+                "peak_after_bytes": 17924096,
+                "lifetime_peak_increase_bytes": 13905920,
+                "peak_minus_baseline_bytes": 13910016
+              },
+              {
+                "working_set_before_bytes": 4014080,
+                "peak_before_bytes": 4018176,
+                "working_set_after_bytes": 9433088,
+                "peak_after_bytes": 17899520,
+                "lifetime_peak_increase_bytes": 13881344,
+                "peak_minus_baseline_bytes": 13885440
+              },
+              {
+                "working_set_before_bytes": 4034560,
+                "peak_before_bytes": 4038656,
+                "working_set_after_bytes": 9453568,
+                "peak_after_bytes": 17920000,
+                "lifetime_peak_increase_bytes": 13881344,
+                "peak_minus_baseline_bytes": 13885440
+              },
+              {
+                "working_set_before_bytes": 4009984,
+                "peak_before_bytes": 4014080,
+                "working_set_after_bytes": 9416704,
+                "peak_after_bytes": 18915328,
+                "lifetime_peak_increase_bytes": 14901248,
+                "peak_minus_baseline_bytes": 14905344
+              },
+              {
+                "working_set_before_bytes": 4014080,
+                "peak_before_bytes": 4018176,
+                "working_set_after_bytes": 9433088,
+                "peak_after_bytes": 17932288,
+                "lifetime_peak_increase_bytes": 13914112,
+                "peak_minus_baseline_bytes": 13918208
+              }
+            ],
+            "median_peak_bytes": 17924096,
+            "median_peak_minus_baseline_bytes": 13910016
+          }
+        }
+      ],
+      "compressed_bytes": 5273028,
+      "compressed_to_raw_ratio": 0.38622358835771686,
+      "codec_bytes_to_frozen_7z_archive_ratio": 0.9988463982051548,
+      "encode_total_ns": 4538244100,
+      "hot_decode_ns": [
+        107431600,
+        108574000,
+        106986100,
+        107661100,
+        108514000
+      ],
+      "hot_decode_median_ns": 107661100,
+      "hot_decode_median_decimal_mb_s": 126.81261848522819,
+      "byte_for_byte_verified_every_run": true
+    },
+    {
+      "dict_mib": 32,
+      "frames": [
+        {
+          "index": 0,
+          "raw_bytes": 8388608,
+          "compressed_bytes": 4573816,
+          "encode_ns": 2257695800,
+          "xz_blocks": 1,
+          "xz_check": "CRC64",
+          "lzma2_dict_bytes": 33554432,
+          "xz_sha256": "aa55771af7a01ae6bf40f897185c18ae61160336a19c53e7799d21c8577e1b96",
+          "rss": {
+            "samples": [
+              {
+                "working_set_before_bytes": 7892992,
+                "peak_before_bytes": 7897088,
+                "working_set_after_bytes": 16424960,
+                "peak_after_bytes": 25903104,
+                "lifetime_peak_increase_bytes": 18006016,
+                "peak_minus_baseline_bytes": 18010112
+              },
+              {
+                "working_set_before_bytes": 7888896,
+                "peak_before_bytes": 7892992,
+                "working_set_after_bytes": 16416768,
+                "peak_after_bytes": 25878528,
+                "lifetime_peak_increase_bytes": 17985536,
+                "peak_minus_baseline_bytes": 17989632
+              },
+              {
+                "working_set_before_bytes": 7909376,
+                "peak_before_bytes": 7913472,
+                "working_set_after_bytes": 16437248,
+                "peak_after_bytes": 25919488,
+                "lifetime_peak_increase_bytes": 18006016,
+                "peak_minus_baseline_bytes": 18010112
+              },
+              {
+                "working_set_before_bytes": 7892992,
+                "peak_before_bytes": 7897088,
+                "working_set_after_bytes": 16424960,
+                "peak_after_bytes": 25927680,
+                "lifetime_peak_increase_bytes": 18030592,
+                "peak_minus_baseline_bytes": 18034688
+              },
+              {
+                "working_set_before_bytes": 7892992,
+                "peak_before_bytes": 7897088,
+                "working_set_after_bytes": 16424960,
+                "peak_after_bytes": 25911296,
+                "lifetime_peak_increase_bytes": 18014208,
+                "peak_minus_baseline_bytes": 18018304
+              }
+            ],
+            "median_peak_bytes": 25911296,
+            "median_peak_minus_baseline_bytes": 18010112
+          }
+        },
+        {
+          "index": 1,
+          "raw_bytes": 5264178,
+          "compressed_bytes": 699212,
+          "encode_ns": 2218701000,
+          "xz_blocks": 1,
+          "xz_check": "CRC64",
+          "lzma2_dict_bytes": 33554432,
+          "xz_sha256": "04d8d6481003aaab1859afebdfa311a56ee61507006698c08c4d26946a1836cd",
+          "rss": {
+            "samples": [
+              {
+                "working_set_before_bytes": 4014080,
+                "peak_before_bytes": 4018176,
+                "working_set_after_bytes": 9437184,
+                "peak_after_bytes": 17944576,
+                "lifetime_peak_increase_bytes": 13926400,
+                "peak_minus_baseline_bytes": 13930496
+              },
+              {
+                "working_set_before_bytes": 4018176,
+                "peak_before_bytes": 4022272,
+                "working_set_after_bytes": 9437184,
+                "peak_after_bytes": 17928192,
+                "lifetime_peak_increase_bytes": 13905920,
+                "peak_minus_baseline_bytes": 13910016
+              },
+              {
+                "working_set_before_bytes": 4014080,
+                "peak_before_bytes": 4018176,
+                "working_set_after_bytes": 9416704,
+                "peak_after_bytes": 18935808,
+                "lifetime_peak_increase_bytes": 14917632,
+                "peak_minus_baseline_bytes": 14921728
+              },
+              {
+                "working_set_before_bytes": 4034560,
+                "peak_before_bytes": 4038656,
+                "working_set_after_bytes": 9453568,
+                "peak_after_bytes": 17915904,
+                "lifetime_peak_increase_bytes": 13877248,
+                "peak_minus_baseline_bytes": 13881344
+              },
+              {
+                "working_set_before_bytes": 4009984,
+                "peak_before_bytes": 4014080,
+                "working_set_after_bytes": 9428992,
+                "peak_after_bytes": 17952768,
+                "lifetime_peak_increase_bytes": 13938688,
+                "peak_minus_baseline_bytes": 13942784
+              }
+            ],
+            "median_peak_bytes": 17944576,
+            "median_peak_minus_baseline_bytes": 13930496
+          }
+        }
+      ],
+      "compressed_bytes": 5273028,
+      "compressed_to_raw_ratio": 0.38622358835771686,
+      "codec_bytes_to_frozen_7z_archive_ratio": 0.9988463982051548,
+      "encode_total_ns": 4476396800,
+      "hot_decode_ns": [
+        107112100,
+        108776700,
+        111066100,
+        106983400,
+        108264300
+      ],
+      "hot_decode_median_ns": 108264300,
+      "hot_decode_median_decimal_mb_s": 126.10607559463277,
+      "byte_for_byte_verified_every_run": true
+    }
+  ],
+  "limitations": [
+    "Codec only: excludes Pakt archive overhead, filtering/competition, budget preflight and full CLI process RSS. The ratio compares XZ stream bytes with a full single-block 7-Zip archive and is not an end-to-end gate result.",
+    "Independent frames have no history beyond 8 MiB; this does not test larger frames or solid cross-frame history.",
+    "One frozen corpus and one machine; encode time is one descriptive sample per frame."
+  ]
+}

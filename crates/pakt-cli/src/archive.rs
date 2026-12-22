@@ -5,10 +5,11 @@
 //! Empty files use the documented 1-brick layout (manifest brick only), see
 //! `docs/Pakt-M0-勘误-v0.4.2.md`.
 
-use crate::codec::{encode_frame_body_with_dict, M1Codec};
+use crate::codec::{effective_mem_limit, encode_frame_body_with_dict, M1Codec};
 use crate::layout::{
-    assemble_manifest_slices, decode_single_frame_raw, parse_brick_frames, read_brick,
-    read_manifest_bytes, validate_generation_chain, validate_static_directory, FrameSpan,
+    assemble_manifest_slices, brick_mem_need_kib_for_encoded_frames, decode_single_frame_raw,
+    parse_brick_frames, read_brick_budgeted, read_manifest_bytes, validate_generation_chain,
+    validate_static_directory, FrameSpan,
 };
 use crate::source::{BrickSource, MemorySource};
 use pakt_crypto::brick::{open_brick, seal_brick, SealedBrick};
@@ -608,6 +609,10 @@ pub struct M1PackOptions {
     pub codec: M1Codec,
     /// Pre-compression filter chain applied to data frames in header order.
     pub filters: FilterChain,
+    /// Opt in to deterministic competition among supported frame encoders.
+    pub compete: bool,
+    /// Include the optional per-file content hashes in the manifest.
+    pub content_hash: bool,
 }
 
 impl Default for M1PackOptions {
@@ -619,7 +624,31 @@ impl Default for M1PackOptions {
             name_policy: NAME_POLICY_PORTABLE,
             codec: M1Codec::Store,
             filters: FilterChain::empty(),
+            compete: false,
+            content_hash: false,
         }
+    }
+}
+
+impl M1PackOptions {
+    pub(crate) const fn tier_id(&self) -> u16 {
+        if self.compete {
+            2
+        } else {
+            self.codec.tier_id() as u16
+        }
+    }
+
+    pub(crate) fn validate_competition(&self) -> Result<(), PaktError> {
+        if self.compete
+            && (self.max_frame_raw > M1_MAX_FRAME_RAW
+                || self.max_decoder_mem_kib != M1_MAX_DECODER_MEM_KIB)
+        {
+            return Err(format_err(
+                "competition requires at most 8 MiB frames and the 24 MiB budget",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -678,6 +707,139 @@ pub(crate) fn padded_len(len: usize, pad: usize) -> Result<usize, PaktError> {
         .ok_or_else(|| format_err("brick plaintext padding overflow"))
 }
 
+#[derive(Clone, Copy)]
+struct FrameCandidate {
+    codec: M1Codec,
+    filters: FilterChain,
+}
+
+impl FrameCandidate {
+    fn cmp(self, size: usize, other: Self, other_size: usize) -> core::cmp::Ordering {
+        size.cmp(&other_size)
+            .then_with(|| self.codec.codec_id().cmp(&other.codec.codec_id()))
+            .then_with(|| {
+                self.filters
+                    .as_slice()
+                    .iter()
+                    .map(|f| (f.id, f.param))
+                    .cmp(other.filters.as_slice().iter().map(|f| (f.id, f.param)))
+            })
+    }
+}
+
+pub(crate) fn encode_data_frame(
+    options: &M1PackOptions,
+    raw: &[u8],
+    dict: Option<&[u8]>,
+    dict_ref: u64,
+    max_brick_plain: usize,
+) -> Result<Vec<u8>, PaktError> {
+    let encode = |candidate: FrameCandidate, bytes: &[u8]| {
+        let (dict, dict_ref) = if candidate.codec == options.codec {
+            (dict, dict_ref)
+        } else {
+            (None, 0)
+        };
+        encode_m1_frame_with_dict(
+            candidate.codec,
+            bytes,
+            options.max_frame_raw,
+            candidate.filters,
+            dict,
+            dict_ref,
+        )
+    };
+    let selected = FrameCandidate {
+        codec: options.codec,
+        filters: options.filters,
+    };
+    if !options.compete {
+        return encode(selected, raw);
+    }
+    const SAMPLE: usize = 64 * 1024;
+    let store = FrameCandidate {
+        codec: M1Codec::Store,
+        filters: FilterChain::empty(),
+    };
+    let mut candidates = Vec::new();
+    for codec in [M1Codec::Store, M1Codec::PaktLz, M1Codec::Zstd, M1Codec::Xz] {
+        if codec == M1Codec::PaktLz && raw.len() > M2_FAST_MAX_FRAME_RAW as usize {
+            continue;
+        }
+        candidates.push(FrameCandidate {
+            codec,
+            filters: FilterChain::empty(),
+        });
+        if !options.filters.as_slice().is_empty() {
+            candidates.push(FrameCandidate {
+                codec,
+                filters: options.filters,
+            });
+        }
+    }
+    if raw.len() > SAMPLE {
+        let mut ranked = Vec::new();
+        for c in candidates.into_iter().filter(|c| c.codec != M1Codec::Store) {
+            let size = encode(c, &raw[..SAMPLE])?.len();
+            ranked.push((c, size));
+        }
+        ranked.sort_by(|(a, a_size), (b, b_size)| a.cmp(*a_size, *b, *b_size));
+        candidates = std::iter::once(store)
+            .chain(ranked.into_iter().take(2).map(|(c, _)| c))
+            .collect();
+    }
+    let mut best: Option<(FrameCandidate, Vec<u8>)> = None;
+    let dict_table_bytes = dict.map_or(0, <[u8]>::len);
+    let limit_kib = u64::from(effective_mem_limit(options.max_decoder_mem_kib));
+    for c in candidates {
+        let frame = match encode(c, raw) {
+            Ok(frame) => frame,
+            Err(error) if error.code == ErrorCode::LocalBudget => continue,
+            Err(error) => return Err(error),
+        };
+        if padded_len(frame.len(), options.pad_unit as usize)? > max_brick_plain {
+            continue;
+        }
+        let need_kib = brick_mem_need_kib_for_encoded_frames(
+            std::iter::once(frame.as_slice()),
+            options.pad_unit,
+            options.max_frame_raw,
+            dict,
+            dict_table_bytes,
+        )?;
+        if need_kib > limit_kib {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(b, bytes)| c.cmp(frame.len(), *b, bytes.len()).is_lt())
+        {
+            // In competition an encoder can produce a smaller stream that the
+            // current reader or its budget cannot accept (e.g. a dictionary
+            // stream). Only select candidates that round-trip through it.
+            let (header, head_len) =
+                FrameHeader::decode_m1_with_dict(&frame, options.max_frame_raw.into())?;
+            let decode_dict = if header.dict_ref != 0 { dict } else { None };
+            let Ok(mut decoded) = crate::codec::decode_frame_body_with_dict(
+                header.codec_id,
+                header.raw_len,
+                &frame[head_len..],
+                decode_dict,
+                options.max_decoder_mem_kib,
+            ) else {
+                continue;
+            };
+            pakt_filters::invert_chain(&c.filters, &mut decoded)?;
+            if decoded != raw {
+                continue;
+            }
+            best = Some((c, frame));
+        }
+    }
+    best.map(|(_, bytes)| bytes)
+        .ok_or_else(|| err(ErrorCode::Quota, "no competing frame fits a brick"))
+}
+
 pub(crate) fn build_m1_brick_plaintext(
     frames: &[Vec<u8>],
     pad: usize,
@@ -714,6 +876,7 @@ pub fn build_m1_archive_with_options(
     input: &M1PackInput<'_>,
     options: &M1PackOptions,
 ) -> Result<Vec<u8>, PaktError> {
+    options.validate_competition()?;
     if !PAD_UNITS.contains(&options.pad_unit) {
         return Err(format_err("pad_unit is not an allowed power of two"));
     }
@@ -759,8 +922,32 @@ pub fn build_m1_archive_with_options(
         ));
     }
 
+    let zero_dek = Zeroizing::new([0u8; 32]);
+    let SecretMaterial {
+        dek: dek_ref,
+        sb_flags,
+        slots,
+        key_slot_count,
+    } = secret_material(&input.secret, input.dek, &input.salt, &zero_dek)?;
+    let file_hash_key = if options.content_hash {
+        Some(Zeroizing::new(derive::file_hash_key(dek_ref)?))
+    } else {
+        None
+    };
+    let hashes: Vec<_> = ordered
+        .iter()
+        .map(|entry| {
+            if entry.kind == 1 {
+                file_hash_key
+                    .as_ref()
+                    .map(|key| keyed_hash(key, entry.data))
+            } else {
+                None
+            }
+        })
+        .collect();
     let mut file_entries: Vec<FileEntry<'_>> = Vec::with_capacity(ordered.len());
-    for entry in &ordered {
+    for (entry, content_hash) in ordered.iter().zip(&hashes) {
         let size = if entry.kind == 1 {
             u64::try_from(entry.data.len()).map_err(|_| format_err("file size overflow"))?
         } else {
@@ -772,8 +959,8 @@ pub fn build_m1_archive_with_options(
             mode: entry.mode,
             mtime_ns: entry.mtime_ns,
             size,
-            flags: 0,
-            content_hash: None,
+            flags: u8::from(content_hash.is_some()),
+            content_hash: content_hash.as_ref(),
         });
     }
 
@@ -794,8 +981,7 @@ pub fn build_m1_archive_with_options(
         for chunk in entry.data.chunks(max_raw) {
             let chunk_len =
                 u64::try_from(chunk.len()).map_err(|_| format_err("chunk length overflow"))?;
-            let encoded_frame =
-                encode_m1_frame(options.codec, chunk, options.max_frame_raw, options.filters)?;
+            let encoded_frame = encode_data_frame(options, chunk, None, 0, max_brick_plain)?;
             let frame_plain = encoded_frame.len();
 
             let candidate_raw = current_raw
@@ -805,12 +991,32 @@ pub fn build_m1_archive_with_options(
                 .checked_add(frame_plain)
                 .ok_or_else(|| format_err("brick plaintext size overflow"))?;
             let candidate_padded = padded_len(candidate_plain, pad)?;
-            if (candidate_raw > max_raw_u64 || candidate_padded > max_brick_plain)
+            let mut candidate_need = brick_mem_need_kib_for_encoded_frames(
+                current_frames
+                    .iter()
+                    .map(Vec::as_slice)
+                    .chain(std::iter::once(encoded_frame.as_slice())),
+                options.pad_unit,
+                options.max_frame_raw,
+                None,
+                0,
+            )?;
+            let limit_kib = u64::from(effective_mem_limit(options.max_decoder_mem_kib));
+            if (candidate_raw > max_raw_u64
+                || candidate_padded > max_brick_plain
+                || candidate_need > limit_kib)
                 && !current_frames.is_empty()
             {
                 data_bricks.push(std::mem::take(&mut current_frames));
                 current_raw = 0;
                 current_plain = 0;
+                candidate_need = brick_mem_need_kib_for_encoded_frames(
+                    std::iter::once(encoded_frame.as_slice()),
+                    options.pad_unit,
+                    options.max_frame_raw,
+                    None,
+                    0,
+                )?;
             }
 
             let candidate_raw = current_raw
@@ -827,6 +1033,12 @@ pub fn build_m1_archive_with_options(
                 return Err(err(
                     ErrorCode::Quota,
                     "brick plaintext exceeds MAX_BRICK_STORED",
+                ));
+            }
+            if candidate_need > limit_kib {
+                return Err(err(
+                    ErrorCode::LocalBudget,
+                    "encoded brick exceeds declared decoder budget",
                 ));
             }
             let brick_index =
@@ -850,7 +1062,7 @@ pub fn build_m1_archive_with_options(
         archive_uuid: input.uuid,
         created_ns: input.created_ns,
         generator: M1_GENERATOR,
-        tier_id: u16::from(options.codec.tier_id()),
+        tier_id: options.tier_id(),
         pad_unit: options.pad_unit,
         max_decoder_mem_kib: options.max_decoder_mem_kib,
         cover_ratio_bp: 0,
@@ -883,6 +1095,7 @@ pub fn build_m1_archive_with_options(
     for frames in &data_bricks {
         brick_plaintexts.push(build_m1_brick_plaintext(frames, pad)?);
     }
+    let manifest_limit_kib = u64::from(effective_mem_limit(options.max_decoder_mem_kib));
     for chunk in &manifest_chunks {
         let frame = encode_m1_frame(
             M1Codec::Store,
@@ -890,16 +1103,22 @@ pub fn build_m1_archive_with_options(
             options.max_frame_raw,
             FilterChain::empty(),
         )?;
+        let need_kib = brick_mem_need_kib_for_encoded_frames(
+            std::iter::once(frame.as_slice()),
+            options.pad_unit,
+            options.max_frame_raw,
+            None,
+            0,
+        )?;
+        if need_kib > manifest_limit_kib {
+            return Err(err(
+                ErrorCode::LocalBudget,
+                "manifest brick exceeds declared decoder budget",
+            ));
+        }
         brick_plaintexts.push(build_m1_brick_plaintext(&[frame], pad)?);
     }
 
-    let zero_dek = Zeroizing::new([0u8; 32]);
-    let SecretMaterial {
-        dek: dek_ref,
-        sb_flags,
-        slots,
-        key_slot_count,
-    } = secret_material(&input.secret, input.dek, &input.salt, &zero_dek)?;
     let mut sealed = Vec::with_capacity(brick_plaintexts.len());
     for (idx, plaintext) in brick_plaintexts.iter().enumerate() {
         let index = u64::try_from(idx).map_err(|_| format_err("brick index overflow"))?;
@@ -1113,9 +1332,10 @@ pub fn verify_and_open_source<S: BrickSource + ?Sized>(
     let mut bricks: Vec<OpenedBrick> = Vec::with_capacity(brick_count);
     let mut leaves = Vec::with_capacity(brick_count);
     for i in 0..sb.total_bricks {
-        let (handle, payload) = read_brick(source, &sb, i)?;
+        let (handle, payload) = read_brick_budgeted(source, &sb, i, 0)?;
         leaves.push(leaf_hash(&handle.header, &payload)?);
         let opened = open_brick(&dek, &handle.header, &payload)?;
+        drop(payload);
         let expected_len = handle
             .header
             .stored_len
@@ -2013,6 +2233,8 @@ mod tests {
             name_policy: NAME_POLICY_PORTABLE,
             codec: M1Codec::Store,
             filters: FilterChain::empty(),
+            compete: false,
+            content_hash: false,
         }
     }
 
@@ -2252,6 +2474,99 @@ mod tests {
             verify_and_open(&pw_archive, Secret::Password("m1-pw"), None).expect("verify pw");
         assert_eq!(pw_verified.entries.len(), 2);
         assert_eq!(pw_verified.entries[1].data, a);
+    }
+
+    #[test]
+    fn competing_frames_rank_ties_and_only_reference_matching_dictionaries() {
+        use pakt_spec::frame::FilterSpec;
+
+        let empty = FilterChain::empty();
+        let delta = FilterChain::new(&[FilterSpec {
+            id: pakt_spec::consts::FILTER_ID_DELTA,
+            param: 0,
+        }])
+        .unwrap();
+        let a = FrameCandidate {
+            codec: M1Codec::Store,
+            filters: empty,
+        };
+        let b = FrameCandidate {
+            codec: M1Codec::Zstd,
+            filters: empty,
+        };
+        let c = FrameCandidate {
+            codec: M1Codec::Store,
+            filters: delta,
+        };
+        assert!(a.cmp(100, b, 100).is_lt());
+        assert!(a.cmp(100, c, 100).is_lt());
+        assert!(b.cmp(99, a, 100).is_lt());
+
+        let options = M1PackOptions {
+            compete: true,
+            codec: M1Codec::PaktLz,
+            filters: delta,
+            ..M1PackOptions::default()
+        };
+        let tiny = [0x34];
+        let out = encode_data_frame(
+            &options,
+            &tiny,
+            Some(&[0x34; 256]),
+            1,
+            MAX_BRICK_STORED as usize - 16,
+        )
+        .unwrap();
+        let (header, _) =
+            FrameHeader::decode_m1_with_dict(&out, options.max_frame_raw.into()).unwrap();
+        assert_eq!(header.codec_id, M1Codec::Store.codec_id());
+        assert_eq!(header.dict_ref, 0);
+        assert!(header.filters.as_slice().is_empty());
+
+        let raw = vec![b'A'; 67 * 1024];
+        let out =
+            encode_data_frame(&options, &raw, None, 0, MAX_BRICK_STORED as usize - 16).unwrap();
+        assert_eq!(
+            out,
+            encode_data_frame(&options, &raw, None, 0, MAX_BRICK_STORED as usize - 16).unwrap()
+        );
+        let (header, len) =
+            FrameHeader::decode_m1_with_dict(&out, options.max_frame_raw.into()).unwrap();
+        assert_ne!(header.codec_id, M1Codec::Store.codec_id());
+        let mut decoded = crate::codec::decode_frame_body(
+            header.codec_id,
+            header.raw_len,
+            &out[len..],
+            options.max_decoder_mem_kib,
+        )
+        .unwrap();
+        pakt_filters::invert_chain(&header.filters, &mut decoded).unwrap();
+        assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn builder_splits_data_bricks_to_honor_whole_brick_budget() {
+        let a = vec![0x41u8; 4 * 1024 * 1024];
+        let b = vec![0x42u8; 4 * 1024 * 1024];
+        let entries = [m1_entry("a.bin", 1, &a, TS), m1_entry("b.bin", 1, &b, TS)];
+        let mut options = m1_options(8 * 1024 * 1024);
+        options.max_decoder_mem_kib = 12 * 1024;
+        let input = m1_input(&entries, Secret::Plaintext);
+        let bytes = build_m1_archive_with_options(&input, &options).expect("split archive");
+        let verified = verify_and_open(&bytes, Secret::Plaintext, None).expect("verify split");
+        assert_eq!(verified.entries.len(), 2);
+        assert_eq!(verified.superblock.total_bricks, 3);
+        assert_eq!(verified.superblock.manifest_brick_count, 1);
+
+        // One 4 MiB STORE frame needs ~10 MiB with the fixed overhead; the
+        // in-memory builder must reject it before emitting an unreadable brick.
+        options.max_decoder_mem_kib = 8 * 1024;
+        assert_eq!(
+            build_m1_archive_with_options(&input, &options)
+                .unwrap_err()
+                .code,
+            ErrorCode::LocalBudget
+        );
     }
 
     #[test]

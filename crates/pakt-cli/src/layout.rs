@@ -7,12 +7,12 @@ use pakt_crypto::brick::open_brick;
 use pakt_filters::invert_chain;
 use pakt_spec::brick::{BrickHeader, BRICK_FLAG_PARITY};
 use pakt_spec::consts::{
-    BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, FORMAT_VERSION, MAX_BRICK_STORED, MAX_FRAME_RAW,
-    SUPERBLOCK_LEN, SUPERBLOCK_TAIL_LEN, SUPERBLOCK_TRAILER_MAGIC,
+    BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, FILTER_ID_SHUFFLE, FORMAT_VERSION, MAX_BRICK_STORED,
+    MAX_FRAME_RAW, SUPERBLOCK_LEN, SUPERBLOCK_TAIL_LEN, SUPERBLOCK_TRAILER_MAGIC,
 };
 use pakt_spec::directory::DirectoryEntry;
 use pakt_spec::error::{ErrorCode, PaktError};
-use pakt_spec::frame::FrameHeader;
+use pakt_spec::frame::{FilterChain, FrameHeader};
 use pakt_spec::superblock::{Superblock, SB_FLAG_FEC, SB_FLAG_SIGNED};
 
 fn err(code: ErrorCode, context: &'static str) -> PaktError {
@@ -25,6 +25,191 @@ fn format_err(context: &'static str) -> PaktError {
 
 fn to_usize(value: u64, context: &'static str) -> Result<usize, PaktError> {
     usize::try_from(value).map_err(|_| format_err(context))
+}
+
+const BRICK_DECODER_OVERHEAD_KIB: u64 = crate::codec::CODEC_WORKSPACE_OVERHEAD_KIB as u64;
+
+fn ceil_kib(bytes: u64) -> u64 {
+    bytes.div_ceil(1024)
+}
+
+pub(crate) fn filter_workspace_kib(raw_len: u64, filters: &FilterChain) -> u64 {
+    if filters
+        .as_slice()
+        .iter()
+        .any(|filter| filter.id == FILTER_ID_SHUFFLE)
+    {
+        raw_len.div_ceil(64).saturating_mul(8).div_ceil(1024)
+    } else {
+        0
+    }
+}
+
+/// Whole-brick peak memory estimate in KiB from already-accounted frame parts
+/// `(raw_len, codec_workspace_kib, filter_workspace_kib)`.
+///
+/// Stages covered: sealed payload + opened plaintext coexist during AEAD open;
+/// decode holds the brick plaintext input, resident DICTS table, decoded output
+/// (for multi-frame bricks the exact-capacity logical buffer plus the current
+/// frame buffer), codec workspace; inverse filters add the SHUFFLE bitmap.
+/// Manifest/archive-wide bookkeeping and process startup are out of scope per
+/// spec §6.5.
+pub(crate) fn brick_mem_need_kib_from_parts(
+    plaintext_len: u64,
+    dict_table_bytes: u64,
+    parts: &[(u64, u64, u64)],
+) -> Result<u64, PaktError> {
+    if parts.is_empty() {
+        return Err(err(ErrorCode::Frame, "brick contains no frames"));
+    }
+    let stored_bytes = plaintext_len
+        .checked_add(16)
+        .ok_or_else(|| err(ErrorCode::LocalBudget, "brick stored length overflow"))?;
+    let plaintext_kib = ceil_kib(plaintext_len);
+    let dict_kib = ceil_kib(dict_table_bytes);
+    let open_kib = ceil_kib(stored_bytes)
+        .checked_add(plaintext_kib)
+        .and_then(|v| v.checked_add(dict_kib))
+        .ok_or_else(|| err(ErrorCode::LocalBudget, "brick open budget overflow"))?;
+    let mut total_raw = 0u64;
+    let mut max_raw = 0u64;
+    let mut max_workspace = 0u64;
+    let mut max_filter = 0u64;
+    for &(raw_len, workspace_kib, filter_kib) in parts {
+        total_raw = total_raw
+            .checked_add(raw_len)
+            .ok_or_else(|| err(ErrorCode::LocalBudget, "brick raw length overflow"))?;
+        max_raw = max_raw.max(raw_len);
+        max_workspace = max_workspace.max(workspace_kib);
+        max_filter = max_filter.max(filter_kib);
+    }
+    let output_raw_kib = if parts.len() == 1 {
+        0
+    } else {
+        ceil_kib(max_raw)
+    };
+    let base = plaintext_kib
+        .checked_add(dict_kib)
+        .and_then(|v| v.checked_add(ceil_kib(total_raw)))
+        .and_then(|v| v.checked_add(output_raw_kib))
+        .ok_or_else(|| err(ErrorCode::LocalBudget, "brick decode budget overflow"))?;
+    let codec_kib = base
+        .checked_add(max_workspace)
+        .ok_or_else(|| err(ErrorCode::LocalBudget, "brick codec budget overflow"))?;
+    let filter_kib = base
+        .checked_add(max_filter)
+        .ok_or_else(|| err(ErrorCode::LocalBudget, "brick filter budget overflow"))?;
+    open_kib
+        .max(codec_kib)
+        .max(filter_kib)
+        .checked_add(BRICK_DECODER_OVERHEAD_KIB)
+        .ok_or_else(|| err(ErrorCode::LocalBudget, "brick budget overflow"))
+}
+
+pub(crate) fn brick_mem_need_kib_for_encoded_frames<'a>(
+    frames: impl IntoIterator<Item = &'a [u8]>,
+    pad_unit: u32,
+    max_frame_raw: u32,
+    dict: Option<&[u8]>,
+    dict_table_bytes: usize,
+) -> Result<u64, PaktError> {
+    let pad = to_usize(u64::from(pad_unit), "pad_unit overflow")?;
+    if pad == 0 {
+        return Err(format_err("pad_unit must be non-zero"));
+    }
+    let mut total_plain = 0usize;
+    let mut parts = Vec::new();
+    for frame in frames {
+        let (header, used) = FrameHeader::decode_m1_with_dict(frame, u64::from(max_frame_raw))?;
+        let body_len = to_usize(header.body_len, "frame body_len overflow")?;
+        let end = used
+            .checked_add(body_len)
+            .ok_or_else(|| err(ErrorCode::RawLen, "frame body end overflow"))?;
+        if end != frame.len() {
+            return Err(err(
+                ErrorCode::RawLen,
+                "encoded frame body length does not match frame span",
+            ));
+        }
+        let body = frame
+            .get(used..end)
+            .ok_or_else(|| err(ErrorCode::RawLen, "frame body out of range"))?;
+        let frame_dict = if header.dict_ref == 0 {
+            None
+        } else {
+            Some(dict.ok_or_else(|| format_err("encoded frame references missing dictionary"))?)
+        };
+        let workspace_kib = crate::codec::frame_codec_workspace_kib(
+            header.codec_id,
+            header.raw_len,
+            body,
+            frame_dict,
+        )?;
+        let filter_kib = filter_workspace_kib(header.raw_len, &header.filters);
+        parts.push((header.raw_len, workspace_kib, filter_kib));
+        total_plain = total_plain
+            .checked_add(frame.len())
+            .ok_or_else(|| err(ErrorCode::LocalBudget, "brick plaintext overflow"))?;
+    }
+    if parts.is_empty() {
+        return Err(err(ErrorCode::Frame, "brick contains no frames"));
+    }
+    let plaintext_len = total_plain
+        .checked_next_multiple_of(pad)
+        .ok_or_else(|| err(ErrorCode::LocalBudget, "brick padding overflow"))?;
+    brick_mem_need_kib_from_parts(
+        u64::try_from(plaintext_len).map_err(|_| format_err("brick length overflow"))?,
+        u64::try_from(dict_table_bytes).map_err(|_| format_err("dict table overflow"))?,
+        &parts,
+    )
+}
+
+fn ensure_brick_budget(
+    sb: &Superblock,
+    need_kib: u64,
+    context: &'static str,
+) -> Result<(), PaktError> {
+    let limit_kib = u64::from(crate::codec::effective_mem_limit(sb.max_decoder_mem_kib));
+    if need_kib > limit_kib {
+        return Err(err(ErrorCode::LocalBudget, context));
+    }
+    Ok(())
+}
+
+fn ensure_brick_open_budget(
+    sb: &Superblock,
+    stored_len: u32,
+    dict_table_bytes: u64,
+) -> Result<(), PaktError> {
+    let stored_bytes = u64::from(stored_len);
+    let plaintext_bytes = stored_bytes
+        .checked_sub(16)
+        .ok_or_else(|| err(ErrorCode::RawLen, "brick stored_len underflow"))?;
+    let dict_bytes = dict_table_bytes;
+    let need = ceil_kib(stored_bytes)
+        .checked_add(ceil_kib(plaintext_bytes))
+        .and_then(|v| v.checked_add(ceil_kib(dict_bytes)))
+        .and_then(|v| v.checked_add(BRICK_DECODER_OVERHEAD_KIB))
+        .ok_or_else(|| err(ErrorCode::LocalBudget, "brick open budget overflow"))?;
+    ensure_brick_budget(
+        sb,
+        need,
+        "brick input/open buffers exceed declared decoder budget",
+    )
+}
+
+/// Read a brick only after proving the sealed-payload + opened-plaintext peak
+/// fits the declared whole-brick budget.
+pub(crate) fn read_brick_budgeted<S: BrickSource + ?Sized>(
+    source: &S,
+    sb: &Superblock,
+    index: u64,
+    dict_table_bytes: u64,
+) -> Result<(BrickHandle, Vec<u8>), PaktError> {
+    let handle = read_brick_header(source, sb, index)?;
+    ensure_brick_open_budget(sb, handle.header.stored_len, dict_table_bytes)?;
+    let payload = read_brick_payload(source, &handle)?;
+    Ok((handle, payload))
 }
 
 /// A directory entry paired with the brick header read from its brick offset.
@@ -312,6 +497,19 @@ pub fn decode_single_frame_raw(opened: &[u8], sb: &Superblock) -> Result<Vec<u8>
     let body = opened
         .get(used..end)
         .ok_or_else(|| err(ErrorCode::RawLen, "frame body out of range"))?;
+    let workspace_kib =
+        crate::codec::frame_codec_workspace_kib(frame.codec_id, frame.raw_len, body, None)?;
+    let filter_kib = filter_workspace_kib(frame.raw_len, &frame.filters);
+    let need_kib = brick_mem_need_kib_from_parts(
+        u64::try_from(opened.len()).map_err(|_| format_err("brick length overflow"))?,
+        0,
+        &[(frame.raw_len, workspace_kib, filter_kib)],
+    )?;
+    ensure_brick_budget(
+        sb,
+        need_kib,
+        "single-frame brick decoding exceeds declared decoder budget",
+    )?;
     let mut decoded = decode_frame_body_with_dict(
         frame.codec_id,
         frame.raw_len,
@@ -364,10 +562,24 @@ pub fn decode_dictionary_frame(opened: &[u8], sb: &Superblock) -> Result<Vec<u8>
     if padding.iter().any(|&b| b != 0) {
         return Err(err(ErrorCode::RawLen, "frame padding must be zero"));
     }
-    let raw = opened
+    let body = opened
         .get(used..end)
-        .ok_or_else(|| err(ErrorCode::RawLen, "frame body out of range"))?
-        .to_vec();
+        .ok_or_else(|| err(ErrorCode::RawLen, "frame body out of range"))?;
+    let need_kib = brick_mem_need_kib_from_parts(
+        u64::try_from(opened.len()).map_err(|_| format_err("brick length overflow"))?,
+        0,
+        &[(
+            u64::try_from(raw_len).map_err(|_| format_err("dictionary length overflow"))?,
+            0,
+            0,
+        )],
+    )?;
+    ensure_brick_budget(
+        sb,
+        need_kib,
+        "dictionary brick decoding exceeds declared decoder budget",
+    )?;
+    let raw = body.to_vec();
     if raw.is_empty() || raw.len() != raw_len {
         return Err(format_err("dictionary bytes must be non-empty STORE raw"));
     }
@@ -404,6 +616,26 @@ pub fn parse_brick_frames_with_dicts(
     sb: &Superblock,
     dicts: &[(u8, Vec<u8>)],
 ) -> Result<ParsedBrick, PaktError> {
+    parse_brick_frames_observed(opened, sb, dicts, &mut |_| {})
+}
+
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub enum VerifyPhase {
+    Other,
+    Read,
+    Open,
+    Decode,
+    Filter,
+    Aggregate,
+}
+
+pub(crate) fn parse_brick_frames_observed(
+    opened: &[u8],
+    sb: &Superblock,
+    dicts: &[(u8, Vec<u8>)],
+    observe: &mut impl FnMut(VerifyPhase),
+) -> Result<ParsedBrick, PaktError> {
     let pad = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
     if pad == 0 || !opened.len().is_multiple_of(pad) {
         return Err(err(
@@ -411,9 +643,14 @@ pub fn parse_brick_frames_with_dicts(
             "brick plaintext length is not pad_unit aligned",
         ));
     }
+    struct PendingFrame {
+        header: FrameHeader,
+        body_start: usize,
+        body_end: usize,
+        dict_index: Option<usize>,
+    }
     let max_frame_raw = u64::from(sb.max_frame_raw);
-    let mut logical = Vec::new();
-    let mut frames: Vec<FrameSpan> = Vec::new();
+    let mut pending: Vec<PendingFrame> = Vec::new();
     let mut pos = 0usize;
     while pos < opened.len() {
         let remaining = &opened[pos..];
@@ -421,7 +658,7 @@ pub fn parse_brick_frames_with_dicts(
             if remaining.len() < pad {
                 break;
             }
-            if frames.is_empty() {
+            if pending.is_empty() {
                 return Err(err(
                     ErrorCode::Frame,
                     "all-zero brick plaintext contains no frame",
@@ -438,7 +675,7 @@ pub fn parse_brick_frames_with_dicts(
             Err(err) => {
                 // A single flipped byte inside trailing zero padding must map
                 // to E_RAW_LEN, not to a spurious frame header error.
-                let isolated = !frames.is_empty()
+                let isolated = !pending.is_empty()
                     && remaining.len() < pad
                     && remaining.iter().filter(|&&b| b != 0).count() <= 1;
                 if isolated {
@@ -450,7 +687,6 @@ pub fn parse_brick_frames_with_dicts(
                 return Err(err);
             }
         };
-        let raw_len = to_usize(header.raw_len, "frame raw_len overflow")?;
         let body_len = to_usize(header.body_len, "frame body_len overflow")?;
         let body_start = pos
             .checked_add(header_len)
@@ -464,15 +700,12 @@ pub fn parse_brick_frames_with_dicts(
                 "frame body exceeds brick plaintext",
             ));
         }
-        let body = opened
-            .get(body_start..body_end)
-            .ok_or_else(|| PaktError::new(ErrorCode::RawLen, "frame body out of range"))?;
-        let dict = if header.dict_ref == 0 {
+        let dict_index = if header.dict_ref == 0 {
             None
         } else {
             let index = usize::try_from(header.dict_ref - 1)
                 .map_err(|_| format_err("dict_ref out of range"))?;
-            let Some((dict_codec, bytes)) = dicts.get(index) else {
+            let Some((dict_codec, _)) = dicts.get(index) else {
                 return Err(format_err("dict_ref out of range or DICTS section absent"));
             };
             if *dict_codec != header.codec_id {
@@ -481,16 +714,85 @@ pub fn parse_brick_frames_with_dicts(
                     "dict_ref codec_id does not match frame codec_id",
                 ));
             }
-            Some(bytes.as_slice())
+            Some(index)
         };
+        pending.push(PendingFrame {
+            header,
+            body_start,
+            body_end,
+            dict_index,
+        });
+        pos = body_end;
+    }
+    if pending.is_empty() {
+        return Err(err(ErrorCode::Frame, "brick plaintext contains no frame"));
+    }
+
+    let dict_table_bytes = dicts.iter().try_fold(0u64, |acc, (_, bytes)| {
+        acc.checked_add(u64::try_from(bytes.len()).map_err(|_| format_err("dict table overflow"))?)
+            .ok_or_else(|| format_err("dict table overflow"))
+    })?;
+    let mut parts = Vec::with_capacity(pending.len());
+    for item in &pending {
+        let body = opened
+            .get(item.body_start..item.body_end)
+            .ok_or_else(|| PaktError::new(ErrorCode::RawLen, "frame body out of range"))?;
+        let dict = item.dict_index.map(|index| dicts[index].1.as_slice());
+        let workspace_kib = crate::codec::frame_codec_workspace_kib(
+            item.header.codec_id,
+            item.header.raw_len,
+            body,
+            dict,
+        )?;
+        let filter_kib = filter_workspace_kib(item.header.raw_len, &item.header.filters);
+        parts.push((item.header.raw_len, workspace_kib, filter_kib));
+    }
+    let need_kib = brick_mem_need_kib_from_parts(
+        u64::try_from(opened.len()).map_err(|_| format_err("brick length overflow"))?,
+        dict_table_bytes,
+        &parts,
+    )?;
+    ensure_brick_budget(
+        sb,
+        need_kib,
+        "brick decoding exceeds declared decoder budget",
+    )?;
+
+    let multi_frame = pending.len() > 1;
+    let total_raw: usize = if multi_frame {
+        pending.iter().try_fold(0usize, |acc, item| {
+            let raw_len = to_usize(item.header.raw_len, "frame raw_len overflow")?;
+            acc.checked_add(raw_len)
+                .ok_or_else(|| PaktError::new(ErrorCode::RawLen, "logical stream length overflow"))
+        })?
+    } else {
+        0
+    };
+    // Multi-frame bricks reserve exact logical capacity up front so
+    // aggregation never relies on allocator-specific realloc transients.
+    let mut logical = if multi_frame {
+        Vec::with_capacity(total_raw)
+    } else {
+        Vec::new()
+    };
+    let mut frames: Vec<FrameSpan> = Vec::with_capacity(pending.len());
+    for item in pending {
+        let raw_len = to_usize(item.header.raw_len, "frame raw_len overflow")?;
+        let body = opened
+            .get(item.body_start..item.body_end)
+            .ok_or_else(|| PaktError::new(ErrorCode::RawLen, "frame body out of range"))?;
+        let dict = item.dict_index.map(|index| dicts[index].1.as_slice());
+        observe(VerifyPhase::Decode);
         let mut decoded = decode_frame_body_with_dict(
-            header.codec_id,
-            header.raw_len,
+            item.header.codec_id,
+            item.header.raw_len,
             body,
             dict,
             sb.max_decoder_mem_kib,
         )?;
-        invert_chain(&header.filters, &mut decoded)?;
+        observe(VerifyPhase::Filter);
+        invert_chain(&item.header.filters, &mut decoded)?;
+        observe(VerifyPhase::Aggregate);
         if decoded.len() != raw_len {
             return Err(PaktError::new(
                 ErrorCode::RawLen,
@@ -499,16 +801,15 @@ pub fn parse_brick_frames_with_dicts(
         }
         let raw_start = u64::try_from(logical.len())
             .map_err(|_| PaktError::new(ErrorCode::RawLen, "logical stream offset overflow"))?;
-        logical.reserve(raw_len);
-        logical.extend_from_slice(&decoded);
+        if multi_frame {
+            logical.extend_from_slice(&decoded);
+        } else {
+            logical = decoded;
+        }
         frames.push(FrameSpan {
             raw_start,
-            raw_len: header.raw_len,
+            raw_len: item.header.raw_len,
         });
-        pos = body_end;
-    }
-    if frames.is_empty() {
-        return Err(err(ErrorCode::Frame, "brick plaintext contains no frame"));
     }
     Ok(ParsedBrick { logical, frames })
 }
@@ -587,7 +888,7 @@ pub fn read_manifest_bytes<S: BrickSource + ?Sized>(
             .manifest_brick
             .checked_add(k as u64)
             .ok_or_else(|| format_err("manifest brick index overflow"))?;
-        let (handle, payload) = read_brick(source, sb, brick_index)?;
+        let (handle, payload) = read_brick_budgeted(source, sb, brick_index, 0)?;
         if handle.header.flags & BRICK_FLAG_PARITY != 0 {
             return Err(err(
                 ErrorCode::BrickHeader,
@@ -595,6 +896,7 @@ pub fn read_manifest_bytes<S: BrickSource + ?Sized>(
             ));
         }
         let opened = open_brick(dek, &handle.header, &payload)?;
+        drop(payload);
         let expected_len = handle
             .header
             .stored_len
@@ -1470,6 +1772,117 @@ mod tests {
                 .unwrap_err()
                 .code,
             ErrorCode::Format
+        );
+    }
+
+    #[test]
+    fn whole_brick_budget_formula_accounts_for_each_peak_phase() {
+        let mib = 1024 * 1024u64;
+        let plain = mib;
+        let need = brick_mem_need_kib_from_parts(plain, 0, &[(mib - 16, 0, 0)]).unwrap();
+        let open = (mib + 16).div_ceil(1024) + mib.div_ceil(1024);
+        let decode = mib.div_ceil(1024) + (mib - 16).div_ceil(1024);
+        assert_eq!(need, open.max(decode) + BRICK_DECODER_OVERHEAD_KIB);
+
+        let need_ws = brick_mem_need_kib_from_parts(plain, 0, &[(mib - 16, 512, 0)]).unwrap();
+        assert_eq!(need_ws, open.max(decode + 512) + BRICK_DECODER_OVERHEAD_KIB);
+        let need_filter = brick_mem_need_kib_from_parts(plain, 0, &[(mib - 16, 0, 128)]).unwrap();
+        assert_eq!(
+            need_filter,
+            open.max(decode + 128) + BRICK_DECODER_OVERHEAD_KIB
+        );
+
+        let two_mib = 2 * mib;
+        let need_multi =
+            brick_mem_need_kib_from_parts(two_mib, 0, &[(mib, 0, 0), (mib, 0, 0)]).unwrap();
+        assert_eq!(
+            need_multi,
+            (2048 + 2048 + 1024) + BRICK_DECODER_OVERHEAD_KIB
+        );
+
+        let half_mib = mib / 2;
+        let need_dict = brick_mem_need_kib_from_parts(half_mib, 4096, &[(half_mib, 0, 0)]).unwrap();
+        let dict_open = (half_mib + 16).div_ceil(1024) + 512 + 4;
+        let dict_decode = 512 + 4 + 512;
+        assert_eq!(
+            need_dict,
+            dict_open.max(dict_decode) + BRICK_DECODER_OVERHEAD_KIB
+        );
+
+        assert_eq!(
+            brick_mem_need_kib_from_parts(plain, 0, &[])
+                .unwrap_err()
+                .code,
+            ErrorCode::Frame
+        );
+    }
+
+    #[test]
+    fn brick_parser_and_open_guard_reject_over_budget_bricks() {
+        let raw = vec![0x5a; 1024 * 1024];
+        let mut sb = build_m1_fixture(false).expect("fixture").superblock;
+        sb.max_frame_raw = u32::try_from(raw.len()).unwrap();
+        let frame = crate::archive::encode_m1_frame(
+            crate::codec::M1Codec::Store,
+            &raw,
+            sb.max_frame_raw,
+            FilterChain::empty(),
+        )
+        .unwrap();
+        let plain =
+            crate::archive::build_m1_brick_plaintext(std::slice::from_ref(&frame), 4096).unwrap();
+        let need = brick_mem_need_kib_for_encoded_frames(
+            std::iter::once(frame.as_slice()),
+            sb.pad_unit,
+            sb.max_frame_raw,
+            None,
+            0,
+        )
+        .unwrap();
+        sb.max_decoder_mem_kib = u32::try_from(need).unwrap();
+        let parsed = parse_brick_frames_with_dicts(&plain, &sb, &[]).unwrap();
+        assert_eq!(parsed.logical, raw);
+
+        sb.max_decoder_mem_kib = u32::try_from(need - 1).unwrap();
+        assert_eq!(
+            parse_brick_frames_with_dicts(&plain, &sb, &[])
+                .unwrap_err()
+                .code,
+            ErrorCode::LocalBudget
+        );
+
+        // A resident DICTS table counts toward the same brick budget even
+        // when the current frame does not reference it.
+        let dicts = [(CODEC_ID_STORE, vec![0u8; 2 * 1024 * 1024])];
+        let need_with_dict = brick_mem_need_kib_for_encoded_frames(
+            std::iter::once(frame.as_slice()),
+            sb.pad_unit,
+            sb.max_frame_raw,
+            None,
+            dicts[0].1.len(),
+        )
+        .unwrap();
+        assert_eq!(
+            need_with_dict,
+            need + 2 * 1024,
+            "2 MiB table adds 2048 KiB to open and decode peaks"
+        );
+        sb.max_decoder_mem_kib = u32::try_from(need).unwrap();
+        assert_eq!(
+            parse_brick_frames_with_dicts(&plain, &sb, &dicts)
+                .unwrap_err()
+                .code,
+            ErrorCode::LocalBudget
+        );
+
+        let stored_len = u32::try_from(plain.len() + 16).unwrap();
+        let mut low = sb;
+        low.max_decoder_mem_kib = 1024;
+        assert_eq!(
+            ensure_brick_open_budget(&low, stored_len, 0)
+                .unwrap_err()
+                .code,
+            ErrorCode::LocalBudget
         );
     }
 }

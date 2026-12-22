@@ -5,3 +5,4 @@
 .idea/
 /.venv-verify/
 /ci-smoke/
+__pycache__/

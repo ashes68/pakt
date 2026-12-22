@@ -32,6 +32,7 @@ pub const XZ_DEFAULT_DICT_SIZE: u32 = 8 * 1024 * 1024;
 pub const XZ_MAX_DICT_SIZE: u32 = 32 * 1024 * 1024;
 /// Preset used for `0x11` encoding (single block, CRC64, patched dict below).
 const XZ_ENCODER_PRESET: u32 = 6;
+const XZ_FALLBACK_DICT_SIZE: u32 = 4 * 1024 * 1024;
 
 const XZ_MAGIC: [u8; 6] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
 const XZ_FILTER_LZMA2: u64 = 0x21;
@@ -181,12 +182,37 @@ fn xz_encoder_dict_size(max_frame_raw: u32) -> u32 {
 }
 
 fn encode_xz(raw: &[u8], max_frame_raw: u32) -> Result<Vec<u8>, PaktError> {
+    let dict_size = xz_encoder_dict_size(max_frame_raw);
+    let encoded = encode_xz_with_dict(raw, dict_size)?;
+    if xz_should_retry(encoded.len() as u64, raw.len() as u64, dict_size)? {
+        drop(encoded);
+        return encode_xz_with_dict(raw, XZ_FALLBACK_DICT_SIZE);
+    }
+    Ok(encoded)
+}
+
+fn xz_should_retry(encoded_len: u64, raw_len: u64, dict_size: u32) -> Result<bool, PaktError> {
+    // Bound the whole single-frame brick: upper-bound the plaintext input by
+    // frame header + 64 KiB max pad unit, add the frame output, the XZ decoder
+    // workspace, worst-case SHUFFLE bitmap, and the fixed brick overhead.
+    let plaintext_kib = encoded_len
+        .saturating_add(4096)
+        .saturating_add(65536)
+        .div_ceil(1024);
+    let workspace_kib = u64::from(lzma2_get_memory_usage(dict_size).max(dict_size.div_ceil(1024)));
+    let filter_kib = raw_len.div_ceil(64).saturating_mul(8).div_ceil(1024);
+    let estimated_kib = plaintext_kib
+        .saturating_add(raw_len.div_ceil(1024))
+        .saturating_add(workspace_kib)
+        .saturating_add(filter_kib)
+        .saturating_add(u64::from(CODEC_WORKSPACE_OVERHEAD_KIB));
+    Ok(dict_size > XZ_FALLBACK_DICT_SIZE && estimated_kib > u64::from(M1_LOCAL_DECODER_MEM_KIB))
+}
+
+fn encode_xz_with_dict(raw: &[u8], dict_size: u32) -> Result<Vec<u8>, PaktError> {
     let mut options = XzOptions::with_preset(XZ_ENCODER_PRESET);
     let lzma = LzmaOptions::with_preset(XZ_ENCODER_PRESET);
-    options.lzma_options = LzmaOptions {
-        dict_size: xz_encoder_dict_size(max_frame_raw),
-        ..lzma
-    };
+    options.lzma_options = LzmaOptions { dict_size, ..lzma };
     options.check_type = CheckType::Crc64;
     options.block_size = None;
     options.filters.clear();
@@ -208,8 +234,66 @@ fn encode_xz(raw: &[u8], max_frame_raw: u32) -> Result<Vec<u8>, PaktError> {
     Ok(encoded)
 }
 
-fn effective_mem_limit(max_decoder_mem_kib: u32) -> u32 {
+pub(crate) fn effective_mem_limit(max_decoder_mem_kib: u32) -> u32 {
     max_decoder_mem_kib.min(M1_LOCAL_DECODER_MEM_KIB)
+}
+
+/// Conservative per-frame codec working set in KiB, excluding the brick
+/// plaintext input buffer, the decoded frame output buffer, the raw DICTS
+/// table, filters, and the fixed whole-brick overhead.
+pub(crate) fn frame_codec_workspace_kib(
+    codec_id: u8,
+    raw_len: u64,
+    body: &[u8],
+    dict: Option<&[u8]>,
+) -> Result<u64, PaktError> {
+    match codec_id {
+        CODEC_ID_STORE => {
+            if body.len() as u64 != raw_len {
+                return Err(raw_len_err("store body length mismatch"));
+            }
+            Ok(0)
+        }
+        CODEC_ID_PAKTLZ | CODEC_ID_PAKTLZ_HC => {
+            Ok(u64::from(crate::paktlz::PAKTLZ_FIXED_WORKSPACE_KIB))
+        }
+        CODEC_ID_ZSTD_PASSTHRU => {
+            if body.len() < 4 || body.get(..4) != Some(ZSTD_MAGIC.as_slice()) {
+                return Err(codec_err("zstd body must start with a standard frame"));
+            }
+            let info = read_frame_header_info(body, false)
+                .map_err(|_| codec_err("invalid zstd frame header"))?;
+            if info.dictionary_id.is_some_and(|id| id != 0) {
+                return Err(codec_err("zstd dictionary_id must be zero"));
+            }
+            match info.content_size {
+                FrameContentSize::Known(n) => {
+                    if n != raw_len {
+                        return Err(raw_len_err("zstd frame content size mismatches raw_len"));
+                    }
+                }
+                FrameContentSize::Unknown => {}
+            }
+            let frame_size = find_frame_compressed_size(body)
+                .map_err(|_| codec_err("zstd body is truncated or multi-frame"))?;
+            if frame_size != body.len() {
+                return Err(codec_err("zstd body must be exactly one frame"));
+            }
+            let dict_len = dict.map_or(0u64, |d| d.len() as u64);
+            info.window_size
+                .checked_add(dict_len)
+                .map(|bytes| bytes.div_ceil(1024))
+                .ok_or_else(|| PaktError::new(ErrorCode::LocalBudget, "zstd workspace overflow"))
+        }
+        CODEC_ID_XZ_PASSTHRU => {
+            let layout = validate_xz_layout(body)?;
+            let dict_u32 = u32::try_from(layout.dict_size)
+                .map_err(|_| PaktError::new(ErrorCode::LocalBudget, "xz dictionary exceeds u32"))?;
+            let usage = u64::from(lzma2_get_memory_usage(dict_u32));
+            Ok(usage.max(layout.dict_size.div_ceil(1024)))
+        }
+        _ => Err(codec_err("unsupported codec")),
+    }
 }
 
 fn precheck_mem(window_or_dict_bytes: u64, raw_len: u64, limit_kib: u32) -> Result<u32, PaktError> {
@@ -344,7 +428,13 @@ fn decode_zstd(
     decoder.set_content_checksum(ContentChecksum::Verify);
     let mut out = vec![0u8; raw_len];
     let decoded = match dict.filter(|d| !d.is_empty()) {
-        Some(dict) => decoder.decode_all_with_dict_bytes(body, &mut out, dict),
+        Some(dict) => {
+            let dictionary =
+                structured_zstd::decoding::Dictionary::from_raw_content(0, dict.to_vec())
+                    .map_err(|_| codec_err("invalid raw zstd dictionary"))?;
+            let handle = structured_zstd::decoding::DictionaryHandle::from_dictionary(dictionary);
+            decoder.decode_all_with_dict_handle(body, &mut out, &handle)
+        }
         None => decoder.decode_all(body, &mut out),
     };
     let written = match decoded {
@@ -773,6 +863,31 @@ mod tests {
     }
 
     #[test]
+    fn zstd_solid_raw_dictionary_roundtrip() {
+        let mut state = 0x5eed_1234u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        };
+        let dict: Vec<_> = (0..16 * 1024).map(|_| next()).collect();
+        let mut raw = Vec::new();
+        for i in 0..64 {
+            let start = i * 257 % (dict.len() - 3072 + 1);
+            raw.extend_from_slice(&dict[start..start + 3072]);
+            raw.extend((0..1024).map(|_| next()));
+        }
+        let encoded = encode_frame_body_with_dict(M1Codec::Zstd, &raw, 262_144, Some(&dict))
+            .expect("encode a SOLID frame");
+        assert_eq!(
+            decode_frame_body_with_dict(0x10, raw.len() as u64, &encoded, Some(&dict), 24_576)
+                .expect("decode a SOLID frame with its raw dictionary"),
+            raw
+        );
+    }
+
+    #[test]
     fn xz_roundtrip_is_single_block_crc64_lzma2() {
         let raw = sample();
         let encoded = encode_frame_body(M1Codec::Xz, &raw, 8 * 1024 * 1024).unwrap();
@@ -782,6 +897,75 @@ mod tests {
         assert_eq!(layout.dict_size, u64::from(XZ_DEFAULT_DICT_SIZE));
         let decoded = decode_frame_body(0x11, raw.len() as u64, &encoded, 24_576).unwrap();
         assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn xz_retry_respects_budget_at_byte_boundaries() {
+        let mib = 1024 * 1024;
+        let raw = 8 * mib;
+        let dict = XZ_DEFAULT_DICT_SIZE;
+        let mut lo = 0u64;
+        let mut hi = 16 * mib;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if xz_should_retry(mid, raw, dict).unwrap() {
+                hi = mid - 1;
+            } else {
+                lo = mid;
+            }
+        }
+        assert!(!xz_should_retry(lo, raw, dict).unwrap());
+        assert!(xz_should_retry(lo + 1, raw, dict).unwrap());
+        assert!(xz_should_retry(lo, raw + 1, dict).unwrap());
+        assert!(!xz_should_retry(8 * mib, raw, XZ_FALLBACK_DICT_SIZE).unwrap());
+    }
+
+    #[test]
+    fn xz_retries_low_compressibility_frames_with_a_smaller_dictionary() {
+        let mut state = 0x5eed_1234u32;
+        let raw: Vec<_> = (0..8 * 1024 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let legacy = encode_xz_with_dict(&raw, XZ_DEFAULT_DICT_SIZE).unwrap();
+        let encoded = encode_frame_body(M1Codec::Xz, &raw, 8 * 1024 * 1024).unwrap();
+        let whole_brick_kib = |body: &[u8]| {
+            let plaintext = (16 + body.len() as u64).div_ceil(4096) * 4096;
+            let workspace =
+                frame_codec_workspace_kib(CODEC_ID_XZ_PASSTHRU, raw.len() as u64, body, None)
+                    .unwrap();
+            crate::layout::brick_mem_need_kib_from_parts(
+                plaintext,
+                0,
+                &[(raw.len() as u64, workspace, 0)],
+            )
+            .unwrap()
+        };
+        assert!(whole_brick_kib(&legacy) > u64::from(M1_LOCAL_DECODER_MEM_KIB));
+        assert!(whole_brick_kib(&encoded) <= u64::from(M1_LOCAL_DECODER_MEM_KIB));
+        for (body, dictionary, limit) in [
+            (legacy, XZ_DEFAULT_DICT_SIZE, 18_432),
+            (encoded, XZ_FALLBACK_DICT_SIZE, 14_336),
+        ] {
+            assert_eq!(
+                validate_xz_layout(&body).unwrap().dict_size,
+                u64::from(dictionary)
+            );
+            assert_eq!(
+                decode_frame_body(0x11, raw.len() as u64, &body, limit - 1)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::LocalBudget
+            );
+            assert_eq!(
+                decode_frame_body(0x11, raw.len() as u64, &body, limit).unwrap(),
+                raw
+            );
+        }
     }
 
     #[test]

@@ -8,13 +8,14 @@
 //! (M1-E10 in `docs/Pakt-M1-勘误-v0.1.md`).
 
 use crate::archive::{
-    build_m1_brick_plaintext, encode_m1_frame, encode_m1_frame_with_dict, padded_len,
-    secret_material, unlock_slots, InspectInfo, M1PackOptions, Secret, SecretMaterial,
-    M1_GENERATOR, M1_MAX_DECODER_MEM_KIB,
+    build_m1_brick_plaintext, encode_data_frame, encode_m1_frame, padded_len, secret_material,
+    unlock_slots, InspectInfo, M1PackOptions, Secret, SecretMaterial, M1_GENERATOR,
+    M1_MAX_DECODER_MEM_KIB,
 };
-use crate::codec::M1Codec;
+use crate::codec::{effective_mem_limit, M1Codec};
 use crate::layout::{
-    decode_dictionary_frame, decode_single_frame_raw, parse_brick_frames_with_dicts, read_brick,
+    brick_mem_need_kib_for_encoded_frames, decode_dictionary_frame, decode_single_frame_raw,
+    parse_brick_frames_observed, parse_brick_frames_with_dicts, read_brick_budgeted,
     read_manifest_bytes, validate_generation_chain, validate_static_directory, FrameSpan,
     ParsedBrick,
 };
@@ -251,6 +252,9 @@ pub struct M1StreamingArchive<W: Write> {
     leaves: Vec<[u8; 32]>,
     next_offset: u64,
     active: Option<(usize, u64)>,
+    file_hash_key: Option<Zeroizing<[u8; 32]>>,
+    active_hasher: Option<KeyedHasher>,
+    file_hashes: Vec<Option<[u8; 32]>>,
     finished: Vec<bool>,
     pending: Vec<u8>,
     logical_input_bytes: u64,
@@ -284,6 +288,7 @@ impl<W: Write> M1StreamingArchive<W> {
         meta: M1StreamMeta<'_>,
         plan: M1ArchivePlan,
     ) -> Result<Self, PaktError> {
+        options.validate_competition()?;
         if !pakt_spec::consts::PAD_UNITS.contains(&options.pad_unit) {
             return Err(format_err("pad_unit is not an allowed power of two"));
         }
@@ -380,6 +385,17 @@ impl<W: Write> M1StreamingArchive<W> {
             leaves: Vec::new(),
             next_offset: 0,
             active: None,
+            file_hash_key: if options.content_hash {
+                Some(Zeroizing::new(derive::file_hash_key(dek_ref)?))
+            } else {
+                None
+            },
+            active_hasher: None,
+            file_hashes: if options.content_hash {
+                vec![None; entries.len()]
+            } else {
+                Vec::new()
+            },
             finished: vec![false; entries.len()],
             pending: Vec::new(),
             logical_input_bytes: 0,
@@ -398,6 +414,14 @@ impl<W: Write> M1StreamingArchive<W> {
         Ok(archive)
     }
 
+    fn decoder_dict_table_bytes(&self) -> usize {
+        self.dict_bytes.as_ref().map_or(0, Vec::len)
+    }
+
+    fn decoder_limit_kib(&self) -> u64 {
+        u64::from(effective_mem_limit(self.options.max_decoder_mem_kib))
+    }
+
     fn ensure_dictionary_emitted(&mut self) -> Result<(), StreamError> {
         if self.dict_brick_index.is_some() {
             return Ok(());
@@ -405,13 +429,11 @@ impl<W: Write> M1StreamingArchive<W> {
         let Some(dict) = self.dict_bytes.clone() else {
             return Ok(());
         };
-        let frame = encode_m1_frame_with_dict(
+        let frame = encode_m1_frame(
             M1Codec::Store,
             &dict,
             self.options.max_frame_raw,
             FilterChain::empty(),
-            None,
-            0,
         )?;
         let dict_index = self.emit_brick(vec![frame])?;
         self.dict_brick_index = Some(dict_index);
@@ -462,6 +484,7 @@ impl<W: Write> M1StreamingArchive<W> {
             self.pending.clear();
         }
         self.active = Some((entry_index, 0));
+        self.active_hasher = self.file_hash_key.as_ref().map(|key| KeyedHasher::new(key));
         Ok(())
     }
 
@@ -513,6 +536,9 @@ impl<W: Write> M1StreamingArchive<W> {
             return Err(format_err("active file disappeared").into());
         };
         *active = (entry_index, received);
+        if let Some(hasher) = &mut self.active_hasher {
+            hasher.update(chunk);
+        }
         Ok(())
     }
 
@@ -561,6 +587,9 @@ impl<W: Write> M1StreamingArchive<W> {
             .logical_input_bytes
             .checked_add(received)
             .ok_or_else(|| format_err("logical input size overflow"))?;
+        if let Some(hasher) = self.active_hasher.take() {
+            self.file_hashes[entry_index] = Some(hasher.finalize());
+        }
         Ok(())
     }
 
@@ -573,14 +602,27 @@ impl<W: Write> M1StreamingArchive<W> {
         }
         let raw = std::mem::take(&mut self.solid_frame_raw);
         let members = std::mem::take(&mut self.solid_frame_members);
-        let frame = encode_m1_frame_with_dict(
-            self.options.codec,
+        let frame = encode_data_frame(
+            &self.options,
             &raw,
-            self.options.max_frame_raw,
-            self.options.filters,
             self.dict_bytes.as_deref(),
             self.dict_ref,
+            self.max_brick_plain,
         )?;
+        let need_kib = brick_mem_need_kib_for_encoded_frames(
+            std::iter::once(frame.as_slice()),
+            self.options.pad_unit,
+            self.options.max_frame_raw,
+            self.dict_bytes.as_deref(),
+            self.decoder_dict_table_bytes(),
+        )?;
+        if need_kib > self.decoder_limit_kib() {
+            return Err(err(
+                ErrorCode::LocalBudget,
+                "encoded solid brick exceeds declared decoder budget",
+            )
+            .into());
+        }
         let brick_index = self.emit_brick(vec![frame])?;
         if self.solid_first_brick.is_none() {
             self.solid_first_brick = Some(brick_index);
@@ -607,13 +649,12 @@ impl<W: Write> M1StreamingArchive<W> {
         if chunk_len == 0 || chunk_len > self.max_raw_u64 {
             return Err(format_err("frame raw length out of range").into());
         }
-        let encoded_frame = encode_m1_frame_with_dict(
-            self.options.codec,
+        let encoded_frame = encode_data_frame(
+            &self.options,
             raw,
-            self.options.max_frame_raw,
-            self.options.filters,
             self.dict_bytes.as_deref(),
             self.dict_ref,
+            self.max_brick_plain,
         )?;
         let frame_plain = encoded_frame.len();
         let candidate_raw = self
@@ -625,10 +666,29 @@ impl<W: Write> M1StreamingArchive<W> {
             .checked_add(frame_plain)
             .ok_or_else(|| format_err("brick plaintext size overflow"))?;
         let candidate_padded = padded_len(candidate_plain, self.pad)?;
-        if (candidate_raw > self.max_raw_u64 || candidate_padded > self.max_brick_plain)
+        let mut candidate_need = brick_mem_need_kib_for_encoded_frames(
+            self.current_frames
+                .iter()
+                .map(Vec::as_slice)
+                .chain(std::iter::once(encoded_frame.as_slice())),
+            self.options.pad_unit,
+            self.options.max_frame_raw,
+            self.dict_bytes.as_deref(),
+            self.decoder_dict_table_bytes(),
+        )?;
+        if (candidate_raw > self.max_raw_u64
+            || candidate_padded > self.max_brick_plain
+            || candidate_need > self.decoder_limit_kib())
             && !self.current_frames.is_empty()
         {
             self.flush_brick()?;
+            candidate_need = brick_mem_need_kib_for_encoded_frames(
+                std::iter::once(encoded_frame.as_slice()),
+                self.options.pad_unit,
+                self.options.max_frame_raw,
+                self.dict_bytes.as_deref(),
+                self.decoder_dict_table_bytes(),
+            )?;
         }
         let candidate_raw = self
             .current_raw
@@ -644,6 +704,13 @@ impl<W: Write> M1StreamingArchive<W> {
         let candidate_padded = padded_len(candidate_plain, self.pad)?;
         if candidate_padded > self.max_brick_plain {
             return Err(err(ErrorCode::Quota, "brick plaintext exceeds MAX_BRICK_STORED").into());
+        }
+        if candidate_need > self.decoder_limit_kib() {
+            return Err(err(
+                ErrorCode::LocalBudget,
+                "encoded brick exceeds declared decoder budget",
+            )
+            .into());
         }
         let brick_index =
             u64::try_from(self.sealed_dir.len()).map_err(|_| format_err("brick index overflow"))?;
@@ -732,21 +799,22 @@ impl<W: Write> M1StreamingArchive<W> {
             } else if sums[idx] != 0 {
                 return Err(format_err("directory entry must have zero extents").into());
             }
+            let content_hash = self.file_hashes.get(idx).and_then(Option::as_ref);
             file_entries.push(FileEntry {
                 kind: entry.kind,
                 path: &entry.path,
                 mode: entry.mode,
                 mtime_ns: entry.mtime_ns,
                 size: entry.size,
-                flags: 0,
-                content_hash: None,
+                flags: u8::from(content_hash.is_some()),
+                content_hash,
             });
         }
         let meta = Meta {
             archive_uuid: self.archive_uuid,
             created_ns: self.created_ns,
             generator: M1_GENERATOR,
-            tier_id: u16::from(self.options.codec.tier_id()),
+            tier_id: self.options.tier_id(),
             pad_unit: self.options.pad_unit,
             max_decoder_mem_kib: self.options.max_decoder_mem_kib,
             cover_ratio_bp: 0,
@@ -787,6 +855,7 @@ impl<W: Write> M1StreamingArchive<W> {
 
         let manifest_brick = data_bricks;
         let mut manifest_brick_count = 0u32;
+        let manifest_limit_kib = self.decoder_limit_kib();
         for chunk in manifest.chunks(self.max_raw) {
             let frame = encode_m1_frame(
                 M1Codec::Store,
@@ -794,6 +863,20 @@ impl<W: Write> M1StreamingArchive<W> {
                 self.options.max_frame_raw,
                 FilterChain::empty(),
             )?;
+            let need_kib = brick_mem_need_kib_for_encoded_frames(
+                std::iter::once(frame.as_slice()),
+                self.options.pad_unit,
+                self.options.max_frame_raw,
+                None,
+                0,
+            )?;
+            if need_kib > manifest_limit_kib {
+                return Err(err(
+                    ErrorCode::LocalBudget,
+                    "manifest brick exceeds declared decoder budget",
+                )
+                .into());
+            }
             self.emit_brick(vec![frame])?;
             manifest_brick_count = manifest_brick_count
                 .checked_add(1)
@@ -1241,16 +1324,32 @@ fn load_dictionary_table<S: BrickSource + ?Sized>(
 ) -> Result<Vec<(u8, Vec<u8>)>, PaktError> {
     let mut table = Vec::with_capacity(dicts.len());
     let pad_unit = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
+    let limit_kib = u64::from(effective_mem_limit(sb.max_decoder_mem_kib));
+    let mut table_bytes = 0u64;
     for entry in dicts {
-        let (handle, payload) = read_brick(source, sb, entry.brick_index)?;
+        let (handle, payload) = read_brick_budgeted(source, sb, entry.brick_index, table_bytes)?;
         if handle.header.flags & BRICK_FLAG_PARITY != 0 {
             return Err(format_err(
                 "dictionary brick must be an ordinary data brick",
             ));
         }
         let opened = open_brick(dek, &handle.header, &payload)?;
+        drop(payload);
         brick_opened_exact_len(handle.header.stored_len, &opened, pad_unit)?;
         let bytes = decode_dictionary_frame(&opened, sb)?;
+        table_bytes = table_bytes
+            .checked_add(
+                u64::try_from(bytes.len()).map_err(|_| format_err("dictionary length overflow"))?,
+            )
+            .ok_or_else(|| format_err("dictionary table length overflow"))?;
+        if table_bytes.div_ceil(1024) + u64::from(crate::codec::CODEC_WORKSPACE_OVERHEAD_KIB)
+            > limit_kib
+        {
+            return Err(err(
+                ErrorCode::LocalBudget,
+                "resident dictionary table exceeds declared decoder budget",
+            ));
+        }
         table.push((entry.codec_id, bytes));
     }
     Ok(table)
@@ -1289,12 +1388,60 @@ pub fn verify_archive_source_full<S: BrickSource + ?Sized>(
     secret: Secret<'_>,
     expect_root: Option<[u8; 32]>,
 ) -> Result<VerifiedSummary, PaktError> {
+    verify_archive_source_observed(source, file_len, secret, expect_root, |_| {})
+}
+
+#[doc(hidden)]
+pub fn verify_archive_source_observed<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+    expect_root: Option<[u8; 32]>,
+    mut observe: impl FnMut(crate::layout::VerifyPhase),
+) -> Result<VerifiedSummary, PaktError> {
+    use crate::layout::VerifyPhase;
+
+    observe(VerifyPhase::Other);
     let unlocked = unlock_source(source, file_len, secret)?;
     let sb = unlocked.sb;
     let dek = unlocked.dek;
     let manifest_raw = read_manifest_bytes(source, &sb, &dek)?;
     let manifest = parse_owned_manifest(&manifest_raw, &sb)?;
     let dicts = load_dictionary_table(source, &sb, &dek, &manifest.dicts)?;
+    let dict_table_bytes = dicts.iter().try_fold(0u64, |acc, (_, bytes)| {
+        acc.checked_add(u64::try_from(bytes.len()).map_err(|_| format_err("dict table overflow"))?)
+            .ok_or_else(|| format_err("dict table overflow"))
+    })?;
+
+    // Official writers lay out each file's extents consecutively in physical
+    // order, including when multiple solid members share a frame. Hash that
+    // common case during the verification scan, with only one active hasher.
+    // Keep the existing file-order reader for valid interleaved layouts.
+    let mut hash_extents: Vec<_> = manifest
+        .extents
+        .iter()
+        .filter(|extent| {
+            manifest.files[extent.entry_index as usize]
+                .content_hash
+                .is_some()
+        })
+        .collect();
+    hash_extents.sort_unstable_by_key(|extent| (extent.brick_index, extent.raw_offset));
+    let hash_single_pass = hash_extents
+        .chunk_by(|a, b| a.entry_index == b.entry_index)
+        .all(|group| group.len() == manifest.extents_by_file[group[0].entry_index as usize].len());
+    let content_key = if manifest
+        .files
+        .iter()
+        .any(|file| file.content_hash.is_some())
+    {
+        Some(Zeroizing::new(derive::file_hash_key(&dek)?))
+    } else {
+        None
+    };
+    let mut active_hash: Option<(u64, KeyedHasher)> = None;
+    let mut hash_mismatch = false;
+    let mut hash_extents = hash_extents.into_iter().peekable();
 
     let brick_count = to_usize(sb.total_bricks, "total_bricks overflow")?;
     let pad_unit = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
@@ -1305,9 +1452,12 @@ pub fn verify_archive_source_full<S: BrickSource + ?Sized>(
     let mut shapes: Vec<BrickShape> = Vec::with_capacity(brick_count);
     let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(brick_count);
     for i in 0..sb.total_bricks {
-        let (handle, payload) = read_brick(source, &sb, i)?;
+        observe(VerifyPhase::Read);
+        let (handle, payload) = read_brick_budgeted(source, &sb, i, dict_table_bytes)?;
         leaves.push(leaf_hash(&handle.header, &payload)?);
+        observe(VerifyPhase::Open);
         let opened = open_brick(&dek, &handle.header, &payload)?;
+        drop(payload);
         let expected_len = handle
             .header
             .stored_len
@@ -1319,6 +1469,7 @@ pub fn verify_archive_source_full<S: BrickSource + ?Sized>(
             return Err(err(ErrorCode::RawLen, "brick plaintext length mismatch"));
         }
         let is_manifest = i >= sb.manifest_brick && i < manifest_end;
+        observe(VerifyPhase::Other);
         if is_manifest {
             let raw = decode_single_frame_raw(&opened, &sb)?;
             let len = u64::try_from(raw.len())
@@ -1331,7 +1482,33 @@ pub fn verify_archive_source_full<S: BrickSource + ?Sized>(
                 }],
             });
         } else {
-            let parsed = parse_brick_frames_with_dicts(&opened, &sb, &dicts)?;
+            let parsed = parse_brick_frames_observed(&opened, &sb, &dicts, &mut observe)?;
+            observe(VerifyPhase::Other);
+            if let Some(key) = content_key.as_ref().filter(|_| hash_single_pass) {
+                while let Some(extent) = hash_extents.next_if(|extent| extent.brick_index == i) {
+                    let (_, hasher) = active_hash
+                        .get_or_insert_with(|| (extent.entry_index, KeyedHasher::new(key)));
+                    // The structural pass below reports out-of-range extents
+                    // before any accumulated hash failure is returned.
+                    if let (Ok(start), Ok(end)) = (
+                        usize::try_from(extent.raw_offset),
+                        usize::try_from(extent.raw_offset + extent.length),
+                    ) {
+                        if let Some(bytes) = parsed.logical.get(start..end) {
+                            hasher.update(bytes);
+                        }
+                    }
+                    if hash_extents
+                        .peek()
+                        .is_none_or(|next| next.entry_index != extent.entry_index)
+                    {
+                        if let Some((entry_index, hasher)) = active_hash.take() {
+                            hash_mismatch |= manifest.files[entry_index as usize].content_hash
+                                != Some(hasher.finalize());
+                        }
+                    }
+                }
+            }
             shapes.push(BrickShape {
                 logical_len: parsed.logical.len() as u64,
                 frames: parsed.frames,
@@ -1439,18 +1616,16 @@ pub fn verify_archive_source_full<S: BrickSource + ?Sized>(
         }
     }
 
-    let any_hash = manifest
-        .files
-        .iter()
-        .any(|file| file.kind == 1 && file.content_hash.is_some());
-    if any_hash {
-        let mut key = derive::file_hash_key(&dek)?;
+    if let Some(key) = content_key {
+        let mut cache = None;
         for (entry_index, file) in manifest.files.iter().enumerate() {
             let Some(expected_hash) = file.content_hash else {
                 continue;
             };
+            if hash_single_pass && file.size != 0 {
+                continue;
+            }
             let mut hasher = KeyedHasher::new(&key);
-            let mut cache = None;
             visit_extents(
                 source,
                 &sb,
@@ -1463,12 +1638,11 @@ pub fn verify_archive_source_full<S: BrickSource + ?Sized>(
                     Ok(())
                 },
             )?;
-            if hasher.finalize() != expected_hash {
-                zeroize::Zeroize::zeroize(&mut key);
-                return Err(err(ErrorCode::HashMismatch, "file content hash mismatch"));
-            }
+            hash_mismatch |= hasher.finalize() != expected_hash;
         }
-        zeroize::Zeroize::zeroize(&mut key);
+        if hash_mismatch {
+            return Err(err(ErrorCode::HashMismatch, "file content hash mismatch"));
+        }
     }
 
     if let Some(expected) = expect_root {
@@ -1638,14 +1812,22 @@ where
     E: From<PaktError>,
     F: FnMut(&[u8]) -> Result<(), E>,
 {
+    let dict_table_bytes = dicts.iter().try_fold(0u64, |acc, (_, bytes)| {
+        acc.checked_add(u64::try_from(bytes.len()).map_err(|_| format_err("dict table overflow"))?)
+            .ok_or_else(|| format_err("dict table overflow"))
+    })?;
     for extent in extents {
         let need_load = match cache {
             Some((index, _)) => *index != extent.brick_index,
             None => true,
         };
         if need_load {
-            let (handle, payload) = read_brick(source, sb, extent.brick_index)?;
+            // No extent uses the previous decoded brick after this transition.
+            drop(cache.take());
+            let (handle, payload) =
+                read_brick_budgeted(source, sb, extent.brick_index, dict_table_bytes)?;
             let opened = open_brick(dek, &handle.header, &payload)?;
+            drop(payload);
             let expected_len = handle
                 .header
                 .stored_len
@@ -1908,6 +2090,168 @@ mod tests {
         );
         assert_eq!(paktlz_streamed, paktlz_in_memory);
         assert_ne!(paktlz_streamed, streamed);
+
+        let s6_options = M1PackOptions {
+            compete: true,
+            content_hash: true,
+            max_frame_raw: 4096,
+            ..filtered_options
+        };
+        let s6_in_memory = build_m1_archive_with_options(
+            &M1PackInput {
+                entries: &pack_entries,
+                created_ns: TS,
+                uuid: UUID,
+                salt: SALT,
+                dek: &DEK,
+                secret: Secret::Plaintext,
+            },
+            &s6_options,
+        )
+        .unwrap();
+        let s6_streamed = stream_build(
+            &entries,
+            &[&data_a, &data_b, &[]],
+            &s6_options,
+            Secret::Plaintext,
+        );
+        assert_eq!(s6_in_memory, s6_streamed);
+        let source = MemorySource::new(&s6_streamed);
+        let reader =
+            ArchiveReader::open(&source, s6_streamed.len() as u64, Secret::Plaintext).unwrap();
+        assert!(reader.entries()[..2]
+            .iter()
+            .all(|file| file.content_hash.is_some()));
+        assert!(reader.entries()[2].content_hash.is_none());
+        verify_archive_source_full(&source, s6_streamed.len() as u64, Secret::Plaintext, None)
+            .unwrap();
+        let mut out = Vec::new();
+        reader.stream_file(1, &mut out).unwrap();
+        assert_eq!(out, data_b);
+    }
+
+    #[test]
+    fn streaming_builder_splits_bricks_for_whole_brick_budget() {
+        let a = vec![0x41u8; 4 * 1024 * 1024];
+        let b = vec![0x42u8; 4 * 1024 * 1024];
+        let entries = [
+            M1StreamEntry {
+                path: "a.bin".into(),
+                kind: 1,
+                size: a.len() as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+            M1StreamEntry {
+                path: "b.bin".into(),
+                kind: 1,
+                size: b.len() as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+        ];
+        let options = M1PackOptions {
+            codec: M1Codec::Store,
+            max_frame_raw: 8 * 1024 * 1024,
+            max_decoder_mem_kib: 12 * 1024,
+            ..M1PackOptions::default()
+        };
+        let bytes = stream_build(&entries, &[&a, &b], &options, Secret::Plaintext);
+        let source = MemorySource::new(&bytes);
+        let info = inspect_archive_source(&source, bytes.len() as u64).unwrap();
+        assert_eq!(info.superblock.total_bricks, 3);
+        assert_eq!(info.superblock.manifest_brick_count, 1);
+        let summary =
+            verify_archive_source_full(&source, bytes.len() as u64, Secret::Plaintext, None)
+                .unwrap();
+        assert_eq!(summary.entries.len(), 2);
+
+        let low_options = M1PackOptions {
+            max_decoder_mem_kib: 8 * 1024,
+            ..options
+        };
+        let mut archive = M1StreamingArchive::new(
+            Vec::new(),
+            &entries[..1],
+            &low_options,
+            M1StreamMeta {
+                created_ns: TS,
+                uuid: UUID,
+                salt: SALT,
+                dek: &DEK,
+                secret: Secret::Plaintext,
+            },
+        )
+        .unwrap();
+        archive.begin_file(0).unwrap();
+        archive.push_file_chunk(&a).unwrap();
+        match archive.end_file().unwrap_err() {
+            StreamError::Pakt(error) => assert_eq!(error.code, ErrorCode::LocalBudget),
+            StreamError::Io(_) => panic!("expected LocalBudget, got I/O error"),
+        }
+    }
+
+    #[test]
+    fn competition_reproduces_whole_archive_with_fixed_metadata() {
+        let options = M1PackOptions {
+            compete: true,
+            max_frame_raw: 128 * 1024,
+            ..M1PackOptions::default()
+        };
+        for size in [4 * 1024, 96 * 1024] {
+            let data = vec![b'A'; size];
+            let entries = [M1StreamEntry {
+                path: "data.bin".into(),
+                kind: 1,
+                size: data.len() as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            }];
+            let first = stream_build(&entries, &[&data], &options, Secret::Plaintext);
+            let second = stream_build(&entries, &[&data], &options, Secret::Plaintext);
+            assert_eq!(first, second);
+
+            let source = MemorySource::new(&first);
+            let len = first.len() as u64;
+            verify_archive_source_full(&source, len, Secret::Plaintext, None).unwrap();
+            let unlocked = unlock_source(&source, len, Secret::Plaintext).unwrap();
+            let manifest = read_manifest_bytes(&source, &unlocked.sb, &unlocked.dek).unwrap();
+            assert_eq!(
+                pakt_spec::manifest::decode_manifest(&manifest)
+                    .unwrap()
+                    .meta
+                    .tier_id,
+                2
+            );
+            let reader = ArchiveReader::open(&source, len, Secret::Plaintext).unwrap();
+            let mut output = Vec::new();
+            reader.stream_file(0, &mut output).unwrap();
+            assert_eq!(output, data);
+        }
+    }
+
+    #[test]
+    fn content_hash_for_empty_file_needs_no_data_brick() {
+        let entries = [M1StreamEntry {
+            path: "empty.bin".into(),
+            kind: 1,
+            size: 0,
+            mode: M1_FILE_MODE,
+            mtime_ns: TS,
+        }];
+        let options = M1PackOptions {
+            content_hash: true,
+            ..M1PackOptions::default()
+        };
+        let bytes = stream_build(&entries, &[&[]], &options, Secret::Plaintext);
+        let source = MemorySource::new(&bytes);
+        let verified =
+            verify_archive_source_full(&source, bytes.len() as u64, Secret::Plaintext, None)
+                .unwrap();
+        assert_eq!(verified.superblock.total_bricks, 1);
+        let reader = ArchiveReader::open(&source, bytes.len() as u64, Secret::Plaintext).unwrap();
+        assert!(reader.entries()[0].content_hash.is_some());
+        assert_eq!(reader.stream_file(0, &mut Vec::new()).unwrap(), 0);
     }
 
     #[test]
