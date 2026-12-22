@@ -1,9 +1,8 @@
 //! `pakt list ARCHIVE (--plaintext | -p PASS | --password-file F)`
 
-use crate::archive::verify_and_open;
 use crate::cmd::{resolve_secret, set_once};
 use crate::error::CliError;
-use crate::fsutil::read_archive_file;
+use crate::stream::{open_archive_source, verify_archive_source_full};
 use std::path::Path;
 
 const USAGE: &str = "usage: pakt list ARCHIVE (--plaintext | -p PASS | --password-file F)";
@@ -51,8 +50,8 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         return Err(CliError::arg(USAGE));
     }
     let secret = resolve_secret(plaintext, password, password_file)?;
-    let bytes = read_archive_file(Path::new(&positionals[0]))?;
-    let verified = verify_and_open(&bytes, secret.as_secret(), None)?;
+    let source = open_archive_source(Path::new(&positionals[0]))?;
+    let verified = verify_archive_source_full(&source, source.len(), secret.as_secret(), None)?;
     for entry in &verified.entries {
         match entry.kind {
             1 => println!("f {} {}", entry.size, entry.path),

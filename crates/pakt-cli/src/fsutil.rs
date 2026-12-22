@@ -76,20 +76,7 @@ impl Drop for TempGuard {
     }
 }
 
-/// Write `data` to a new file `dest` in two phases: create a unique temp file
-/// in the same directory, write/sync it, then rename into place. Existing
-/// destinations are refused (no silent overwrite).
-pub fn write_new_atomic(dest: &Path, data: &[u8]) -> Result<(), CliError> {
-    write_new_atomic_with_mtime(dest, data, None)
-}
-
-/// Two-phase write with best-effort mtime restoration on the temp file before
-/// the atomic rename. A timestamp failure is a non-fatal warning.
-pub fn write_new_atomic_with_mtime(
-    dest: &Path,
-    data: &[u8],
-    mtime_ns: Option<i64>,
-) -> Result<(), CliError> {
+fn create_temp_sibling(dest: &Path) -> Result<(File, PathBuf, TempGuard), CliError> {
     match fs::symlink_metadata(dest) {
         Ok(_) => {
             return Err(CliError::from(PaktError::new(
@@ -105,7 +92,6 @@ pub fn write_new_atomic_with_mtime(
         _ => Path::new("."),
     };
     let pid = std::process::id();
-    let mut created: Option<(File, PathBuf, TempGuard)> = None;
     for _ in 0..8 {
         let rnd: [u8; 8] = random_bytes()?;
         let name = format!(".pakt-tmp-{pid}-{}", crate::hexutil::encode(&rnd));
@@ -116,24 +102,29 @@ pub fn write_new_atomic_with_mtime(
             .open(&tmp_path)
         {
             Ok(file) => {
-                created = Some((
-                    file,
-                    tmp_path.clone(),
-                    TempGuard {
-                        path: tmp_path,
-                        armed: true,
-                    },
-                ));
-                break;
+                let guard = TempGuard {
+                    path: tmp_path.clone(),
+                    armed: true,
+                };
+                return Ok((file, tmp_path, guard));
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(CliError::io("create temporary file", err)),
         }
     }
-    let (mut file, tmp_path, mut guard) = created
-        .ok_or_else(|| CliError::message(2, "could not allocate a unique temporary file"))?;
-    file.write_all(data)
-        .map_err(|e| CliError::io("write temporary file", e))?;
+    Err(CliError::message(
+        2,
+        "could not allocate a unique temporary file",
+    ))
+}
+
+fn commit_temp(
+    file: File,
+    tmp_path: &Path,
+    guard: &mut TempGuard,
+    dest: &Path,
+    mtime_ns: Option<i64>,
+) -> Result<(), CliError> {
     if let Some(ns) = mtime_ns {
         match ns_to_system_time(ns) {
             Some(time) => {
@@ -147,7 +138,54 @@ pub fn write_new_atomic_with_mtime(
     file.sync_all()
         .map_err(|e| CliError::io("sync temporary file", e))?;
     drop(file);
-    fs::rename(&tmp_path, dest).map_err(|e| CliError::io("rename temporary file into place", e))?;
+    fs::rename(tmp_path, dest).map_err(|e| CliError::io("rename temporary file into place", e))?;
     guard.armed = false;
     Ok(())
+}
+
+/// Write `data` to a new file `dest` in two phases: create a unique temp file
+/// in the same directory, write/sync it, then rename into place. Existing
+/// destinations are refused (no silent overwrite).
+pub fn write_new_atomic(dest: &Path, data: &[u8]) -> Result<(), CliError> {
+    write_new_atomic_with_mtime(dest, data, None)
+}
+
+/// Two-phase write with best-effort mtime restoration on the temp file before
+/// the atomic rename. A timestamp failure is a non-fatal warning.
+pub fn write_new_atomic_with_mtime(
+    dest: &Path,
+    data: &[u8],
+    mtime_ns: Option<i64>,
+) -> Result<(), CliError> {
+    write_new_atomic_stream(dest, mtime_ns, |file| {
+        file.write_all(data)
+            .map_err(|e| CliError::io("write temporary file", e))?;
+        Ok(())
+    })
+}
+
+/// Two-phase write whose content is produced incrementally by `write_fn` into
+/// a same-directory temporary file. The destination is replaced atomically
+/// only after `write_fn` returns, mtime is applied (best effort), and fsync
+/// completes; any failure removes the temporary file.
+pub fn write_new_atomic_stream<T, F>(
+    dest: &Path,
+    mtime_ns: Option<i64>,
+    write_fn: F,
+) -> Result<T, CliError>
+where
+    F: FnOnce(&mut File) -> Result<T, CliError>,
+{
+    let (mut file, tmp_path, mut guard) = create_temp_sibling(dest)?;
+    let value = match write_fn(&mut file) {
+        Ok(value) => value,
+        Err(err) => {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            guard.armed = false;
+            return Err(err);
+        }
+    };
+    commit_temp(file, &tmp_path, &mut guard, dest, mtime_ns)?;
+    Ok(value)
 }

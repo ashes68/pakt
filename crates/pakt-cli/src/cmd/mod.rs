@@ -1,5 +1,6 @@
 //! Subcommand implementations and shared CLI secret resolution.
 
+pub mod bench;
 pub mod extract;
 pub mod inspect;
 pub mod list;

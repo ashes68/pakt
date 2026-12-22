@@ -1,7 +1,7 @@
 # Pakt — M1 规格勘误与实现口径 v0.1
 
 日期：2026-12-22
-状态：M1 开工前冻结（M1-S0）；2026-12-22 M1-S2 补充 E03 EXTENTS 规范排序键修正说明
+状态：M1 开工前冻结（M1-S0）；2026-12-22 M1-S2 补充 E03 EXTENTS 规范排序键修正说明；2026-12-22 M1-S5 补充 E10 流式归档与按成员提取语义
 适用：`Pakt-格式项目规划与技术规格-v0.7.md` 的 M1 里程碑；基线为 M0 签核（`docs/M0签核记录-v1.md`、提交 `e470c67`）与 M0 勘误 v0.4.1–v0.4.4。
 
 规则：本勘误只补全规格 v0.7 在 M1 实现前必须确定的字节级边界与错误码口径，**不改变任何 M0 冻结字节、偏移、公式和 `vectors/v0`**。与规格 v0.7 冲突处以本勘误为准，并在下文登记理由。M1 新增向量另立 `vectors/v1/`（`vector_set = v1`），不复用、不修改 `vectors/v0/`。
@@ -134,3 +134,19 @@
 
 - M1-S4 依赖落地（2026-12-22）：`structured-zstd =0.5.0`（Apache-2.0）与 `lzma-rust2 =0.27.0`（Apache-2.0）精确 pin 于 `pakt-cli`，均为纯 Rust、无 C 构建依赖；`deny.toml` 许可白名单无需再增项。`cargo deny check`：advisories/bans/licenses/sources 全 ok（新增传递依赖带来 `block-buffer`/`cpufeatures`/`crypto-common`/`digest`/`sha2` 双版本 warning，按 `multiple-versions="warn"` 仅告警）；`cargo audit --deny warnings`：55 包 0 漏洞。`structured-zstd` 保持默认 features（含 `cli`/`dict-builder`/`ldm` 等），本阶段不额外裁剪以降低回归风险。
 - 偏离登记：规格 v0.7 §10 曾写“ZSTD-PASSTHRU 用 `zstd`（C 绑定）”。M1-S0 评估：本机 rustup 仅 `stable-x86_64-pc-windows-gnu`，无 C 编译器（无 gcc/cl/clang），任何 `*-sys` C 绑定都会让本地 `cargo test` 无法运行；且纯 Rust 依赖利于后续 Android/交叉编译。故 M1 首选纯 Rust `structured-zstd =0.5.0`（Apache-2.0，上游 CI 强制与参考 C zstd 双向互操作）。M1-S4 用参考 zstd 产物做互操作与负向向量；若其窗口上限/单帧校验接口不满足本勘误，则回退 `zstd` C 绑定（精确 pin + 本机补 C 工具链），并在 M1 签核记录披露。XZ 同理：首选 `lzma-rust2`，不满足则回退 liblzma 绑定。
+
+## 10. M1-E10 流式大归档与按成员提取（实现口径，不改字节）
+
+1. 流式打包（`pakt pack`）：
+   - 两阶段：先遍历输入收集并按路径字节序规范排序元数据（规则同 E06/E03），再逐文件顺序读取，以 1 MiB 读缓冲调用 `M1StreamingArchive`。数据帧切片与装砖规则严格沿用 E03.7（每帧 ≤ `max_frame_raw`；下一帧加入会使当前砖 `raw_len` 之和超过 `max_frame_raw` 或明文超 `MAX_BRICK_STORED−16` 时开新砖；清单砖固定 STORE 按 `max_frame_raw` 切片）；输出写同目录 `.pakt-tmp-*` 临时文件，`finish`（写 BrickDirectory/KeySlot/双超块并 flush）后 `sync_all` 再原子改名，失败清理临时文件且不留最终归档。
+   - 字节确定性：相同条目内容/选项/`created_ns`/UUID/salt/DEK/secret 下，流式编码器与内存 builder 输出逐字节相同（单测 `stream.rs::tests::streaming_builder_matches_in_memory_builder_byte_for_byte`）。
+   - 内存边界：流式写端只保留条目元数据、已封砖目录项、Merkle 叶、extents 清单、当前砖帧和 1 MiB 读缓冲，不缓存全部输入或整档输出；内存随文件数/砖数增长，不随文件总字节数增长。库层内存 builder（`build_m1_archive_with_options`）为小档/测试 API，继续保留 M1-S2 的 32 MiB 总输入上限；**CLI `pack` 走流式路径，不受 32 MiB 上限约束**，且旧 CLI 的 64 MiB 整档读取上限随位置读/流式读取一并移除。输入文件在打包期间长度与初始元数据不符时返回错误、清理临时文件且不产出最终归档。
+2. 全量校验与全量提取：
+   - `pakt verify`、`pakt list` 与不带 `MEMBER` 的 `pakt extract` 使用 `verify_archive_source_full`：按位置读校验尾部超块对、key slot 区及哈希、`sb_mac`、世代链（E07）、静态目录与 `brick_dir_hash`，逐砖读取并 AEAD 打开/解析全部数据砖与清单砖，校验全部 extents（范围、落在单帧内、不重叠、文件长度和）、路径策略及文件内容哈希（若清单携带），重算 Merkle 根并与超块 `merkle_root` 比较（`verify --expect-root` 另作最后比较）。常驻内存只保留每砖帧边界/逻辑长度、Merkle 叶与清单元数据，不保留解压后的全部文件字节。
+   - 全量 `extract` 在写目标目录前先完成上述全档校验（含 Merkle 根）；随后逐条流式落盘，文件沿用 E06.5 的临时文件两阶段写入，目录后序恢复 mtime。
+   - `pakt inspect` 只读文件末尾 1024 B 超块对，不读取砖区、不需要密钥，语义保持未认证展示。
+3. 按成员提取（`pakt extract ARCHIVE -C DIR [MEMBER]...`）：
+   - 有 `MEMBER` 时，每个 `MEMBER` 必须与清单路径字节完全一致（UTF-8、`/` 分隔）且为普通文件；不存在、为目录或重复出现均在创建 `-C` 目录和写任何文件之前返回 `E_ARG`（退出码 2）。无 `MEMBER` 时保持全量提取语义。
+   - 仅按位置读取尾部超块对、key slot 区、BrickDirectory、清单砖与所选文件引用到的目标砖；校验范围包括尾部超块校验、`sb_mac`、key slot 哈希、世代链、静态目录区间/哈希、清单砖 AEAD/格式/切片规则、路径策略与 extents 全局结构合法性，以及每个目标砖的目录-砖头交叉校验、AEAD 打开、帧解析、extent 边界/单帧包含、组装长度等于清单 `size` 及可选 `content_hash`。只落盘所选普通文件（及必要父目录），不落盘未选文件或目录条目；单个文件仍为临时文件原子落盘。
+   - **完整性边界**：按成员提取不扫描/解密未选数据砖，也不重算整档 Merkle 根（当前格式无单砖 Merkle 包含证明）；因此与所选砖无关的数据砖损坏、替换或未选区域截断/改写在此模式下**不会**被发现，不能把按成员提取当作整档完整性校验。需要整档认证时使用 `pakt verify` 或不带 `MEMBER` 的全量 `extract`。口令归档下目标砖与清单受 AEAD 保护；明文归档本身无防篡改能力。若多个 `MEMBER` 中后续成员读取失败，先前已完成的成员文件保留（不做输出目录级回滚）；成员选择类错误均在建目录前返回。
+4. 证据与基准口径：流式/随机读单测与 CLI 集成测试覆盖上述边界（`cli_streaming_archive_over_old_memory_caps_roundtrips` 覆盖 65 MiB 单文件超旧 32 MiB 上限；`cli_extract_selected_member_isolation_and_member_errors` 覆盖只落选中成员与建目录前 `E_ARG`）；10 GiB 混合语料基准、随机成员提取 5 次中位、峰值 RSS 与 `pakt bench kdf` 原始结果落盘见 `docs/bench-results/m1/s5-bench-20261222.json` 与 `s5-kdf-20261222.json`（数据摘要与实测值见 `CHANGELOG.md` / `docs/开发进度.md`）。

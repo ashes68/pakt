@@ -48,13 +48,26 @@ impl BrickSource for MemorySource<'_> {
 /// File-backed source using positional reads (`pread` / `seek_read`).
 pub struct FileSource {
     file: File,
+    len: u64,
 }
 
 impl FileSource {
     pub fn open(path: &Path) -> Result<Self, PaktError> {
         let file = File::open(path)
             .map_err(|_| source_err(ErrorCode::Truncated, "failed to open brick source"))?;
-        Ok(Self { file })
+        let len = file
+            .metadata()
+            .map_err(|_| source_err(ErrorCode::Truncated, "failed to stat brick source"))?
+            .len();
+        Ok(Self { file, len })
+    }
+
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 }
 

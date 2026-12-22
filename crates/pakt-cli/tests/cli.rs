@@ -1052,3 +1052,168 @@ fn cli_unix_rejects_nonportable_names_under_both_policies_and_symlinks() {
     assert!(stderr(&out).contains("E_PATH"), "{}", stderr(&out));
     assert!(!archive.exists());
 }
+
+#[test]
+fn cli_streaming_archive_over_old_memory_caps_roundtrips() {
+    let dir = TestDir::new("stream-large");
+    let input = dir.path().join("big.bin");
+    // Larger than both the removed M1-S2 32 MiB pack cap and the removed
+    // 64 MiB whole-archive CLI read cap.
+    let size = 65 * 1024 * 1024 + 123usize;
+    let data: Vec<u8> = (0..size)
+        .map(|i| ((i * 31 + i / 4096) & 0xff) as u8)
+        .collect();
+    fs::write(&input, &data).unwrap();
+    let archive = dir.path().join("big.pakt");
+    let archive_s = archive.to_str().unwrap();
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive_s,
+            "--plaintext",
+            input.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(fs::metadata(&archive).unwrap().len() > 64 * 1024 * 1024);
+
+    let out = run(&["inspect", archive_s], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("total_bricks: 10"),
+        "{}",
+        stdout(&out)
+    );
+
+    let out = run(&["verify", archive_s, "--plaintext"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains(&format!("file: big.bin ({size} bytes)")),
+        "{}",
+        stdout(&out)
+    );
+
+    let out_dir = dir.path().join("out-member");
+    let out = run(
+        &[
+            "extract",
+            archive_s,
+            "-C",
+            out_dir.to_str().unwrap(),
+            "big.bin",
+            "--plaintext",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(fs::read(out_dir.join("big.bin")).unwrap(), data);
+    assert_no_temp_files(&out_dir);
+    assert_no_temp_files(dir.path());
+}
+
+#[test]
+fn cli_extract_selected_member_isolation_and_member_errors() {
+    let dir = TestDir::new("members");
+    let tree = dir.path().join("tree");
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(tree.join("one.txt"), b"one payload").unwrap();
+    fs::write(tree.join("two.txt"), b"two payload").unwrap();
+    let archive = dir.path().join("members.pakt");
+    let archive_s = archive.to_str().unwrap();
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive_s,
+            "--plaintext",
+            tree.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let out_dir = dir.path().join("out-member");
+    let out = run(
+        &[
+            "extract",
+            archive_s,
+            "-C",
+            out_dir.to_str().unwrap(),
+            "tree/two.txt",
+            "--plaintext",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        fs::read(out_dir.join("tree").join("two.txt")).unwrap(),
+        b"two payload"
+    );
+    assert!(
+        fs::symlink_metadata(out_dir.join("tree").join("one.txt")).is_err(),
+        "unselected member must not be written"
+    );
+    assert_eq!(stdout(&out), "extracted tree/two.txt (11 bytes)\n");
+    assert_no_temp_files(&out_dir.join("tree"));
+
+    let missing_dir = dir.path().join("out-errors");
+    for members in [
+        vec!["tree/missing.txt"],
+        vec!["tree"],
+        vec!["tree/two.txt", "tree/two.txt"],
+    ] {
+        let mut args: Vec<&str> = vec!["extract", archive_s, "-C", missing_dir.to_str().unwrap()];
+        args.extend(members.iter().copied());
+        args.push("--plaintext");
+        let out = run(&args, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "members={members:?} stderr={}",
+            stderr(&out)
+        );
+        assert!(stderr(&out).contains("E_ARG"), "{}", stderr(&out));
+        assert!(
+            fs::symlink_metadata(&missing_dir).is_err(),
+            "member validation errors must happen before creating output dir"
+        );
+    }
+}
+
+#[test]
+fn cli_bench_kdf_json_contract_and_duplicate_tier() {
+    let out = run(
+        &["bench", "kdf", "--tier", "min", "--runs", "1", "--json"],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    for needle in [
+        "\"command\":\"bench kdf\"",
+        "\"runs\":1",
+        "\"tier\":\"min\"",
+        "\"m_kib\":65536",
+        "\"t\":2",
+        "\"p\":1",
+        "\"samples_ms\":[",
+        "\"median_ms\":",
+        "\"target_ms\":null",
+        "\"within_target\":true",
+    ] {
+        assert!(text.contains(needle), "missing {needle} in {text}");
+    }
+    let out = run(
+        &[
+            "bench", "kdf", "--tier", "min", "--tier", "desktop", "--tier", "min", "--runs", "1",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("duplicate --tier"),
+        "{}",
+        stderr(&out)
+    );
+}

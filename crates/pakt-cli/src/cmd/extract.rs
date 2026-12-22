@@ -1,16 +1,23 @@
-//! `pakt extract ARCHIVE -C DIR (--plaintext | -p PASS | --password-file F)`
+//! `pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F)`
+//!
+//! Without MEMBER arguments the archive is fully verified (including the
+//! Merkle root) before any output is written, then every entry is streamed to
+//! disk. With MEMBER arguments only directory/static/manifest/target-brick
+//! validation runs (M1-E10), and only the selected regular files are streamed.
 
-use crate::archive::{verify_and_open, VerifiedEntry};
 use crate::cmd::{resolve_secret, set_once};
 use crate::error::CliError;
-use crate::fsutil::{ns_to_system_time, read_archive_file, write_new_atomic_with_mtime};
+use crate::fsutil::{ns_to_system_time, write_new_atomic_stream};
+use crate::stream::{
+    open_archive_source, verify_archive_source_full, ArchiveReader, ManifestFileMeta,
+};
 use pakt_spec::error::{ErrorCode, PaktError};
 use pakt_spec::name_policy::{path_key, NAME_POLICY_LOOSE};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str =
-    "usage: pakt extract ARCHIVE -C DIR (--plaintext | -p PASS | --password-file F)";
+    "usage: pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F)";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut directory: Option<String> = None;
@@ -59,17 +66,49 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         }
         i += 1;
     }
-    if positionals.len() != 1 {
+    if positionals.is_empty() {
         return Err(CliError::arg(USAGE));
     }
     let directory = directory.ok_or_else(|| CliError::arg("missing -C/--directory"))?;
     let secret = resolve_secret(plaintext, password, password_file)?;
     let archive_path = Path::new(&positionals[0]);
-    let bytes = read_archive_file(archive_path)?;
-    let verified = verify_and_open(&bytes, secret.as_secret(), None)?;
+    let requested_members = &positionals[1..];
 
-    if verified.name_policy == NAME_POLICY_LOOSE && cfg!(windows) {
-        check_windows_loose_collisions(&verified.entries)?;
+    let source = open_archive_source(archive_path)?;
+    let file_len = source.len();
+    if requested_members.is_empty() {
+        // Full extraction keeps the M1-S2/S3 semantic: authenticate the whole
+        // archive (Merkle root included) before touching the destination.
+        verify_archive_source_full(&source, file_len, secret.as_secret(), None)?;
+    }
+    let reader = ArchiveReader::open(source, file_len, secret.as_secret())?;
+
+    let selected: Vec<usize> = if requested_members.is_empty() {
+        (0..reader.entries().len()).collect()
+    } else {
+        let mut indices = Vec::with_capacity(requested_members.len());
+        for member in requested_members {
+            let Some(index) = reader.find_file(member) else {
+                return Err(CliError::arg(format!(
+                    "member not found in archive: {member}"
+                )));
+            };
+            let entry = &reader.entries()[index];
+            if entry.kind != 1 {
+                return Err(CliError::arg(format!(
+                    "member is not a regular file: {member}"
+                )));
+            }
+            if indices.contains(&index) {
+                return Err(CliError::arg(format!("duplicate member: {member}")));
+            }
+            indices.push(index);
+        }
+        indices
+    };
+
+    if reader.name_policy() == NAME_POLICY_LOOSE && cfg!(windows) {
+        check_windows_loose_collisions(selected.iter().map(|&idx| &reader.entries()[idx]))?;
     }
 
     let dir_path = Path::new(&directory);
@@ -84,7 +123,8 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         fs::canonicalize(dir_path).map_err(|e| CliError::io("resolve output directory", e))?;
     let mut dir_mtimes: Vec<(PathBuf, i64, usize)> = Vec::new();
 
-    for entry in &verified.entries {
+    for &entry_index in &selected {
+        let entry = &reader.entries()[entry_index];
         let dest = join_archive_path(&root, &entry.path)?;
         match entry.kind {
             2 => {
@@ -109,13 +149,16 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     fs::create_dir_all(parent)
                         .map_err(|e| CliError::io("create extracted parent directory", e))?;
                 }
-                write_new_atomic_with_mtime(&dest, &entry.data, Some(entry.mtime_ns))?;
-                println!("extracted {} ({} bytes)", entry.path, entry.size);
+                let written = write_new_atomic_stream(&dest, Some(entry.mtime_ns), |file| {
+                    let written = reader.stream_file(entry_index, file)?;
+                    Ok(written)
+                })?;
+                println!("extracted {} ({} bytes)", entry.path, written);
             }
             _ => {
                 return Err(CliError::message(
                     1,
-                    format!("unexpected entry kind in verified archive: {}", entry.kind),
+                    format!("unexpected entry kind in archive: {}", entry.kind),
                 ));
             }
         }
@@ -134,7 +177,11 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-fn check_windows_loose_collisions(entries: &[VerifiedEntry]) -> Result<(), CliError> {
+fn check_windows_loose_collisions<'a, I>(entries: I) -> Result<(), CliError>
+where
+    I: IntoIterator<Item = &'a ManifestFileMeta>,
+{
+    let entries: Vec<&ManifestFileMeta> = entries.into_iter().collect();
     let keys: Vec<String> = entries.iter().map(|entry| path_key(&entry.path)).collect();
     for i in 0..entries.len() {
         for j in (i + 1)..entries.len() {

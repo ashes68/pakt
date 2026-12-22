@@ -14,6 +14,7 @@ pub mod fsutil;
 pub mod hexutil;
 pub mod layout;
 pub mod source;
+pub mod stream;
 
 #[cfg(test)]
 pub mod testutil;

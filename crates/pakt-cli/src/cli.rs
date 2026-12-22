@@ -5,11 +5,12 @@ use crate::error::CliError;
 
 pub const USAGE: &str = "\
 usage:
-  pakt pack    -o out.pakt (--plaintext | -p PASS | --password-file F) INPUT...
-  pakt extract ARCHIVE -C DIR (--plaintext | -p PASS | --password-file F)
+  pakt pack    -o out.pakt (--plaintext | -p PASS | --password-file F) [--loose-names] [--codec <store|zstd|xz>] INPUT...
+  pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F)
   pakt inspect ARCHIVE [--all-fields]
   pakt verify  ARCHIVE (--plaintext | -p PASS | --password-file F) [--expect-root HEX]
   pakt list    ARCHIVE (--plaintext | -p PASS | --password-file F)
+  pakt bench   kdf [--tier <min|android|desktop|paranoid>]... [--runs N] [--json]
   pakt --help | --version
 
 Password may also be supplied via PAKT_PASSWORD when no secret flag is given.";
@@ -33,6 +34,12 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         "inspect" => cmd::inspect::run(rest),
         "verify" => cmd::verify::run(rest),
         "list" => cmd::list::run(rest),
+        "bench" => match rest.first().map(String::as_str) {
+            Some("kdf") => cmd::bench::run(&rest[1..]),
+            _ => Err(CliError::arg(format!(
+                "bench requires a subcommand: kdf\n{USAGE}"
+            ))),
+        },
         other => Err(CliError::arg(format!("unknown command: {other}\n{USAGE}"))),
     }
 }

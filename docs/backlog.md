@@ -18,3 +18,5 @@
 | `zstd` C 绑定（`zstd-sys`）回归 | 勘误 E09 回退路径 | M1-S4 视 spike 结果 | 若 `structured-zstd` 不满足窗口/单帧字节级校验则回退，并补本机 C 工具链 |
 | XZ liblzma 绑定回退 | 勘误 E09 回退路径 | M1-S4 视 spike 结果 | 若 `lzma-rust2` 不满足单 Block/禁尾部填充/dict 读取则回退 |
 | 压缩级别/字典档位 CLI 开关（`--level`、`--xz-dict` 等） | M1-S0 范围收紧 | M1 之后按需 | M1 只保留默认参数与 `--codec` 三选一 |
+| 口令 KDF 档位标定（desktop 目标 500–1000 ms）与 `pack` 默认档切换 | M1-S5 `bench kdf`：本机 desktop 中位 240.602 ms 低于目标下限；CLI `pack` 仍用 M0 兼容 64 MiB/t2/p1 | 1.0 签核前决策 | 调整需同步规格/勘误、CLI 默认与回归证据；不得低于规范下限，M1-S5 未擅改 |
+| 清单 `content_hash` 构造型负向用例 | M1-S5 错误码覆盖表 v2 登记缺口 | M1-S6 或 1.0 前 | 解码器已实现内容哈希不符 `E_HASH_MISMATCH`，缺携带 `content_hash` 的清单负向测试；当前编码器不写该可选字段 |

@@ -1,27 +1,32 @@
 //! `pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F) INPUT...`
+//!
+//! M1-S5: metadata is walked first, then file bytes are streamed into a
+//! two-phase temporary output; the CLI no longer buffers a whole archive (or
+//! all input files) in memory and no longer enforces the M1-S2 32 MiB cap.
 
-use crate::archive::{
-    build_m1_archive_with_options, M1PackEntry, M1PackInput, M1PackOptions, Secret, M1_DIR_MODE,
-    M1_FILE_MODE, M1_MAX_INPUT_TOTAL,
-};
+use crate::archive::{M1PackOptions, Secret, M1_DIR_MODE, M1_FILE_MODE};
 use crate::cmd::{resolve_secret, set_once};
 use crate::codec::M1Codec;
 use crate::error::CliError;
-use crate::fsutil::{now_ns, random_bytes, system_time_to_ns, write_new_atomic};
+use crate::fsutil::{now_ns, random_bytes, system_time_to_ns, write_new_atomic_stream};
+use crate::stream::{M1StreamEntry, M1StreamMeta, M1StreamingArchive};
 use pakt_spec::error::{ErrorCode, PaktError};
 use pakt_spec::name_policy::{normalize_component_nfc, NAME_POLICY_LOOSE, NAME_POLICY_PORTABLE};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F) [--loose-names] [--codec <store|zstd|xz>] INPUT...\nnote: --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --codec defaults to store";
 const MAX_ARCHIVE_PATH_LEN: usize = 4096;
 const MAX_WALK_DEPTH: usize = 256;
+const STREAM_READ_BUF: usize = 1024 * 1024;
 
 struct OwnedEntry {
     path: String,
     kind: u8,
-    data: Vec<u8>,
+    source_path: Option<PathBuf>,
+    size: u64,
     mode: u16,
     mtime_ns: i64,
 }
@@ -105,16 +110,16 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     };
 
     let mut owned: Vec<OwnedEntry> = Vec::new();
-    let mut total_input = 0usize;
     for input in &positionals {
-        collect_input(Path::new(input), &mut owned, &mut total_input, name_policy)?;
+        collect_input(Path::new(input), &mut owned, name_policy)?;
     }
-    let entries: Vec<M1PackEntry<'_>> = owned
+    owned.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    let entries: Vec<M1StreamEntry> = owned
         .iter()
-        .map(|entry| M1PackEntry {
-            path: &entry.path,
+        .map(|entry| M1StreamEntry {
+            path: entry.path.clone(),
             kind: entry.kind,
-            data: &entry.data,
+            size: entry.size,
             mode: entry.mode,
             mtime_ns: entry.mtime_ns,
         })
@@ -132,24 +137,52 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         codec: codec.unwrap_or(M1Codec::Store),
         ..M1PackOptions::default()
     };
-    let archive = build_m1_archive_with_options(
-        &M1PackInput {
-            entries: &entries,
-            created_ns,
-            uuid,
-            salt,
-            dek: &dek,
-            secret: secret.as_secret(),
-        },
-        &options,
-    )?;
+    let entry_count = entries.len();
     let out_path = Path::new(&output);
-    write_new_atomic(out_path, &archive)?;
+    let summary = write_new_atomic_stream(out_path, None, |file| {
+        let mut streaming = M1StreamingArchive::new(
+            file,
+            &entries,
+            &options,
+            M1StreamMeta {
+                created_ns,
+                uuid,
+                salt,
+                dek: &dek,
+                secret: secret.as_secret(),
+            },
+        )?;
+        let mut buf = vec![0u8; STREAM_READ_BUF];
+        for (idx, entry) in owned.iter().enumerate() {
+            if entry.kind != 1 {
+                continue;
+            }
+            let source_path = entry
+                .source_path
+                .as_ref()
+                .ok_or_else(|| CliError::arg("internal error: file entry has no source path"))?;
+            let mut input =
+                fs::File::open(source_path).map_err(|e| CliError::io("open input file", e))?;
+            streaming.begin_file(idx)?;
+            loop {
+                let n = input
+                    .read(&mut buf)
+                    .map_err(|e| CliError::io("read input file", e))?;
+                if n == 0 {
+                    break;
+                }
+                streaming.push_file_chunk(&buf[..n])?;
+            }
+            streaming.end_file()?;
+        }
+        let (_file, summary) = streaming.finish()?;
+        Ok(summary)
+    })?;
     println!(
         "packed {} ({} entries, {} bytes)",
         out_path.display(),
-        entries.len(),
-        archive.len()
+        entry_count,
+        summary.archive_len
     );
     Ok(())
 }
@@ -173,7 +206,6 @@ fn archive_component(name: &str, name_policy: u8) -> String {
 fn collect_input(
     input: &Path,
     owned: &mut Vec<OwnedEntry>,
-    total_input: &mut usize,
     name_policy: u8,
 ) -> Result<(), CliError> {
     let meta = fs::symlink_metadata(input).map_err(|e| CliError::io("stat input", e))?;
@@ -189,9 +221,9 @@ fn collect_input(
     }
     let name = archive_component(raw_name, name_policy);
     if meta.is_file() {
-        collect_file(input, &meta, &name, owned, total_input)
+        collect_file(input, &meta, &name, owned)
     } else if meta.is_dir() {
-        collect_dir(input, &name, 1, owned, total_input, name_policy)
+        collect_dir(input, &name, 1, owned, name_policy)
     } else {
         Err(path_err("input path is not a regular file or directory"))
     }
@@ -202,7 +234,6 @@ fn collect_dir(
     archive_path: &str,
     depth: usize,
     owned: &mut Vec<OwnedEntry>,
-    total_input: &mut usize,
     name_policy: u8,
 ) -> Result<(), CliError> {
     if depth > MAX_WALK_DEPTH {
@@ -218,7 +249,8 @@ fn collect_dir(
     owned.push(OwnedEntry {
         path: archive_path.to_string(),
         kind: 2,
-        data: Vec::new(),
+        source_path: None,
+        size: 0,
         mode: M1_DIR_MODE,
         mtime_ns: metadata_ns(&meta),
     });
@@ -246,16 +278,9 @@ fn collect_dir(
             return Err(path_err("input tree must not contain symlinks"));
         }
         if child_meta.is_dir() {
-            collect_dir(
-                &child_path,
-                &child_archive,
-                depth + 1,
-                owned,
-                total_input,
-                name_policy,
-            )?;
+            collect_dir(&child_path, &child_archive, depth + 1, owned, name_policy)?;
         } else if child_meta.is_file() {
-            collect_file(&child_path, &child_meta, &child_archive, owned, total_input)?;
+            collect_file(&child_path, &child_meta, &child_archive, owned)?;
         } else {
             return Err(path_err("input tree contains a non-regular file"));
         }
@@ -268,37 +293,15 @@ fn collect_file(
     meta: &fs::Metadata,
     archive_path: &str,
     owned: &mut Vec<OwnedEntry>,
-    total_input: &mut usize,
 ) -> Result<(), CliError> {
     if archive_path.len() > MAX_ARCHIVE_PATH_LEN {
         return Err(path_err("archive path exceeds 4096 bytes"));
     }
-    let declared = usize::try_from(meta.len())
-        .map_err(|_| CliError::pakt(PaktError::new(ErrorCode::Quota, "input file is too large")))?;
-    let projected = total_input
-        .checked_add(declared)
-        .ok_or_else(|| CliError::pakt(PaktError::new(ErrorCode::Quota, "input size overflow")))?;
-    if projected > M1_MAX_INPUT_TOTAL {
-        return Err(CliError::pakt(PaktError::new(
-            ErrorCode::Quota,
-            "input exceeds M1-S2 32 MiB total limit",
-        )));
-    }
-    let data = fs::read(path).map_err(|e| CliError::io("read input file", e))?;
-    let updated = total_input
-        .checked_add(data.len())
-        .ok_or_else(|| CliError::pakt(PaktError::new(ErrorCode::Quota, "input size overflow")))?;
-    if updated > M1_MAX_INPUT_TOTAL {
-        return Err(CliError::pakt(PaktError::new(
-            ErrorCode::Quota,
-            "input exceeds M1-S2 32 MiB total limit",
-        )));
-    }
-    *total_input = updated;
     owned.push(OwnedEntry {
         path: archive_path.to_string(),
         kind: 1,
-        data,
+        source_path: Some(path.to_path_buf()),
+        size: meta.len(),
         mode: M1_FILE_MODE,
         mtime_ns: metadata_ns(meta),
     });

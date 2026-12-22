@@ -1,9 +1,8 @@
 //! `pakt inspect ARCHIVE [--all-fields]` (no key; unauthenticated field display, no writes).
 
-use crate::archive::inspect_archive;
 use crate::error::CliError;
-use crate::fsutil::read_archive_file;
 use crate::hexutil;
+use crate::stream::{inspect_archive_source, open_archive_source};
 use std::path::Path;
 
 const USAGE: &str = "usage: pakt inspect ARCHIVE [--all-fields]";
@@ -27,8 +26,8 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     if positionals.len() != 1 {
         return Err(CliError::arg(USAGE));
     }
-    let bytes = read_archive_file(Path::new(&positionals[0]))?;
-    let info = inspect_archive(&bytes)?;
+    let source = open_archive_source(Path::new(&positionals[0]))?;
+    let info = inspect_archive_source(&source, source.len())?;
     let sb = &info.superblock;
     if all_fields {
         println!("magic: PAKTARCH");

@@ -1,0 +1,1493 @@
+//! M1-S5 streaming archive I/O: bounded-memory pack, full verify and
+//! random-access single-file extraction.
+//!
+//! The byte format is unchanged. Streaming packing uses the same brick/frame
+//! rules as `build_m1_archive_with_options`; full verification validates every
+//! brick while retaining only per-brick frame spans; single-member extraction
+//! uses positional reads for the directory, manifest and target bricks only
+//! (M1-E10 in `docs/Pakt-M1-勘误-v0.1.md`).
+
+use crate::archive::{
+    build_m1_brick_plaintext, encode_m1_frame, padded_len, secret_material, InspectInfo,
+    M1PackOptions, Secret, M1_GENERATOR, M1_MAX_DECODER_MEM_KIB,
+};
+use crate::codec::M1Codec;
+use crate::layout::{
+    decode_single_frame_raw, parse_brick_frames, read_brick, read_manifest_bytes,
+    validate_generation_chain, validate_static_directory, FrameSpan, ParsedBrick,
+};
+use crate::source::{BrickSource, FileSource};
+use pakt_crypto::brick::{open_brick, seal_brick};
+use pakt_crypto::derive;
+use pakt_crypto::hash::{blake3_hash, sb_mac, KeyedHasher};
+use pakt_crypto::keyslot::{unwrap_slot, SlotSecret};
+use pakt_crypto::merkle::{leaf_hash, merkle_root};
+use pakt_spec::consts::{
+    SlotKind, BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, FORMAT_VERSION, KEYSLOT_FIXED_LEN,
+    MAX_BRICK_STORED, SUITE_ID_XCHACHA20_POLY1305, SUPERBLOCK_LEN, SUPERBLOCK_TAIL_LEN,
+};
+use pakt_spec::directory::DirectoryEntry;
+use pakt_spec::error::{ErrorCode, PaktError};
+use pakt_spec::keyslot::KeySlot;
+use pakt_spec::manifest::{decode_manifest, encode_manifest_min, Extent, FileEntry, Meta};
+use pakt_spec::name_policy::{validate_tree_paths, NAME_POLICY_PORTABLE};
+use pakt_spec::superblock::{
+    select_from_tail, Superblock, SB_FLAG_FEC, SB_FLAG_PLAINTEXT, SB_FLAG_SIGNED,
+};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use zeroize::Zeroizing;
+
+fn err(code: ErrorCode, context: &'static str) -> PaktError {
+    PaktError::new(code, context)
+}
+
+fn format_err(context: &'static str) -> PaktError {
+    err(ErrorCode::Format, context)
+}
+
+fn to_usize(value: u64, context: &'static str) -> Result<usize, PaktError> {
+    usize::try_from(value).map_err(|_| format_err(context))
+}
+
+/// Error type for streaming I/O that distinguishes protocol errors from
+/// underlying writer failures.
+#[derive(Debug)]
+pub enum StreamError {
+    Pakt(PaktError),
+    Io(std::io::Error),
+}
+
+impl From<PaktError> for StreamError {
+    fn from(value: PaktError) -> Self {
+        Self::Pakt(value)
+    }
+}
+
+impl From<std::io::Error> for StreamError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<StreamError> for crate::error::CliError {
+    fn from(value: StreamError) -> Self {
+        match value {
+            StreamError::Pakt(err) => crate::error::CliError::from(err),
+            StreamError::Io(err) => crate::error::CliError::io("archive I/O failed", err),
+        }
+    }
+}
+
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pakt(err) => write!(f, "{err}"),
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+// ---- Streaming pack ----
+
+/// Metadata-only entry for the streaming packer. Files are read in canonical
+/// path order via `begin_file` / `push_file_chunk` / `end_file`.
+#[derive(Debug, Clone)]
+pub struct M1StreamEntry {
+    pub path: String,
+    /// 1 = regular file, 2 = directory.
+    pub kind: u8,
+    pub size: u64,
+    pub mode: u16,
+    pub mtime_ns: i64,
+}
+
+pub struct M1StreamMeta<'a> {
+    pub created_ns: i64,
+    pub uuid: [u8; 16],
+    pub salt: [u8; 32],
+    pub dek: &'a [u8; 32],
+    pub secret: Secret<'a>,
+}
+
+#[derive(Debug, Clone)]
+pub struct M1StreamSummary {
+    pub archive_len: u64,
+    pub total_bricks: u64,
+    pub data_bricks: u64,
+    pub manifest_brick: u64,
+    pub manifest_brick_count: u32,
+    pub logical_input_bytes: u64,
+    pub merkle_root: [u8; 32],
+}
+
+/// Bounded-memory streaming archive writer. Only the current brick's encoded
+/// frames, the current file's pending frame buffer, brick directory entries
+/// and Merkle leaves are retained in memory.
+pub struct M1StreamingArchive<W: Write> {
+    writer: W,
+    options: M1PackOptions,
+    entries: Vec<M1StreamEntry>,
+    created_ns: i64,
+    archive_uuid: [u8; 16],
+    dek: Zeroizing<[u8; 32]>,
+    slot: Vec<u8>,
+    sb_flags: u32,
+    pad: usize,
+    max_raw: usize,
+    max_raw_u64: u64,
+    max_brick_plain: usize,
+    extents: Vec<Extent>,
+    current_frames: Vec<Vec<u8>>,
+    current_raw: u64,
+    current_plain: usize,
+    sealed_dir: Vec<DirectoryEntry>,
+    leaves: Vec<[u8; 32]>,
+    next_offset: u64,
+    active: Option<(usize, u64)>,
+    last_finished_entry: Option<usize>,
+    pending: Vec<u8>,
+    logical_input_bytes: u64,
+}
+
+impl<W: Write> M1StreamingArchive<W> {
+    pub fn new(
+        writer: W,
+        entries: &[M1StreamEntry],
+        options: &M1PackOptions,
+        meta: M1StreamMeta<'_>,
+    ) -> Result<Self, PaktError> {
+        if !pakt_spec::consts::PAD_UNITS.contains(&options.pad_unit) {
+            return Err(format_err("pad_unit is not an allowed power of two"));
+        }
+        if options.max_frame_raw == 0 || options.max_frame_raw > pakt_spec::consts::MAX_FRAME_RAW {
+            return Err(format_err("max_frame_raw out of range"));
+        }
+        if options.max_decoder_mem_kib == 0 || options.max_decoder_mem_kib > M1_MAX_DECODER_MEM_KIB
+        {
+            return Err(format_err("max_decoder_mem_kib out of builder range"));
+        }
+        if options.name_policy > NAME_POLICY_PORTABLE {
+            return Err(format_err("name_policy must be 0 or 1"));
+        }
+        let paths: Vec<&[u8]> = entries.iter().map(|entry| entry.path.as_bytes()).collect();
+        let kinds: Vec<u8> = entries.iter().map(|entry| entry.kind).collect();
+        validate_tree_paths(&paths, &kinds, options.name_policy)?;
+        for pair in entries.windows(2) {
+            if pair[0].path.as_bytes() >= pair[1].path.as_bytes() {
+                return Err(err(
+                    ErrorCode::Path,
+                    "streaming entries must be strictly sorted by path bytes",
+                ));
+            }
+        }
+        for entry in entries {
+            if entry.kind != 1 && entry.kind != 2 {
+                return Err(format_err("unsupported archive entry kind"));
+            }
+            if entry.kind == 2 && entry.size != 0 {
+                return Err(format_err("directory entry size must be zero"));
+            }
+        }
+        let pad = usize::try_from(options.pad_unit).map_err(|_| format_err("pad_unit overflow"))?;
+        let max_raw = usize::try_from(options.max_frame_raw)
+            .map_err(|_| format_err("max_frame_raw overflow"))?;
+        let max_brick_plain = usize::try_from(MAX_BRICK_STORED - 16)
+            .map_err(|_| format_err("brick size cap overflow"))?;
+        let zero_dek = Zeroizing::new([0u8; 32]);
+        let (dek_ref, sb_flags, slot) =
+            secret_material(meta.secret, meta.dek, &meta.salt, &zero_dek)?;
+        Ok(Self {
+            writer,
+            options: *options,
+            entries: entries.to_vec(),
+            created_ns: meta.created_ns,
+            archive_uuid: meta.uuid,
+            dek: Zeroizing::new(*dek_ref),
+            slot,
+            sb_flags,
+            pad,
+            max_raw,
+            max_raw_u64: u64::from(options.max_frame_raw),
+            max_brick_plain,
+            extents: Vec::new(),
+            current_frames: Vec::new(),
+            current_raw: 0,
+            current_plain: 0,
+            sealed_dir: Vec::new(),
+            leaves: Vec::new(),
+            next_offset: 0,
+            active: None,
+            last_finished_entry: None,
+            pending: Vec::new(),
+            logical_input_bytes: 0,
+        })
+    }
+
+    pub fn begin_file(&mut self, entry_index: usize) -> Result<(), StreamError> {
+        if self.active.is_some() {
+            return Err(format_err("previous file has not been ended").into());
+        }
+        let entry = self
+            .entries
+            .get(entry_index)
+            .ok_or_else(|| format_err("entry index out of range"))?;
+        if entry.kind != 1 {
+            return Err(format_err("cannot stream data for a directory entry").into());
+        }
+        if let Some(last) = self.last_finished_entry {
+            if entry_index <= last {
+                return Err(format_err("files must be streamed in canonical entry order").into());
+            }
+        }
+        self.pending.clear();
+        self.active = Some((entry_index, 0));
+        Ok(())
+    }
+
+    pub fn push_file_chunk(&mut self, chunk: &[u8]) -> Result<(), StreamError> {
+        let (entry_index, mut received) = self
+            .active
+            .ok_or_else(|| format_err("no active file for chunk"))?;
+        let entry = self
+            .entries
+            .get(entry_index)
+            .ok_or_else(|| format_err("active entry index out of range"))?;
+        let new_received = received
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| format_err("file size overflow"))?;
+        if new_received > entry.size {
+            return Err(format_err("file data exceeds declared entry size").into());
+        }
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            let space = self.max_raw - self.pending.len();
+            let take = space.min(rest.len());
+            let (head, tail) = rest.split_at(take);
+            self.pending.extend_from_slice(head);
+            rest = tail;
+            if self.pending.len() == self.max_raw {
+                let frame_raw = std::mem::take(&mut self.pending);
+                self.finalize_frame(entry_index, &frame_raw)?;
+            }
+        }
+        received = new_received;
+        let Some(active) = self.active.as_mut() else {
+            return Err(format_err("active file disappeared").into());
+        };
+        *active = (entry_index, received);
+        Ok(())
+    }
+
+    pub fn end_file(&mut self) -> Result<(), StreamError> {
+        let (entry_index, received) = self
+            .active
+            .ok_or_else(|| format_err("no active file to end"))?;
+        let declared_size = self
+            .entries
+            .get(entry_index)
+            .ok_or_else(|| format_err("active entry index out of range"))?
+            .size;
+        if !self.pending.is_empty() {
+            let frame_raw = std::mem::take(&mut self.pending);
+            self.finalize_frame(entry_index, &frame_raw)?;
+        }
+        if received != declared_size {
+            return Err(format_err("streamed file length differs from declared size").into());
+        }
+        self.active = None;
+        self.last_finished_entry = Some(entry_index);
+        self.logical_input_bytes = self
+            .logical_input_bytes
+            .checked_add(received)
+            .ok_or_else(|| format_err("logical input size overflow"))?;
+        Ok(())
+    }
+
+    fn finalize_frame(&mut self, entry_index: usize, raw: &[u8]) -> Result<(), StreamError> {
+        let chunk_len =
+            u64::try_from(raw.len()).map_err(|_| format_err("chunk length overflow"))?;
+        if chunk_len == 0 || chunk_len > self.max_raw_u64 {
+            return Err(format_err("frame raw length out of range").into());
+        }
+        let encoded_frame = encode_m1_frame(self.options.codec, raw, self.options.max_frame_raw)?;
+        let frame_plain = encoded_frame.len();
+        let candidate_raw = self
+            .current_raw
+            .checked_add(chunk_len)
+            .ok_or_else(|| format_err("brick raw length overflow"))?;
+        let candidate_plain = self
+            .current_plain
+            .checked_add(frame_plain)
+            .ok_or_else(|| format_err("brick plaintext size overflow"))?;
+        let candidate_padded = padded_len(candidate_plain, self.pad)?;
+        if (candidate_raw > self.max_raw_u64 || candidate_padded > self.max_brick_plain)
+            && !self.current_frames.is_empty()
+        {
+            self.flush_brick()?;
+        }
+        let candidate_raw = self
+            .current_raw
+            .checked_add(chunk_len)
+            .ok_or_else(|| format_err("brick raw length overflow"))?;
+        if candidate_raw > self.max_raw_u64 {
+            return Err(err(ErrorCode::Frame, "single frame exceeds max_frame_raw").into());
+        }
+        let candidate_plain = self
+            .current_plain
+            .checked_add(frame_plain)
+            .ok_or_else(|| format_err("brick plaintext size overflow"))?;
+        let candidate_padded = padded_len(candidate_plain, self.pad)?;
+        if candidate_padded > self.max_brick_plain {
+            return Err(err(ErrorCode::Quota, "brick plaintext exceeds MAX_BRICK_STORED").into());
+        }
+        let brick_index =
+            u64::try_from(self.sealed_dir.len()).map_err(|_| format_err("brick index overflow"))?;
+        let entry_index_u64 =
+            u64::try_from(entry_index).map_err(|_| format_err("entry index overflow"))?;
+        self.extents.push(Extent {
+            entry_index: entry_index_u64,
+            brick_index,
+            raw_offset: self.current_raw,
+            length: chunk_len,
+        });
+        self.current_frames.push(encoded_frame);
+        self.current_raw = candidate_raw;
+        self.current_plain = candidate_plain;
+        Ok(())
+    }
+
+    fn emit_brick(&mut self, frames: Vec<Vec<u8>>) -> Result<(), StreamError> {
+        let plaintext = build_m1_brick_plaintext(&frames, self.pad)?;
+        let index =
+            u64::try_from(self.sealed_dir.len()).map_err(|_| format_err("brick index overflow"))?;
+        let sealed = seal_brick(&self.dek, index, 0, &plaintext)?;
+        let mut header = [0u8; BRICK_HEADER_LEN];
+        if sealed.header.encode(&mut header)? != BRICK_HEADER_LEN {
+            return Err(format_err("brick header length mismatch").into());
+        }
+        let offset = self.next_offset;
+        self.writer.write_all(&header)?;
+        self.writer.write_all(&sealed.payload)?;
+        self.sealed_dir.push(DirectoryEntry {
+            brick_offset: offset,
+            stored_len: sealed.header.stored_len,
+            flags: sealed.header.flags,
+            reserved: sealed.header.reserved,
+        });
+        self.leaves
+            .push(leaf_hash(&sealed.header, &sealed.payload)?);
+        self.next_offset = offset
+            .checked_add(BRICK_HEADER_LEN as u64)
+            .and_then(|v| v.checked_add(sealed.payload.len() as u64))
+            .ok_or_else(|| format_err("brick offset overflow"))?;
+        Ok(())
+    }
+
+    fn flush_brick(&mut self) -> Result<(), StreamError> {
+        if self.current_frames.is_empty() {
+            return Ok(());
+        }
+        let frames = std::mem::take(&mut self.current_frames);
+        self.current_raw = 0;
+        self.current_plain = 0;
+        self.emit_brick(frames)
+    }
+
+    pub fn finish(mut self) -> Result<(W, M1StreamSummary), StreamError> {
+        if let Some((entry_index, _)) = self.active {
+            let _ = entry_index;
+            return Err(format_err("active file has not been ended").into());
+        }
+        self.flush_brick()?;
+        let data_bricks = self.sealed_dir.len() as u64;
+
+        let mut sums: Vec<u64> = vec![0u64; self.entries.len()];
+        for extent in &self.extents {
+            let idx = to_usize(extent.entry_index, "extent entry_index overflow")?;
+            let slot = sums
+                .get_mut(idx)
+                .ok_or_else(|| format_err("extent entry_index out of range"))?;
+            *slot = slot
+                .checked_add(extent.length)
+                .ok_or_else(|| format_err("file extent sum overflow"))?;
+        }
+        let mut file_entries: Vec<FileEntry<'_>> = Vec::with_capacity(self.entries.len());
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.kind == 1 {
+                if sums[idx] != entry.size {
+                    return Err(format_err("file extents length sum does not equal size").into());
+                }
+            } else if sums[idx] != 0 {
+                return Err(format_err("directory entry must have zero extents").into());
+            }
+            file_entries.push(FileEntry {
+                kind: entry.kind,
+                path: &entry.path,
+                mode: entry.mode,
+                mtime_ns: entry.mtime_ns,
+                size: entry.size,
+                flags: 0,
+                content_hash: None,
+            });
+        }
+        let meta = Meta {
+            archive_uuid: self.archive_uuid,
+            created_ns: self.created_ns,
+            generator: M1_GENERATOR,
+            tier_id: u16::from(self.options.codec.tier_id()),
+            pad_unit: self.options.pad_unit,
+            max_decoder_mem_kib: self.options.max_decoder_mem_kib,
+            cover_ratio_bp: 0,
+            dedupe_id: 0,
+            name_policy: self.options.name_policy,
+        };
+        let path_total: usize = self
+            .entries
+            .iter()
+            .try_fold(0usize, |acc, entry| acc.checked_add(entry.path.len()))
+            .ok_or_else(|| err(ErrorCode::Quota, "manifest path total overflow"))?;
+        let cap = 2048usize
+            .saturating_add(path_total)
+            .saturating_add(self.entries.len().saturating_mul(64))
+            .saturating_add(self.extents.len().saturating_mul(48));
+        let mut manifest = vec![0u8; cap];
+        let written = encode_manifest_min(&meta, &file_entries, &self.extents, &mut manifest)?;
+        manifest.truncate(written);
+
+        let manifest_brick = data_bricks;
+        let mut manifest_brick_count = 0u32;
+        for chunk in manifest.chunks(self.max_raw) {
+            let frame = encode_m1_frame(M1Codec::Store, chunk, self.options.max_frame_raw)?;
+            self.emit_brick(vec![frame])?;
+            manifest_brick_count = manifest_brick_count
+                .checked_add(1)
+                .ok_or_else(|| err(ErrorCode::Quota, "manifest brick count overflow"))?;
+        }
+        if manifest_brick_count == 0 {
+            return Err(format_err("manifest must not be empty").into());
+        }
+
+        let total_bricks = self.sealed_dir.len() as u64;
+        let brick_dir_offset = self.next_offset;
+        let mut brick_dir = vec![0u8; self.sealed_dir.len() * BRICK_DIR_ENTRY_LEN];
+        for (i, entry) in self.sealed_dir.iter().enumerate() {
+            let chunk = brick_dir
+                .get_mut(i * BRICK_DIR_ENTRY_LEN..(i + 1) * BRICK_DIR_ENTRY_LEN)
+                .ok_or_else(|| format_err("directory buffer too small"))?;
+            if entry.encode(chunk)? != BRICK_DIR_ENTRY_LEN {
+                return Err(format_err("directory entry length mismatch").into());
+            }
+        }
+        let key_slots_offset = brick_dir_offset
+            .checked_add(brick_dir.len() as u64)
+            .ok_or_else(|| format_err("key slots offset overflow"))?;
+        let superblock_offset = key_slots_offset
+            .checked_add(self.slot.len() as u64)
+            .ok_or_else(|| format_err("superblock offset overflow"))?;
+        let mirror_offset = superblock_offset
+            .checked_add(SUPERBLOCK_LEN as u64)
+            .ok_or_else(|| format_err("mirror offset overflow"))?;
+        let file_len = mirror_offset
+            .checked_add(SUPERBLOCK_LEN as u64)
+            .ok_or_else(|| format_err("archive length overflow"))?;
+        let merkle = merkle_root(&self.leaves)?;
+        let brick_dir_hash = blake3_hash(&brick_dir);
+        let key_slots_hash = blake3_hash(&self.slot);
+        let sb_base = Superblock {
+            format_version: FORMAT_VERSION,
+            suite_id: SUITE_ID_XCHACHA20_POLY1305,
+            flags: self.sb_flags,
+            total_bricks,
+            manifest_brick,
+            manifest_brick_count,
+            pad_unit: self.options.pad_unit,
+            prev_superblock: 0,
+            generation: 1,
+            merkle_root: merkle,
+            brick_dir_offset,
+            key_slots_offset,
+            key_slot_count: 1,
+            max_decoder_mem_kib: self.options.max_decoder_mem_kib,
+            max_frame_raw: self.options.max_frame_raw,
+            fec_table_offset: 0,
+            fec_table_len: 0,
+            signature_offset: 0,
+            signature_len: 0,
+            sb_crc32c: 0,
+            brick_dir_hash,
+            fec_table_hash: [0u8; 32],
+            key_slots_hash,
+            sb_mac: [0u8; 32],
+        };
+        let base_bytes = sb_base.to_bytes()?;
+        let mac = sb_mac(&self.dek, &base_bytes[..240])?;
+        let mut sb = sb_base;
+        sb.sb_mac = mac;
+        let sb_bytes = sb.to_bytes()?;
+        sb.validate_offsets(file_len, self.slot.len() as u64)?;
+        self.writer.write_all(&brick_dir).map_err(StreamError::Io)?;
+        self.writer.write_all(&self.slot).map_err(StreamError::Io)?;
+        self.writer.write_all(&sb_bytes).map_err(StreamError::Io)?;
+        self.writer.write_all(&sb_bytes).map_err(StreamError::Io)?;
+        self.writer.flush().map_err(StreamError::Io)?;
+        Ok((
+            self.writer,
+            M1StreamSummary {
+                archive_len: file_len,
+                total_bricks,
+                data_bricks,
+                manifest_brick,
+                manifest_brick_count,
+                logical_input_bytes: self.logical_input_bytes,
+                merkle_root: merkle,
+            },
+        ))
+    }
+}
+
+// ---- Shared unlock helper for positional reads ----
+
+struct UnlockedArchive {
+    sb: Superblock,
+    used_mirror: bool,
+    dek: Zeroizing<[u8; 32]>,
+    directory: Vec<DirectoryEntry>,
+}
+
+fn unlock_source<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+) -> Result<UnlockedArchive, PaktError> {
+    if file_len < SUPERBLOCK_TAIL_LEN as u64 {
+        return Err(err(
+            ErrorCode::Truncated,
+            "archive shorter than trailing superblock pair",
+        ));
+    }
+    let mut tail = [0u8; SUPERBLOCK_TAIL_LEN];
+    source.read_at(file_len - SUPERBLOCK_TAIL_LEN as u64, &mut tail)?;
+    let selected = select_from_tail(&tail)?;
+    let sb = selected.superblock;
+    let used_mirror = selected.used_mirror;
+    if sb.max_decoder_mem_kib > M1_MAX_DECODER_MEM_KIB {
+        return Err(err(
+            ErrorCode::LocalBudget,
+            "archive max_decoder_mem_kib exceeds local budget",
+        ));
+    }
+    let sb_bytes = if used_mirror {
+        &tail[SUPERBLOCK_LEN..SUPERBLOCK_TAIL_LEN]
+    } else {
+        &tail[..SUPERBLOCK_LEN]
+    };
+    if sb.flags & (SB_FLAG_SIGNED | SB_FLAG_FEC) != 0 {
+        return Err(err(
+            ErrorCode::SuiteUnsupported,
+            "signed/FEC archives are not supported by the M1 CLI",
+        ));
+    }
+    validate_generation_chain(source, &sb)?;
+    let superblock_offset = file_len - SUPERBLOCK_TAIL_LEN as u64;
+    if sb.key_slots_offset > superblock_offset {
+        return Err(format_err("key slots offset points past superblock"));
+    }
+    let slot_region_len_u64 = superblock_offset - sb.key_slots_offset;
+    sb.validate_offsets(file_len, slot_region_len_u64)?;
+    if sb.key_slot_count != 1 {
+        return Err(format_err("CLI requires exactly one key slot"));
+    }
+    let slot_region_len = to_usize(slot_region_len_u64, "key slot region overflow")?;
+    let mut slot_region = vec![0u8; slot_region_len];
+    source.read_at(sb.key_slots_offset, &mut slot_region)?;
+    if slot_region.len() < KEYSLOT_FIXED_LEN {
+        return Err(err(ErrorCode::Truncated, "key slot region truncated"));
+    }
+    let (slot, slot_used) = KeySlot::decode(&slot_region)?;
+    if slot_used != slot_region.len() {
+        return Err(format_err("key slot region has trailing bytes"));
+    }
+    let dek: Zeroizing<[u8; 32]> = match (secret, slot.slot_kind) {
+        (Secret::Plaintext, SlotKind::Plain) => {
+            Zeroizing::new(unwrap_slot(&slot, SlotSecret::Plain)?)
+        }
+        (Secret::Password(pw), SlotKind::Password) => {
+            if pw.is_empty() {
+                return Err(err(ErrorCode::Arg, "password must not be empty"));
+            }
+            Zeroizing::new(unwrap_slot(&slot, SlotSecret::Password(pw))?)
+        }
+        _ => {
+            return Err(err(
+                ErrorCode::UnlockFailed,
+                "key slot kind does not match supplied secret",
+            ));
+        }
+    };
+    let computed_mac = sb_mac(&dek, &sb_bytes[..240])?;
+    if computed_mac != sb.sb_mac {
+        return Err(err(ErrorCode::SbMac, "superblock sb_mac mismatch"));
+    }
+    let dir_len_u64 = sb
+        .total_bricks
+        .checked_mul(BRICK_DIR_ENTRY_LEN as u64)
+        .ok_or_else(|| format_err("directory length overflow"))?;
+    let dir_end_u64 = sb
+        .brick_dir_offset
+        .checked_add(dir_len_u64)
+        .ok_or_else(|| format_err("directory end overflow"))?;
+    if dir_end_u64 != sb.key_slots_offset {
+        return Err(format_err("brick directory does not abut key slot region"));
+    }
+    let dir_len = to_usize(dir_len_u64, "directory length overflow")?;
+    let mut brick_dir = vec![0u8; dir_len];
+    source.read_at(sb.brick_dir_offset, &mut brick_dir)?;
+    if blake3_hash(&brick_dir) != sb.brick_dir_hash {
+        return Err(err(
+            ErrorCode::HashMismatch,
+            "brick directory hash mismatch",
+        ));
+    }
+    if sb.fec_table_hash != [0u8; 32] {
+        return Err(err(
+            ErrorCode::HashMismatch,
+            "fec table hash must be zero in M1",
+        ));
+    }
+    if blake3_hash(&slot_region) != sb.key_slots_hash {
+        return Err(err(
+            ErrorCode::HashMismatch,
+            "key slot region hash mismatch",
+        ));
+    }
+    let plain_flag = sb.flags & SB_FLAG_PLAINTEXT != 0;
+    if plain_flag != (slot.slot_kind == SlotKind::Plain) {
+        return Err(format_err("plaintext flag and key slot kind disagree"));
+    }
+    let directory = validate_static_directory(&sb, file_len, &brick_dir)?;
+    Ok(UnlockedArchive {
+        sb,
+        used_mirror,
+        dek,
+        directory,
+    })
+}
+
+// ---- Owned manifest view ----
+
+#[derive(Debug, Clone)]
+pub struct ManifestFileMeta {
+    pub kind: u8,
+    pub path: String,
+    pub mode: u16,
+    pub mtime_ns: i64,
+    pub size: u64,
+    pub content_hash: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OwnedManifest {
+    pub name_policy: u8,
+    pub files: Vec<ManifestFileMeta>,
+    pub extents: Vec<Extent>,
+    pub extents_by_file: Vec<Vec<Extent>>,
+}
+
+fn parse_owned_manifest(manifest_raw: &[u8], sb: &Superblock) -> Result<OwnedManifest, PaktError> {
+    let view = decode_manifest(manifest_raw)?;
+    if view.meta.pad_unit != sb.pad_unit || view.meta.max_decoder_mem_kib != sb.max_decoder_mem_kib
+    {
+        return Err(format_err("manifest META fields disagree with superblock"));
+    }
+    if view.meta.name_policy > NAME_POLICY_PORTABLE {
+        return Err(format_err("name_policy must be 0 or 1"));
+    }
+    let mut files: Vec<ManifestFileMeta> = Vec::new();
+    for item in view.files.iter() {
+        let file = item?;
+        if file.kind != 1 && file.kind != 2 {
+            return Err(format_err("unsupported file entry kind"));
+        }
+        if file.kind == 2 && file.size != 0 {
+            return Err(format_err("directory entry size must be zero"));
+        }
+        if file.kind == 2 && file.content_hash.is_some() {
+            return Err(format_err("directory entry must not carry a content hash"));
+        }
+        files.push(ManifestFileMeta {
+            kind: file.kind,
+            path: file.path.to_owned(),
+            mode: file.mode,
+            mtime_ns: file.mtime_ns,
+            size: file.size,
+            content_hash: file.content_hash.copied(),
+        });
+    }
+    let paths: Vec<&[u8]> = files.iter().map(|entry| entry.path.as_bytes()).collect();
+    let kinds: Vec<u8> = files.iter().map(|entry| entry.kind).collect();
+    validate_tree_paths(&paths, &kinds, view.meta.name_policy)?;
+
+    let manifest_end = sb
+        .manifest_brick
+        .checked_add(u64::from(sb.manifest_brick_count))
+        .ok_or_else(|| format_err("manifest brick range overflow"))?;
+    let mut extents_by_file: Vec<Vec<Extent>> = vec![Vec::new(); files.len()];
+    let mut extents: Vec<Extent> = Vec::new();
+    let mut ranges: Vec<(u64, u64, u64)> = Vec::new();
+    for item in view.extents.iter() {
+        let extent = item?;
+        if extent.length == 0 {
+            return Err(format_err("extent length must be non-zero"));
+        }
+        let entry_index = to_usize(extent.entry_index, "extent entry_index overflow")?;
+        if entry_index >= files.len() {
+            return Err(format_err("extent entry_index out of range"));
+        }
+        if extent.brick_index >= sb.total_bricks
+            || (extent.brick_index >= sb.manifest_brick && extent.brick_index < manifest_end)
+        {
+            return Err(format_err(
+                "extent must not reference a manifest or out-of-range brick",
+            ));
+        }
+        let end = extent
+            .raw_offset
+            .checked_add(extent.length)
+            .ok_or_else(|| format_err("extent range overflow"))?;
+        extents_by_file[entry_index].push(extent);
+        ranges.push((extent.brick_index, extent.raw_offset, end));
+        extents.push(extent);
+    }
+    ranges.sort_unstable_by_key(|&(brick, start, _)| (brick, start));
+    for pair in ranges.windows(2) {
+        if pair[0].0 == pair[1].0 && pair[1].1 < pair[0].2 {
+            return Err(format_err("extents overlap within a brick"));
+        }
+    }
+    for (entry_index, file) in files.iter().enumerate() {
+        let file_extents = &extents_by_file[entry_index];
+        if file.kind == 2 {
+            if !file_extents.is_empty() {
+                return Err(format_err("directory entry must have zero extents"));
+            }
+            continue;
+        }
+        let mut sum = 0u64;
+        for extent in file_extents {
+            sum = sum
+                .checked_add(extent.length)
+                .ok_or_else(|| format_err("file extent length overflow"))?;
+        }
+        if sum != file.size {
+            return Err(format_err("file extents length sum does not equal size"));
+        }
+        if file.size == 0 && !file_extents.is_empty() {
+            return Err(format_err("zero-byte file must have zero extents"));
+        }
+    }
+    Ok(OwnedManifest {
+        name_policy: view.meta.name_policy,
+        files,
+        extents,
+        extents_by_file,
+    })
+}
+
+// ---- Streaming full verification ----
+
+#[derive(Debug, Clone)]
+pub struct VerifiedSummaryEntry {
+    pub path: String,
+    pub kind: u8,
+    pub size: u64,
+    pub mode: u16,
+    pub mtime_ns: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedSummary {
+    pub entries: Vec<VerifiedSummaryEntry>,
+    pub name_policy: u8,
+    pub merkle_root: [u8; 32],
+    pub used_mirror: bool,
+    pub superblock: Superblock,
+}
+
+struct BrickShape {
+    logical_len: u64,
+    frames: Vec<FrameSpan>,
+}
+
+/// Verify all bricks, manifest, extents and the Merkle root through positional
+/// reads without retaining extracted file data.
+pub fn verify_archive_source_full<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+    expect_root: Option<[u8; 32]>,
+) -> Result<VerifiedSummary, PaktError> {
+    let unlocked = unlock_source(source, file_len, secret)?;
+    let sb = unlocked.sb;
+    let dek = unlocked.dek;
+    let manifest_raw = read_manifest_bytes(source, &sb, &dek)?;
+    let manifest = parse_owned_manifest(&manifest_raw, &sb)?;
+
+    let brick_count = to_usize(sb.total_bricks, "total_bricks overflow")?;
+    let pad_unit = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
+    let manifest_end = sb
+        .manifest_brick
+        .checked_add(u64::from(sb.manifest_brick_count))
+        .ok_or_else(|| format_err("manifest brick range overflow"))?;
+    let mut shapes: Vec<BrickShape> = Vec::with_capacity(brick_count);
+    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(brick_count);
+    for i in 0..sb.total_bricks {
+        let (handle, payload) = read_brick(source, &sb, i)?;
+        leaves.push(leaf_hash(&handle.header, &payload)?);
+        let opened = open_brick(&dek, &handle.header, &payload)?;
+        let expected_len = handle
+            .header
+            .stored_len
+            .checked_sub(16)
+            .ok_or_else(|| format_err("brick stored_len underflow"))?;
+        if opened.len() != to_usize(u64::from(expected_len), "brick plaintext overflow")?
+            || opened.len() % pad_unit != 0
+        {
+            return Err(err(ErrorCode::RawLen, "brick plaintext length mismatch"));
+        }
+        let is_manifest = i >= sb.manifest_brick && i < manifest_end;
+        if is_manifest {
+            let raw = decode_single_frame_raw(&opened, &sb)?;
+            let len = u64::try_from(raw.len())
+                .map_err(|_| format_err("manifest frame length overflow"))?;
+            shapes.push(BrickShape {
+                logical_len: len,
+                frames: vec![FrameSpan {
+                    raw_start: 0,
+                    raw_len: len,
+                }],
+            });
+        } else {
+            let parsed = parse_brick_frames(&opened, &sb)?;
+            shapes.push(BrickShape {
+                logical_len: parsed.logical.len() as u64,
+                frames: parsed.frames,
+            });
+        }
+    }
+    let root = merkle_root(&leaves)?;
+    if root != sb.merkle_root {
+        return Err(err(ErrorCode::Merkle, "Merkle root mismatch"));
+    }
+
+    for extent in &manifest.extents {
+        let brick_index = to_usize(extent.brick_index, "extent brick index overflow")?;
+        let shape = shapes
+            .get(brick_index)
+            .ok_or_else(|| format_err("extent defines a missing brick"))?;
+        let end = extent
+            .raw_offset
+            .checked_add(extent.length)
+            .ok_or_else(|| format_err("extent range overflow"))?;
+        if end > shape.logical_len {
+            return Err(format_err("extent exceeds brick logical byte stream"));
+        }
+        let inside_one_frame = shape.frames.iter().any(|frame| {
+            let Some(frame_end) = frame.raw_start.checked_add(frame.raw_len) else {
+                return false;
+            };
+            extent.raw_offset >= frame.raw_start
+                && extent.raw_offset < frame_end
+                && end <= frame_end
+        });
+        if !inside_one_frame {
+            return Err(format_err("extent must lie entirely within one frame"));
+        }
+    }
+    let mut ranges: Vec<(u64, u64, u64)> = manifest
+        .extents
+        .iter()
+        .map(|extent| {
+            (
+                extent.brick_index,
+                extent.raw_offset,
+                extent.raw_offset + extent.length,
+            )
+        })
+        .collect();
+    ranges.sort_unstable_by_key(|&(brick, start, _)| (brick, start));
+    for pair in ranges.windows(2) {
+        if pair[0].0 == pair[1].0 && pair[1].1 < pair[0].2 {
+            return Err(format_err("extents overlap within a brick"));
+        }
+    }
+
+    let any_hash = manifest
+        .files
+        .iter()
+        .any(|file| file.kind == 1 && file.content_hash.is_some());
+    if any_hash {
+        let mut key = derive::file_hash_key(&dek)?;
+        for (entry_index, file) in manifest.files.iter().enumerate() {
+            let Some(expected_hash) = file.content_hash else {
+                continue;
+            };
+            let mut hasher = KeyedHasher::new(&key);
+            let mut cache = None;
+            visit_extents(
+                source,
+                &sb,
+                &dek,
+                &manifest.extents_by_file[entry_index],
+                &mut cache,
+                |bytes| {
+                    hasher.update(bytes);
+                    Ok(())
+                },
+            )?;
+            if hasher.finalize() != expected_hash {
+                zeroize::Zeroize::zeroize(&mut key);
+                return Err(err(ErrorCode::HashMismatch, "file content hash mismatch"));
+            }
+        }
+        zeroize::Zeroize::zeroize(&mut key);
+    }
+
+    if let Some(expected) = expect_root {
+        if expected != root {
+            return Err(err(
+                ErrorCode::Merkle,
+                "Merkle root does not match --expect-root",
+            ));
+        }
+    }
+    let entries = manifest
+        .files
+        .into_iter()
+        .map(|file| VerifiedSummaryEntry {
+            path: file.path,
+            kind: file.kind,
+            size: file.size,
+            mode: file.mode,
+            mtime_ns: file.mtime_ns,
+        })
+        .collect();
+    Ok(VerifiedSummary {
+        entries,
+        name_policy: manifest.name_policy,
+        merkle_root: root,
+        used_mirror: unlocked.used_mirror,
+        superblock: sb,
+    })
+}
+
+/// Open a CLI archive path with the historical metadata checks: missing or
+/// non-regular paths map to CLI I/O/argument errors rather than protocol codes.
+pub fn open_archive_source(path: &Path) -> Result<FileSource, crate::error::CliError> {
+    let meta =
+        fs::metadata(path).map_err(|e| crate::error::CliError::io("read archive metadata", e))?;
+    if !meta.is_file() {
+        return Err(crate::error::CliError::arg(
+            "archive path is not a regular file",
+        ));
+    }
+    FileSource::open(path).map_err(|err| {
+        crate::error::CliError::io("open archive", std::io::Error::other(err.to_string()))
+    })
+}
+
+// ---- Positional random-access reader ----
+
+/// Random-access reader that loads only superblock, key slot, directory and
+/// manifest bricks up front. `stream_file` reads only the data bricks covering
+/// the selected file.
+pub struct ArchiveReader<S: BrickSource> {
+    source: S,
+    sb: Superblock,
+    used_mirror: bool,
+    dek: Zeroizing<[u8; 32]>,
+    directory: Vec<DirectoryEntry>,
+    manifest: OwnedManifest,
+}
+
+impl<S: BrickSource> ArchiveReader<S> {
+    pub fn open(source: S, file_len: u64, secret: Secret<'_>) -> Result<Self, PaktError> {
+        let unlocked = unlock_source(&source, file_len, secret)?;
+        let manifest_raw = read_manifest_bytes(&source, &unlocked.sb, &unlocked.dek)?;
+        let manifest = parse_owned_manifest(&manifest_raw, &unlocked.sb)?;
+        Ok(Self {
+            source,
+            sb: unlocked.sb,
+            used_mirror: unlocked.used_mirror,
+            dek: unlocked.dek,
+            directory: unlocked.directory,
+            manifest,
+        })
+    }
+
+    pub fn entries(&self) -> &[ManifestFileMeta] {
+        &self.manifest.files
+    }
+
+    pub const fn name_policy(&self) -> u8 {
+        self.manifest.name_policy
+    }
+
+    pub const fn superblock(&self) -> &Superblock {
+        &self.sb
+    }
+
+    pub const fn used_mirror(&self) -> bool {
+        self.used_mirror
+    }
+
+    pub fn find_file(&self, path: &str) -> Option<usize> {
+        self.manifest
+            .files
+            .binary_search_by(|entry| entry.path.as_bytes().cmp(path.as_bytes()))
+            .ok()
+    }
+
+    pub fn stream_file<W: Write + ?Sized>(
+        &self,
+        entry_index: usize,
+        out: &mut W,
+    ) -> Result<u64, StreamError> {
+        let file = self
+            .manifest
+            .files
+            .get(entry_index)
+            .ok_or_else(|| format_err("file entry index out of range"))?;
+        if file.kind != 1 {
+            return Err(format_err("selected member is not a regular file").into());
+        }
+        let _ = &self.directory;
+        let mut hasher = match file.content_hash {
+            Some(_) => {
+                let mut key = derive::file_hash_key(&self.dek)?;
+                let hasher = KeyedHasher::new(&key);
+                zeroize::Zeroize::zeroize(&mut key);
+                Some(hasher)
+            }
+            None => None,
+        };
+        let mut written = 0u64;
+        let mut cache: Option<(u64, ParsedBrick)> = None;
+        visit_extents(
+            &self.source,
+            &self.sb,
+            &self.dek,
+            &self.manifest.extents_by_file[entry_index],
+            &mut cache,
+            |bytes| {
+                if let Some(hasher) = hasher.as_mut() {
+                    hasher.update(bytes);
+                }
+                out.write_all(bytes).map_err(StreamError::Io)?;
+                written = written
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(|| format_err("streamed file size overflow"))?;
+                Ok::<(), StreamError>(())
+            },
+        )?;
+        if written != file.size {
+            return Err(format_err("assembled file size mismatch").into());
+        }
+        if let Some(expected) = file.content_hash {
+            let hasher = hasher.ok_or_else(|| format_err("file hash key missing"))?;
+            if hasher.finalize() != expected {
+                return Err(err(ErrorCode::HashMismatch, "file content hash mismatch").into());
+            }
+        }
+        Ok(written)
+    }
+}
+
+fn visit_extents<S: BrickSource + ?Sized, F, E>(
+    source: &S,
+    sb: &Superblock,
+    dek: &[u8; 32],
+    extents: &[Extent],
+    cache: &mut Option<(u64, ParsedBrick)>,
+    mut visit: F,
+) -> Result<(), E>
+where
+    E: From<PaktError>,
+    F: FnMut(&[u8]) -> Result<(), E>,
+{
+    for extent in extents {
+        let need_load = match cache {
+            Some((index, _)) => *index != extent.brick_index,
+            None => true,
+        };
+        if need_load {
+            let (handle, payload) = read_brick(source, sb, extent.brick_index)?;
+            let opened = open_brick(dek, &handle.header, &payload)?;
+            let expected_len = handle
+                .header
+                .stored_len
+                .checked_sub(16)
+                .ok_or_else(|| format_err("brick stored_len underflow"))?;
+            let pad = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
+            if opened.len() != to_usize(u64::from(expected_len), "brick plaintext overflow")?
+                || opened.len() % pad != 0
+            {
+                return Err(err(ErrorCode::RawLen, "brick plaintext length mismatch").into());
+            }
+            let parsed = parse_brick_frames(&opened, sb)?;
+            *cache = Some((extent.brick_index, parsed));
+        }
+        let (_, parsed) = cache
+            .as_ref()
+            .ok_or_else(|| format_err("brick cache missing"))?;
+        let end = extent
+            .raw_offset
+            .checked_add(extent.length)
+            .ok_or_else(|| format_err("extent range overflow"))?;
+        let logical_len = parsed.logical.len() as u64;
+        if end > logical_len {
+            return Err(format_err("extent exceeds brick logical byte stream").into());
+        }
+        let inside_one_frame = parsed.frames.iter().any(|frame| {
+            let Some(frame_end) = frame.raw_start.checked_add(frame.raw_len) else {
+                return false;
+            };
+            extent.raw_offset >= frame.raw_start
+                && extent.raw_offset < frame_end
+                && end <= frame_end
+        });
+        if !inside_one_frame {
+            return Err(format_err("extent must lie entirely within one frame").into());
+        }
+        let start = to_usize(extent.raw_offset, "extent raw_offset overflow")?;
+        let end = to_usize(end, "extent end overflow")?;
+        let slice = parsed
+            .logical
+            .get(start..end)
+            .ok_or_else(|| format_err("extent slice out of range"))?;
+        visit(slice)?;
+    }
+    Ok(())
+}
+
+/// Positional inspect for arbitrarily large archives (reads only last 1024 B).
+pub fn inspect_archive_source<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+) -> Result<InspectInfo, PaktError> {
+    if file_len < SUPERBLOCK_TAIL_LEN as u64 {
+        return Err(err(
+            ErrorCode::Truncated,
+            "archive shorter than trailing superblock pair",
+        ));
+    }
+    let mut tail = [0u8; SUPERBLOCK_TAIL_LEN];
+    source.read_at(file_len - SUPERBLOCK_TAIL_LEN as u64, &mut tail)?;
+    let selected = select_from_tail(&tail)?;
+    let file_len_usize = to_usize(file_len, "archive length overflow for inspect")?;
+    Ok(InspectInfo {
+        file_len: file_len_usize,
+        superblock_offset: to_usize(
+            file_len - SUPERBLOCK_TAIL_LEN as u64,
+            "superblock offset overflow",
+        )?,
+        mirror_offset: to_usize(file_len - SUPERBLOCK_LEN as u64, "mirror offset overflow")?,
+        used_mirror: selected.used_mirror,
+        superblock: selected.superblock,
+    })
+}
+
+/// Convenience: open a file path for random access.
+pub fn open_archive_path(
+    path: &Path,
+    secret: Secret<'_>,
+) -> Result<ArchiveReader<FileSource>, PaktError> {
+    let source = FileSource::open(path)?;
+    let len = source.len();
+    ArchiveReader::open(source, len, secret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::{
+        build_m1_archive_with_options, M1PackEntry, M1PackInput, M1_DIR_MODE, M1_FILE_MODE,
+        M1_MAX_DECODER_MEM_KIB, M1_MAX_FRAME_RAW, M1_PAD_UNIT,
+    };
+    use crate::source::MemorySource;
+    use std::sync::Mutex;
+
+    const TS: i64 = 1_700_000_000_000_000_000;
+    const UUID: [u8; 16] = [0x11; 16];
+    const SALT: [u8; 32] = [0x22; 32];
+    const DEK: [u8; 32] = [0x33; 32];
+
+    fn stream_build(
+        entries: &[M1StreamEntry],
+        payloads: &[&[u8]],
+        options: &M1PackOptions,
+        secret: Secret<'_>,
+    ) -> Vec<u8> {
+        let mut archive = M1StreamingArchive::new(
+            Vec::new(),
+            entries,
+            options,
+            M1StreamMeta {
+                created_ns: TS,
+                uuid: UUID,
+                salt: SALT,
+                dek: &DEK,
+                secret,
+            },
+        )
+        .unwrap();
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.kind == 1 {
+                archive.begin_file(idx).unwrap();
+                if let Some(payload) = payloads.get(idx) {
+                    archive.push_file_chunk(payload).unwrap();
+                }
+                archive.end_file().unwrap();
+            }
+        }
+        let (bytes, _) = archive.finish().unwrap();
+        bytes
+    }
+
+    #[test]
+    fn streaming_builder_matches_in_memory_builder_byte_for_byte() {
+        let data_a = vec![0x41u8; 5000];
+        let data_b = vec![0x42u8; 9000];
+        let entries = vec![
+            M1StreamEntry {
+                path: "a.bin".to_string(),
+                kind: 1,
+                size: data_a.len() as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+            M1StreamEntry {
+                path: "b.bin".to_string(),
+                kind: 1,
+                size: data_b.len() as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+            M1StreamEntry {
+                path: "empty".to_string(),
+                kind: 2,
+                size: 0,
+                mode: M1_DIR_MODE,
+                mtime_ns: TS,
+            },
+        ];
+        let pack_entries = vec![
+            M1PackEntry {
+                path: "a.bin",
+                kind: 1,
+                data: &data_a,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+            M1PackEntry {
+                path: "b.bin",
+                kind: 1,
+                data: &data_b,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+            M1PackEntry {
+                path: "empty",
+                kind: 2,
+                data: &[],
+                mode: M1_DIR_MODE,
+                mtime_ns: TS,
+            },
+        ];
+        let options = M1PackOptions {
+            pad_unit: M1_PAD_UNIT,
+            max_frame_raw: M1_MAX_FRAME_RAW,
+            max_decoder_mem_kib: M1_MAX_DECODER_MEM_KIB,
+            ..M1PackOptions::default()
+        };
+        let in_memory = build_m1_archive_with_options(
+            &M1PackInput {
+                entries: &pack_entries,
+                created_ns: TS,
+                uuid: UUID,
+                salt: SALT,
+                dek: &DEK,
+                secret: Secret::Plaintext,
+            },
+            &options,
+        )
+        .unwrap();
+        let streamed = stream_build(
+            &entries,
+            &[&data_a, &data_b, &[]],
+            &options,
+            Secret::Plaintext,
+        );
+        assert_eq!(streamed, in_memory);
+    }
+
+    #[test]
+    fn random_reader_only_reads_target_bricks_not_other_data_bricks() {
+        // Force one file per brick (4096-byte frame limit) plus one manifest brick.
+        let options = M1PackOptions {
+            max_frame_raw: 4096,
+            ..M1PackOptions::default()
+        };
+        let data_a = vec![0x41u8; 4096];
+        let data_b = vec![0x42u8; 4096];
+        let entries = vec![
+            M1StreamEntry {
+                path: "a.bin".to_string(),
+                kind: 1,
+                size: 4096,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+            M1StreamEntry {
+                path: "b.bin".to_string(),
+                kind: 1,
+                size: 4096,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+        ];
+        let archive = stream_build(&entries, &[&data_a, &data_b], &options, Secret::Plaintext);
+        // brick 0 = a.bin, brick 1 = b.bin, brick 2 = manifest.
+        struct RecordingSource<'a> {
+            bytes: &'a [u8],
+            reads: std::sync::Arc<Mutex<Vec<(u64, usize)>>>,
+        }
+        impl BrickSource for RecordingSource<'_> {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), PaktError> {
+                let start = offset as usize;
+                let end = start + buf.len();
+                buf.copy_from_slice(&self.bytes[start..end]);
+                self.reads.lock().unwrap().push((offset, buf.len()));
+                Ok(())
+            }
+        }
+        let reads = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let source = RecordingSource {
+            bytes: &archive,
+            reads: std::sync::Arc::clone(&reads),
+        };
+        let reader = ArchiveReader::open(source, archive.len() as u64, Secret::Plaintext).unwrap();
+        let idx = reader.find_file("b.bin").unwrap();
+        let mut out = Vec::new();
+        reader.stream_file(idx, &mut out).unwrap();
+        assert_eq!(out, data_b);
+        let reads = reads.lock().unwrap().clone();
+        // Opening reads tail/keyslot/directory/manifest; streaming reads brick 1
+        // header/payload only. Brick 0's header/payload must never be touched.
+        assert!(
+            !reads
+                .iter()
+                .any(|&(off, len)| off < 16 + 16 + 4096 + 16 + 16
+                    && len > 0
+                    && off < 16 + 16 + 4096
+                    && !(off == 0 && false)),
+            "unexpected reads touching first data brick: {reads:?}"
+        );
+        // More precise: directory starts after all bricks; manifest is brick 2.
+        // Check that the first brick's payload range is never read.
+        let first_payload_start = 16u64;
+        let first_payload_end = 16u64 + 16 + 4096; // stored_len 4112
+        assert!(!reads.iter().any(|&(off, len)| {
+            let end = off + len as u64;
+            off < first_payload_end && end > first_payload_start
+        }));
+    }
+
+    #[test]
+    fn selected_member_extraction_ignores_unrelated_brick_tamper() {
+        let options = M1PackOptions {
+            max_frame_raw: 4096,
+            ..M1PackOptions::default()
+        };
+        let data_a = vec![0x41u8; 4096];
+        let data_b = vec![0x42u8; 4096];
+        let entries = vec![
+            M1StreamEntry {
+                path: "a.bin".to_string(),
+                kind: 1,
+                size: 4096,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+            M1StreamEntry {
+                path: "b.bin".to_string(),
+                kind: 1,
+                size: 4096,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+        ];
+        let archive = stream_build(&entries, &[&data_a, &data_b], &options, Secret::Plaintext);
+        let mut tampered = archive.clone();
+        // Byte 20 lies inside brick 0 (a.bin) payload, not in the directory,
+        // manifest brick or brick 1 (b.bin).
+        tampered[20] ^= 0x01;
+        let full = verify_archive_source_full(
+            &MemorySource::new(&tampered),
+            tampered.len() as u64,
+            Secret::Plaintext,
+            None,
+        );
+        assert!(full.is_err());
+        let reader = ArchiveReader::open(
+            MemorySource::new(&tampered),
+            tampered.len() as u64,
+            Secret::Plaintext,
+        )
+        .unwrap();
+        let idx = reader.find_file("b.bin").unwrap();
+        let mut out = Vec::new();
+        reader.stream_file(idx, &mut out).unwrap();
+        assert_eq!(out, data_b);
+    }
+
+    #[test]
+    fn streaming_verify_detects_tamper_and_roundtrips() {
+        let data = vec![0x5Au8; 10_000];
+        let entries = vec![M1StreamEntry {
+            path: "data.bin".to_string(),
+            kind: 1,
+            size: data.len() as u64,
+            mode: M1_FILE_MODE,
+            mtime_ns: TS,
+        }];
+        let archive = stream_build(
+            &entries,
+            &[&data],
+            &M1PackOptions::default(),
+            Secret::Plaintext,
+        );
+        let source = MemorySource::new(&archive);
+        let summary =
+            verify_archive_source_full(&source, archive.len() as u64, Secret::Plaintext, None)
+                .unwrap();
+        assert_eq!(summary.entries.len(), 1);
+        assert_eq!(summary.entries[0].path, "data.bin");
+        let reader = ArchiveReader::open(source, archive.len() as u64, Secret::Plaintext).unwrap();
+        let mut out = Vec::new();
+        reader.stream_file(0, &mut out).unwrap();
+        assert_eq!(out, data);
+        drop(reader);
+        let mut tampered = archive.clone();
+        tampered[20] ^= 0x01;
+        let tampered_source = MemorySource::new(&tampered);
+        let result = verify_archive_source_full(
+            &tampered_source,
+            tampered.len() as u64,
+            Secret::Plaintext,
+            None,
+        );
+        assert!(result.is_err());
+    }
+}

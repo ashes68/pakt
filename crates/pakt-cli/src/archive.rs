@@ -250,7 +250,7 @@ pub fn build_archive(input: &PackInput<'_>) -> Result<Vec<u8>, PaktError> {
     build_archive_with_frames(input, &frames)
 }
 
-fn secret_material<'a>(
+pub(crate) fn secret_material<'a>(
     secret: Secret<'_>,
     dek: &'a [u8; 32],
     salt: &[u8; 32],
@@ -487,7 +487,11 @@ pub struct M1PackInput<'a> {
     pub secret: Secret<'a>,
 }
 
-fn encode_m1_frame(codec: M1Codec, raw: &[u8], max_frame_raw: u32) -> Result<Vec<u8>, PaktError> {
+pub(crate) fn encode_m1_frame(
+    codec: M1Codec,
+    raw: &[u8],
+    max_frame_raw: u32,
+) -> Result<Vec<u8>, PaktError> {
     let body = encode_frame_body(codec, raw, max_frame_raw)?;
     let raw_len = u64::try_from(raw.len()).map_err(|_| format_err("frame raw length overflow"))?;
     let body_len =
@@ -508,12 +512,15 @@ fn encode_m1_frame(codec: M1Codec, raw: &[u8], max_frame_raw: u32) -> Result<Vec
     Ok(out)
 }
 
-fn padded_len(len: usize, pad: usize) -> Result<usize, PaktError> {
+pub(crate) fn padded_len(len: usize, pad: usize) -> Result<usize, PaktError> {
     len.checked_next_multiple_of(pad)
         .ok_or_else(|| format_err("brick plaintext padding overflow"))
 }
 
-fn build_m1_brick_plaintext(frames: &[Vec<u8>], pad: usize) -> Result<Vec<u8>, PaktError> {
+pub(crate) fn build_m1_brick_plaintext(
+    frames: &[Vec<u8>],
+    pad: usize,
+) -> Result<Vec<u8>, PaktError> {
     if frames.is_empty() {
         return Err(err(
             ErrorCode::Frame,

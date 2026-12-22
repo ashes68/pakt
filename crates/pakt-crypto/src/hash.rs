@@ -12,6 +12,23 @@ pub fn keyed_hash(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
     *blake3::keyed_hash(key, data).as_bytes()
 }
 
+/// Incremental keyed BLAKE3 used for streaming file content-hash checks.
+pub struct KeyedHasher(blake3::Hasher);
+
+impl KeyedHasher {
+    pub fn new(key: &[u8; 32]) -> Self {
+        Self(blake3::Hasher::new_keyed(key))
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        *self.0.finalize().as_bytes()
+    }
+}
+
 /// BLAKE3 `derive_key(context, material)` with the context length guard
 /// required by the BLAKE3 API (contexts must be 64 bytes or fewer).
 pub fn derive_key(context: &str, material: &[u8]) -> Result<[u8; 32], PaktError> {
@@ -58,6 +75,10 @@ mod tests {
     fn keyed_and_derive_key_are_deterministic_and_context_bounded() {
         let key = [0x42u8; 32];
         assert_eq!(keyed_hash(&key, b"hello"), keyed_hash(&key, b"hello"));
+        let mut incremental = KeyedHasher::new(&key);
+        incremental.update(b"hel");
+        incremental.update(b"lo");
+        assert_eq!(incremental.finalize(), keyed_hash(&key, b"hello"));
         assert_ne!(
             keyed_hash(&key, b"hello"),
             keyed_hash(&[0x43; 32], b"hello")

@@ -4,6 +4,23 @@
 
 ## M1（2026-12-22 ~ ）— 可用归档 MVP
 
+### M1-S5 流式大归档、按成员随机提取、`bench kdf` 与 10 GiB 语料基准（2026-12-22）
+
+- 流式归档与 CLI 大档支持：
+  - 新增 `pakt-cli/src/stream.rs`：`M1StreamingArchive<W: Write>` 元数据先行、逐文件 1 MiB 缓冲流式编码（切片/装砖/清单规则与内存 builder 一致，单测验证同参数输出逐字节相同）；`verify_archive_source_full` 按位置读逐砖校验并只保留每砖帧边界/Merkle 叶/清单元数据；`ArchiveReader<S: BrickSource>` 提供清单/全档/按成员读取与目标砖缓存。
+  - `pack` 改为先收集规范排序元数据，再流式编码到同目录 `.pakt-tmp-*`，`sync_all` 后原子改名；失败清理临时文件。CLI 解除旧 32 MiB 总输入上限与 64 MiB 整档读取上限；库层内存 builder 保留 32 MiB 总输入上限作小档/测试防御，不影响格式与 CLI。`inspect`/`list`/`verify`/`extract` 改用 `FileSource` 位置读/流式路径；`pakt-crypto/src/hash.rs` 增加增量 `KeyedHasher`。
+  - `extract ARCHIVE -C DIR [MEMBER]...`：无 `MEMBER` 时先全档 verify（含 Merkle 根）再流式落盘全部条目；有 `MEMBER` 时按精确清单路径仅校验/落盘所选普通文件（成员不存在/目录/重复在建输出目录前返回 `E_ARG` 退出 2），只读目录/清单/目标砖，不重算整档 Merkle 根；完整性边界与失败语义记入勘误 E10。
+  - 新增 `pakt bench kdf [--tier <min|android|desktop|paranoid>]... [--runs N] [--json]`（默认 `desktop,android,paranoid`，runs=1，runs 1..=100；重复 tier/未知参数 `E_ARG`；JSON 含原始 samples、median、target 与 `within_target`）。
+- 测试：workspace **156 passed, 0 failed**（`pakt-cli` 单测 48 [+6：stream 4、bench 2] + CLI 集成 15 [+3：65 MiB 单文件超旧上限往返、按成员隔离/E_ARG、bench kdf JSON/重复 tier] + codec 互操作 2 + `pakt-conformance` 10 + `pakt-crypto` 24 + `pakt-spec` 53 + 属性 4；较 S4 +9）；`hash.rs` 增量哈希断言并入现有 crypto 测试（总数不变）。流式单测覆盖：编码逐字节一致、随机读只读目录/清单/目标砖、未选砖篡改不被选中模式检测、全档校验篡改拒绝与往返。
+- 10 GiB 混合语料基准（`tools/gen_m1_s5_corpus.py` + `tools/bench_m1_s5.py`，release CLI，本地 Windows NTFS 临时目录；原始证据 `docs/bench-results/m1/s5-bench-20261222.json`）：
+  - 语料：743 文件 / 10,737,745,920 B（10 GiB + 320 KiB），组成 logs 320×16 MiB、json 160×16 MiB、bin 256×4 MiB、zeros 1×1280 MiB、random 1×256 MiB、probe 5×64 KiB；逐文件与 aggregate SHA-256 `77abad6f14fa02725fcf1cb5ebe0d080412f57196af3ab43be7a2b6e668487d8`；1 次生成 34.857 s。
+  - STORE：归档 10,743,096,479 B；pack **37,164.099 ms（37.2 s）**（峰值 RSS 47.7 MiB）；verify **32,889.131 ms（32.9 s）**（峰值 RSS 38.7 MiB）；随机提取 1 次热身 + 5 次轮换 `probe/p0..p4.txt` 中位 **33.814 ms**（目标 <100 ms：达标；样本 33.755, 34.161, 33.814, 33.572, 33.897 ms）；全量 extract（含内部全档 verify）**73,859.2 ms（1.2 min）**（峰值 RSS 46.8 MiB），解压树 743 文件/10 GiB 与语料逐文件 SHA-256 一致。
+  - XZ：归档 277,456,031 B；pack **1,992,393.699 ms（33.2 min）**（峰值 RSS 129.8 MiB）；verify **38,035.145 ms（38.0 s）**（峰值 RSS 39.3 MiB）；随机提取中位 **37.382 ms**（目标 <100 ms：达标；样本 37.382, 35.861, 38.074, 36.987, 37.525 ms）；全量 extract **88,807.607 ms（1.5 min）**（峰值 RSS 47.5 MiB），解压树逐文件 SHA-256 一致。
+  - 口径：随机提取为热页缓存下 CLI 子进程 wall-clock（含进程启动、归档读取、单文件落盘/fsync），不扣除缓存；峰值 RSS 为 Windows `GetProcessMemoryInfo.PeakWorkingSetSize` 整进程工作集，**不等同于** `max_decoder_mem_kib` 的单帧解码增量口径（S4 8 MiB 探针中位 zstd 8,452 KiB / XZ 17,588 KiB，见 `decoder-mem-20261222.json`）。XZ 10 GiB 打包受纯 Rust LZMA2 预设 6 速度限制（约数 MB/s，pack 耗时显著长于 STORE），未设置吞吐门槛。
+- KDF 实测（`docs/bench-results/m1/s5-kdf-20261222.json`，`--runs 5`）：min 中位 81.648 ms（64 MiB/t2/p1）、android 117.091 ms（64 MiB/t3/p2）、desktop **240.602 ms**（128 MiB/t3/p2；目标窗口 [500,1000] ms，`within_target=false`，低于下限）、paranoid 2661.358 ms（1 GiB/t4/p4）。如实披露 desktop 偏快未落目标区间；本步未改 `pack` 默认口令档参数，档位标定留 1.0 签核前决策。
+- 文档与边界：新增 `docs/Pakt-M1-勘误-v0.1.md` E10（流式打包/全档校验/按成员提取语义与完整性边界）与 `docs/错误码负向覆盖表-v2.md`（补全 M1 新运行时路径）；同步 README、`docs/M1范围冻结-v1.md`（S4 完成 CI 全绿、S5 本地门禁完成）、`docs/开发进度.md`。冻结规格 `docs/spec-pakt-1.md` 与 `vectors/v0/` 未改，未新增 `vectors/v1` 条目；无新增依赖。
+- 本地门禁（Windows，rustc 1.100.1 / MSVC）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（156 passed）、`vectors/v0` 13/13、`vectors/v1` 1/1、release CLI 三 codec 冒烟、`cargo deny check`、`cargo audit --deny warnings`、`actionlint` 全绿（详见 `docs/开发进度.md`）；S5 尚未推送，待用户确认。
+
 ### M1-S4 zstd/XZ 透传编解码、严格容器校验与解码内存预算（2026-12-22）
 
 - 依赖：`pakt-cli` 精确 pin `structured-zstd = "=0.5.0"`（Apache-2.0）与 `lzma-rust2 = "=0.27.0"`（Apache-2.0），`Cargo.lock` 更新；两者均为纯 Rust、无 C 构建依赖，`deny.toml` 现有白名单已覆盖（`cargo deny check` 四种检查 ok，`cargo audit --deny warnings` 55 包 0 漏洞）。
