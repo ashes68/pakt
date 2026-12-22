@@ -8,7 +8,7 @@
 
 - 新增 `rust-toolchain.toml`：仓库固定 Rust `1.100.1` + rustfmt/clippy；CI `RUST_TOOLCHAIN` 同步为 `1.100.1`。
 - Windows 本机 `rustup` 默认宿主切到 `x86_64-pc-windows-msvc`，默认工具链切到 `1.100.1-x86_64-pc-windows-msvc`（并补装 Android targets）；`README.md`、`docs/Pakt-M1-勘误-v0.1.md` E09 与 `docs/开发进度.md` 同步。
-- 不涉及格式字节、错误码、依赖、测试或向量变化；本地门禁结果见 `docs/开发进度.md`。
+- 不涉及格式字节、错误码、依赖、测试或向量变化；本地门禁结果见 `docs/开发进度.md`；CI run `50938095824` 三作业全绿（windows gate / ubuntu gate / supply-chain）。
 
 ### M1-S0 范围冻结与 CI
 
