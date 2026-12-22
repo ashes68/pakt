@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+pakt-cli = { path = "../pakt-cli" }
 pakt-spec = { path = "../pakt-spec" }
 pakt-crypto = { path = "../pakt-crypto" }
 
@@ -25,3 +26,15 @@ path = "src/bin/fuzz_brick_frame.rs"
 [[bin]]
 name = "fuzz-manifest-directory"
 path = "src/bin/fuzz_manifest_directory.rs"
+
+[[bin]]
+name = "fuzz-codec-passthrough"
+path = "src/bin/fuzz_codec_passthrough.rs"
+
+[[bin]]
+name = "fuzz-multiframe"
+path = "src/bin/fuzz_multiframe.rs"
+
+[[bin]]
+name = "fuzz-manifest-multibrick"
+path = "src/bin/fuzz_manifest_multibrick.rs"

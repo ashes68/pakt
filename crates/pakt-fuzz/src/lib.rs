@@ -24,6 +24,7 @@ pub const SEED_MANIFEST_LOOSE: &[u8] = include_bytes!("../seeds/manifest_loose.b
 pub const SEED_DIRECTORY_TWO: &[u8] = include_bytes!("../seeds/directory_two.bin");
 pub const SEED_FRAME_HELLO: &[u8] = include_bytes!("../seeds/frame_hello.bin");
 pub const SEED_FRAME_MANIFEST: &[u8] = include_bytes!("../seeds/frame_manifest.bin");
+pub const SEED_ARCHIVE_V100: &[u8] = include_bytes!("../seeds/archive_v100.bin");
 
 /// SplitMix64 PRNG: tiny, no dependency, fully reproducible across platforms.
 pub struct Rng {

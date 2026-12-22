@@ -1,0 +1,7 @@
+target=superblock iterations=1000000 seed=0x50414b5400000001 elapsed_ms=1521 max_len=1024 status=ok
+target=keyslot iterations=1000000 seed=0x50414b5400000002 elapsed_ms=355 max_len=2048 status=ok
+target=brick-frame iterations=1000000 seed=0x50414b5400000003 elapsed_ms=2901 max_len=8192 status=ok
+target=manifest-directory iterations=1000000 seed=0x50414b5400000004 elapsed_ms=479 max_len=4096 status=ok
+target=codec-passthrough iterations=1000000 seed=0x50414b5400000005 elapsed_ms=466 max_len=8192 status=ok
+target=multiframe iterations=1000000 seed=0x50414b5400000006 elapsed_ms=484 max_len=8192 status=ok
+target=manifest-multibrick iterations=1000000 seed=0x50414b5400000007 elapsed_ms=3763 max_len=32768 status=ok

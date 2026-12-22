@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate deterministic M0 fuzz seed corpus from frozen golden vectors."""
+"""Generate deterministic M0/M1 fuzz seed corpus from frozen golden vectors."""
 import json
 from pathlib import Path
 
@@ -7,6 +7,7 @@ from pathlib import Path
 def main() -> None:
     root = Path(__file__).resolve().parents[1]
     vec = root / "vectors" / "v0"
+    vec_v1 = root / "vectors" / "v1"
     out = root / "crates" / "pakt-fuzz" / "seeds"
     out.mkdir(parents=True, exist_ok=True)
 
@@ -15,6 +16,7 @@ def main() -> None:
     v010a = json.loads((vec / "v010a_archive_plaintext.json").read_text(encoding="utf-8"))
     v010b = json.loads((vec / "v010b_archive_password.json").read_text(encoding="utf-8"))
     v013 = json.loads((vec / "v013_name_policy.json").read_text(encoding="utf-8"))
+    v100 = json.loads((vec_v1 / "v100_manifest_multibrick.json").read_text(encoding="utf-8"))
 
     arch_a = bytes.fromhex(v010a["archive_hex"])
     arch_b = bytes.fromhex(v010b["archive_hex"])
@@ -37,6 +39,7 @@ def main() -> None:
         "directory_two.bin": bytes.fromhex(v010a["brick_dir_hex"]),
         "frame_hello.bin": bytes.fromhex("00000000000505") + b"hello",
         "frame_manifest.bin": bytes([0, 0, 0, 0, 84, 84]) + manifest_min,
+        "archive_v100.bin": bytes.fromhex(v100["archive"]["hex"]),
     }
     for name, data in sorted(seeds.items()):
         (out / name).write_bytes(data)

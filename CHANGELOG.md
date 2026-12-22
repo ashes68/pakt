@@ -4,6 +4,13 @@
 
 ## M1（2026-12-22 ~ ）— 可用归档 MVP
 
+### M1-S6a 确定性 fuzz 扩展与 `content_hash` 负向用例（2026-12-22）
+
+- `pakt-fuzz` 新增 3 个确定性变异入口并各运行 `10^6` 次无 panic：`fuzz-codec-passthrough`（ZSTD/XZ 透传解码）、`fuzz-multiframe`（多帧解析/单帧解码）、`fuzz-manifest-multibrick`（内存/流式全档校验；新增 V1.00 多砖清单种子 `seeds/archive_v100.bin`）；原 M0 四个入口同步复跑各 `10^6` 次，合计 7 个入口 / 7,000,000 次输入，0 panic；证据 `docs/fuzz记录-m1.md` + `docs/fuzz-raw-m1.txt`。明确口径为确定性变异，不宣称 coverage-guided 24h。
+- `pakt-cli` 新增 `m1_file_content_hash_matches_and_mismatch_are_enforced`：构造携带 `content_hash` 的明文归档，验证正确哈希在 `verify_and_open` / `verify_archive_source_full` / `ArchiveReader::stream_file` 通过，翻转后三条路径均返回 `E_HASH_MISMATCH`；测试总数 156 → **157**。
+- 工具脚本：`tools/gen_fuzz_seeds.py` 增加从 `vectors/v1/v100_manifest_multibrick.json` 生成 `archive_v100.bin`；`pakt-fuzz` 增加对 `pakt-cli` 的 path 依赖（无新增第三方 crate）。
+- 本地门禁（Windows，rustc 1.100.1 / MSVC）：fmt、clippy `-D warnings`、157 tests、vectors v0 13/13、v1 1/1、release CLI 构建、`cargo deny check`、`cargo audit --deny warnings`（55 包 0 漏洞）、actionlint、`--profile fuzz` 构建与 7 入口 fuzz 全通过。M1-S6 其余内容（签核记录、M2 交接清单、最终双平台 CI）待后续小步完成。
+
 ### M1-S5 流式大归档、按成员随机提取、`bench kdf` 与 10 GiB 语料基准（2026-12-22）
 
 - 流式归档与 CLI 大档支持：
@@ -19,7 +26,7 @@
   - 口径：随机提取为热页缓存下 CLI 子进程 wall-clock（含进程启动、归档读取、单文件落盘/fsync），不扣除缓存；峰值 RSS 为 Windows `GetProcessMemoryInfo.PeakWorkingSetSize` 整进程工作集，**不等同于** `max_decoder_mem_kib` 的单帧解码增量口径（S4 8 MiB 探针中位 zstd 8,452 KiB / XZ 17,588 KiB，见 `decoder-mem-20261222.json`）。XZ 10 GiB 打包受纯 Rust LZMA2 预设 6 速度限制（约数 MB/s，pack 耗时显著长于 STORE），未设置吞吐门槛。
 - KDF 实测（`docs/bench-results/m1/s5-kdf-20261222.json`，`--runs 5`）：min 中位 81.648 ms（64 MiB/t2/p1）、android 117.091 ms（64 MiB/t3/p2）、desktop **240.602 ms**（128 MiB/t3/p2；目标窗口 [500,1000] ms，`within_target=false`，低于下限）、paranoid 2661.358 ms（1 GiB/t4/p4）。如实披露 desktop 偏快未落目标区间；本步未改 `pack` 默认口令档参数，档位标定留 1.0 签核前决策。
 - 文档与边界：新增 `docs/Pakt-M1-勘误-v0.1.md` E10（流式打包/全档校验/按成员提取语义与完整性边界）与 `docs/错误码负向覆盖表-v2.md`（补全 M1 新运行时路径）；同步 README、`docs/M1范围冻结-v1.md`（S4 完成 CI 全绿、S5 本地门禁完成）、`docs/开发进度.md`。冻结规格 `docs/spec-pakt-1.md` 与 `vectors/v0/` 未改，未新增 `vectors/v1` 条目；无新增依赖。
-- 本地门禁（Windows，rustc 1.100.1 / MSVC）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（156 passed）、`vectors/v0` 13/13、`vectors/v1` 1/1、release CLI 三 codec 冒烟、`cargo deny check`、`cargo audit --deny warnings`、`actionlint` 全绿（详见 `docs/开发进度.md`）；S5 尚未推送，待用户确认。
+- 本地门禁（Windows，rustc 1.100.1 / MSVC）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（156 passed）、`vectors/v0` 13/13、`vectors/v1` 1/1、release CLI 三 codec 冒烟、`cargo deny check`、`cargo audit --deny warnings`、`actionlint` 全绿（详见 `docs/开发进度.md`）；已推送 `5f7bb52`，用户确认 GitHub Actions 双平台全绿（未记录 run ID）。
 
 ### M1-S4 zstd/XZ 透传编解码、严格容器校验与解码内存预算（2026-12-22）
 

@@ -1846,6 +1846,100 @@ mod tests {
     }
 
     #[test]
+    fn m1_file_content_hash_matches_and_mismatch_are_enforced() {
+        let data = b"hello";
+        let mut key = derive::file_hash_key(&DEK_ZERO).expect("derive file hash key");
+        let correct_hash = keyed_hash(&key, data);
+        key.fill(0);
+
+        let meta = custom_meta(M1_PAD_UNIT);
+        let extents = [Extent {
+            entry_index: 0,
+            brick_index: 0,
+            raw_offset: 0,
+            length: data.len() as u64,
+        }];
+        let data_bricks = vec![vec![data.to_vec()]];
+        let build = |content_hash: &[u8; 32]| -> Vec<u8> {
+            let files = [FileEntry {
+                kind: 1,
+                path: "a.txt",
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+                size: data.len() as u64,
+                flags: 0x01,
+                content_hash: Some(content_hash),
+            }];
+            build_custom_m1_archive(&meta, &files, &extents, &data_bricks, 512, M1_PAD_UNIT)
+                .expect("build hashed M1 archive")
+        };
+
+        let archive = build(&correct_hash);
+        let verified =
+            verify_and_open(&archive, Secret::Plaintext, None).expect("verify correct hash");
+        assert_eq!(verified.entries[0].data, data);
+        let source = MemorySource::new(&archive);
+        let summary = crate::stream::verify_archive_source_full(
+            &source,
+            archive.len() as u64,
+            Secret::Plaintext,
+            None,
+        )
+        .expect("stream verify correct hash");
+        assert_eq!(summary.entries.len(), 1);
+        assert_eq!(summary.entries[0].size, data.len() as u64);
+        let reader = crate::stream::ArchiveReader::open(
+            MemorySource::new(&archive),
+            archive.len() as u64,
+            Secret::Plaintext,
+        )
+        .expect("open reader for hashed archive");
+        let mut streamed = Vec::new();
+        reader
+            .stream_file(0, &mut streamed)
+            .expect("stream correct hash");
+        assert_eq!(streamed, data);
+
+        let mut bad_hash = correct_hash;
+        bad_hash[0] ^= 0x01;
+        let bad = build(&bad_hash);
+        assert_eq!(
+            verify_and_open(&bad, Secret::Plaintext, None)
+                .unwrap_err()
+                .code,
+            ErrorCode::HashMismatch
+        );
+        let bad_source = MemorySource::new(&bad);
+        assert_eq!(
+            crate::stream::verify_archive_source_full(
+                &bad_source,
+                bad.len() as u64,
+                Secret::Plaintext,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::HashMismatch
+        );
+        let bad_reader = crate::stream::ArchiveReader::open(
+            MemorySource::new(&bad),
+            bad.len() as u64,
+            Secret::Plaintext,
+        )
+        .expect("reader opens before content hash check");
+        let mut rejected = Vec::new();
+        match bad_reader
+            .stream_file(0, &mut rejected)
+            .expect_err("stream must reject bad content hash")
+        {
+            crate::stream::StreamError::Pakt(err) => {
+                assert_eq!(err.code, ErrorCode::HashMismatch);
+            }
+            other => panic!("unexpected stream error: {other:?}"),
+        }
+    }
+
+    #[test]
     fn m1_builder_roundtrips_multifile_multiframe_and_empty_entries() {
         let a: Vec<u8> = (0..100u8).map(|i| i.wrapping_mul(3)).collect();
         let b: Vec<u8> = (0..100u8).map(|i| i.wrapping_mul(7)).collect();
