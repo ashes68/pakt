@@ -4,7 +4,7 @@
 
 Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：目标是把压缩、认证加密、收件人加密、签名、可验证完整性与自愈条带放进同一个离线容器，后缀 `.pakt`。
 
-**当前状态：M0 完成；M1-S0 完成（范围冻结 + 双平台 CI）；M1-S1 完成（多砖清单、位置读、世代链只读、`vectors/v1` 起步；推送 `9d65211` 后用户确认 GitHub Actions 全绿）；M1-S2 推送 `f080c15` 后用户确认 GitHub Actions 全绿（多帧砖、多文件 FILES/EXTENTS、`pack/extract/list/verify` 多文件闭环）；M1-S3 本地门禁完成（完整路径安全、`--loose-names`、两阶段落盘与 mtime、T1/T2/T16/T19，待推送 CI 闭合）**——PAKT-1 最小规格已冻结；M1 下一步推进 zstd/XZ 透传与 CLI 完善（见 `docs/M1范围冻结-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`）。
+**当前状态：M0 完成；M1-S0 完成（范围冻结 + 双平台 CI）；M1-S1 完成（多砖清单、位置读、世代链只读、`vectors/v1` 起步；推送 `9d65211` 后用户确认 GitHub Actions 全绿）；M1-S2 推送 `f080c15` 后用户确认 GitHub Actions 全绿（多帧砖、多文件 FILES/EXTENTS、`pack/extract/list/verify` 多文件闭环）；M1-S3 推送 `b161be5` 后用户确认 GitHub Actions 全绿（完整路径安全、`--loose-names`、两阶段落盘与 mtime、T1/T2/T16/T19）；M1-S4 本地门禁完成（zstd/XZ 透传编解码、严格容器校验、解码内存预算预检、T31 负向与参考实现互操作证据，147 tests，待推送 CI 闭合）**——PAKT-1 最小规格已冻结；M1 下一步推进 CLI 完善与 10 GiB 语料基准/内存/随机读证据（见 `docs/M1范围冻结-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`）。
 
 ## M0 已实现
 
@@ -18,8 +18,9 @@ Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：
 
 - **M1-S1（完成，CI 全绿）**：`decode_manifest` 通用清单节解析（严格升序 + 未知节跳过）；`BrickSource` 位置读（`MemorySource`/`FileSource`）；目录静态校验、三步 O(1) 读砖、世代链只读校验、多砖清单拼接；`verify_and_open_source` 按超块 `manifest_brick` 定位并校验多砖清单，兼容 M0/v0 冻结字节；`vectors/v1/` V1.00 向量（281 B 清单跨两砖、3 砖、13,519 B 归档）。
 - **M1-S2（已推送，CI 全绿）**：`parse_brick_frames` 支持 STORE 多帧砖与零填充边界；`verify_and_open` 校验多文件 FILES/EXTENTS（跨帧、重叠、长度、目录 extent 负向表全拒）；确定性 `build_m1_archive` 支持多文件、共享砖、跨帧/跨砖、空文件/空目录；CLI `pack` 支持多输入与目录递归、`list` 新增、`extract` 落盘目录/空目录、`verify` 逐条输出；修正 EXTENTS 规范排序键为 `(entry_index, brick_index, raw_offset)`（见勘误 E03）。
-- **M1-S3（本地门禁完成，待推送）**：`pakt-spec::name_policy` 完整实现 NFC 组件归一化、`K(c)=NFC(default_case_fold(NFC(c)))` 路径键、完整大小写折叠/NFC 碰撞与文件祖先键冲突检测（`validate_tree_paths`）；所有策略继续强制平台安全规则与 Windows 保留名（含 `COM¹` 等上标变体）；`pakt-spec` 精确 pin `unicode-normalization =0.1.26` + `caseless =0.2.2`，`deny.toml` 加入 `Unicode-3.0`。CLI `pack --loose-names` 产出 `name_policy=0`（打包端 policy1 先归一化再写入）；`verify`/`list`/`extract` 接受 policy 0/1；Windows 解码 policy0 遇路径键碰撞在落盘前返回 `E_PATH`（Linux 允许落盘）；文件经同目录 `.pakt-tmp-*` 两阶段落盘并恢复 mtime，目录后序恢复 mtime；Windows 长路径经规范化校验后以 verbatim 路径落盘（T19）。
-- 当前 workspace 共 **135 个 Rust 测试**通过（fmt/clippy/vectors v0+v1/release CLI/cargo-deny/cargo-audit 本地通过）；zstd/XZ 透传、`--codec` 与 10 GiB 语料基准留 M1-S4/S5。
+- **M1-S3（已推送，CI 全绿）**：`pakt-spec::name_policy` 完整实现 NFC 组件归一化、`K(c)=NFC(default_case_fold(NFC(c)))` 路径键、完整大小写折叠/NFC 碰撞与文件祖先键冲突检测（`validate_tree_paths`）；所有策略继续强制平台安全规则与 Windows 保留名（含 `COM¹` 等上标变体）；`pakt-spec` 精确 pin `unicode-normalization =0.1.26` + `caseless =0.2.2`，`deny.toml` 加入 `Unicode-3.0`。CLI `pack --loose-names` 产出 `name_policy=0`（打包端 policy1 先归一化再写入）；`verify`/`list`/`extract` 接受 policy 0/1；Windows 解码 policy0 遇路径键碰撞在落盘前返回 `E_PATH`（Linux 允许落盘）；文件经同目录 `.pakt-tmp-*` 两阶段落盘并恢复 mtime，目录后序恢复 mtime；Windows 长路径经规范化校验后以 verbatim 路径落盘（T19）。
+- **M1-S4（本地门禁完成，待推送）**：新增 `pakt-cli/src/codec.rs` 与 M1 帧头 0x10/0x11 规则，`pack --codec <store|zstd|xz>`（默认 `store`）端到端往返与 `META.tier_id` 0/1/2 映射；ZSTD 每帧恰一个标准 zstd 帧（FCS=raw_len、Dictionary_ID=0、窗口 ≤ `max_frame_raw`、level 3、带 checksum），XZ 单流单 Block 仅 LZMA2+CRC64（默认 8 MiB 字典）；解码前校验容器结构并按 `dict/window + raw_len + 2 MiB 工作集余量 ≤ min(声明预算, 24576 KiB)` 预检 `E_LOCAL_BUDGET`，超长/长度不符 `E_RAW_LEN`、容器违规 `E_CODEC`；参考 `zstd 1.6.0`/`xz 5.8.5` 双向互操作与内嵌参考帧测试通过，工作集实测（8 MiB 档：zstd 中位增量 8,452 KiB、XZ 中位增量 17,588 KiB，均 ≤ 24,576 KiB）记录于 `docs/bench-results/m1/decoder-mem-20261222.json`。
+- 当前 workspace 共 **147 个 Rust 测试**通过（fmt/clippy/vectors v0+v1/release CLI/cargo-deny/cargo-audit 本地通过）；10 GiB 语料基准、峰值内存全量口径与随机读实测留 M1-S5。
 
 ## 快速使用
 
@@ -27,8 +28,9 @@ Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：
 $env:PATH = "$env:USERPROFILE\.cargo\bin;" + $env:PATH
 cargo build --release --locked -p pakt-cli
 
-# 明文归档
+# 明文归档（--codec 可选 store|zstd|xz，默认 store）
 target\release\pakt.exe pack -o hello.pakt --plaintext hello.txt
+target\release\pakt.exe pack -o hello-zstd.pakt --plaintext --codec zstd hello.txt
 # 宽松名称档（name_policy=0；不承诺跨平台，Windows 默认拒绝解压有碰撞归档）
 target\release\pakt.exe pack -o loose.pakt --plaintext --loose-names hello.txt
 target\release\pakt.exe inspect hello.pakt --all-fields
@@ -72,7 +74,7 @@ cargo-audit audit --deny warnings
 - `crates/pakt-fuzz/`：确定性 fuzz 驱动（M0 证据）
 - `vectors/v0/`：冻结向量与 `MANIFEST.txt`
 - `vectors/v1/`：M1 起步向量（V1.00 多砖清单归档）与 `MANIFEST.txt`
-- `tools/`：独立 Python 复现、篡改审计、基准、fuzz 种子生成
+- `tools/`：独立 Python 复现、篡改审计、基准、fuzz 种子生成、M1 解码工作集探针
 - `docs/spec-pakt-1.md`：**M0 冻结规范草案（PAKT-1）**
 - `docs/M0签核记录-v1.md` / `docs/M1交接清单-v1.md`：M0 签核与 M1 输入
 - `docs/M1范围冻结-v1.md` / `docs/Pakt-M1-勘误-v0.1.md` / `docs/backlog.md`：M1 范围与验收表、M1 字节级口径、暂缓项

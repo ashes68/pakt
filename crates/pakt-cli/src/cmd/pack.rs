@@ -5,6 +5,7 @@ use crate::archive::{
     M1_FILE_MODE, M1_MAX_INPUT_TOTAL,
 };
 use crate::cmd::{resolve_secret, set_once};
+use crate::codec::M1Codec;
 use crate::error::CliError;
 use crate::fsutil::{now_ns, random_bytes, system_time_to_ns, write_new_atomic};
 use pakt_spec::error::{ErrorCode, PaktError};
@@ -13,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F) [--loose-names] INPUT...\nnote: --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压)";
+const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F) [--loose-names] [--codec <store|zstd|xz>] INPUT...\nnote: --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --codec defaults to store";
 const MAX_ARCHIVE_PATH_LEN: usize = 4096;
 const MAX_WALK_DEPTH: usize = 256;
 
@@ -29,6 +30,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut output: Option<String> = None;
     let mut plaintext = false;
     let mut loose_names = false;
+    let mut codec: Option<M1Codec> = None;
     let mut password: Option<String> = None;
     let mut password_file: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
@@ -57,6 +59,18 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     return Err(CliError::arg("duplicate option --loose-names"));
                 }
                 loose_names = true;
+            }
+            "--codec" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --codec"))?;
+                if codec.is_some() {
+                    return Err(CliError::arg("duplicate option --codec"));
+                }
+                codec = Some(M1Codec::parse_cli(value).ok_or_else(|| {
+                    CliError::arg("invalid --codec (expected store, zstd or xz)")
+                })?);
             }
             "-p" | "--password" => {
                 i += 1;
@@ -115,6 +129,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     };
     let options = M1PackOptions {
         name_policy,
+        codec: codec.unwrap_or(M1Codec::Store),
         ..M1PackOptions::default()
     };
     let archive = build_m1_archive_with_options(

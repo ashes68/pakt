@@ -1,0 +1,965 @@
+//! M1 passthrough codec adapters (ZSTD-PASSTHRU `0x10`, XZ-PASSTHRU `0x11`).
+//!
+//! Frame payload bytes are kept as one complete external codec stream:
+//! exactly one zstd frame for `0x10`, exactly one single-block single-stream
+//! LZMA2 `.xz` stream for `0x11`. All container-level validation and memory
+//! prechecks live here so archive/layout code stays codec-agnostic.
+
+use lzma_rust2::{lzma2_get_memory_usage, CheckType, LzmaOptions, XzOptions, XzReader, XzWriter};
+use pakt_spec::consts::{
+    CODEC_ID_STORE, CODEC_ID_XZ_PASSTHRU, CODEC_ID_ZSTD_PASSTHRU, MAX_FRAME_RAW,
+};
+use pakt_spec::error::{ErrorCode, PaktError};
+use std::io::{Cursor, Read, Write};
+use structured_zstd::decoding::errors::FrameDecoderError;
+use structured_zstd::decoding::{
+    find_frame_compressed_size, read_frame_header_info, ContentChecksum, FrameContentSize,
+    FrameDecoder,
+};
+use structured_zstd::encoding::{CompressionLevel, FrameCompressor};
+
+/// Local decoder workspace ceiling declared by the M1 profile (KiB).
+pub const M1_LOCAL_DECODER_MEM_KIB: u32 = 24_576;
+/// Conservative non-codec decoder workspace overhead included in the precheck.
+/// Measured 2026-12-22: XZ 8 MiB dict + 8 MiB output adds ~1.18 MiB above
+/// dict+output; 2 MiB leaves headroom for allocator/library state.
+pub const CODEC_WORKSPACE_OVERHEAD_KIB: u32 = 2_048;
+/// Default and maximum XZ LZMA2 dictionary sizes written by this encoder.
+pub const XZ_DEFAULT_DICT_SIZE: u32 = 8 * 1024 * 1024;
+pub const XZ_MAX_DICT_SIZE: u32 = 32 * 1024 * 1024;
+/// Preset used for `0x11` encoding (single block, CRC64, patched dict below).
+const XZ_ENCODER_PRESET: u32 = 6;
+
+const XZ_MAGIC: [u8; 6] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
+const XZ_FILTER_LZMA2: u64 = 0x21;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+/// M1 supported frame codecs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum M1Codec {
+    Store,
+    Zstd,
+    Xz,
+}
+
+impl M1Codec {
+    /// Parse the `--codec` CLI value.
+    pub fn parse_cli(value: &str) -> Option<Self> {
+        match value {
+            "store" => Some(Self::Store),
+            "zstd" => Some(Self::Zstd),
+            "xz" => Some(Self::Xz),
+            _ => None,
+        }
+    }
+
+    pub const fn codec_id(self) -> u8 {
+        match self {
+            Self::Store => CODEC_ID_STORE,
+            Self::Zstd => CODEC_ID_ZSTD_PASSTHRU,
+            Self::Xz => CODEC_ID_XZ_PASSTHRU,
+        }
+    }
+
+    /// META `tier_id` mapping frozen by D-M1-07 (`store=0, zstd=1, xz=2`).
+    pub const fn tier_id(self) -> u8 {
+        match self {
+            Self::Store => 0,
+            Self::Zstd => 1,
+            Self::Xz => 2,
+        }
+    }
+
+    pub const fn from_codec_id(codec_id: u8) -> Option<Self> {
+        match codec_id {
+            CODEC_ID_STORE => Some(Self::Store),
+            CODEC_ID_ZSTD_PASSTHRU => Some(Self::Zstd),
+            CODEC_ID_XZ_PASSTHRU => Some(Self::Xz),
+            _ => None,
+        }
+    }
+}
+
+fn codec_err(msg: &'static str) -> PaktError {
+    PaktError::new(ErrorCode::Codec, msg)
+}
+
+fn raw_len_err(msg: &'static str) -> PaktError {
+    PaktError::new(ErrorCode::RawLen, msg)
+}
+
+/// Encode one M1 frame body for `codec`. `raw` must be non-empty and no
+/// larger than `max_frame_raw` (and the format ceiling).
+pub fn encode_frame_body(
+    codec: M1Codec,
+    raw: &[u8],
+    max_frame_raw: u32,
+) -> Result<Vec<u8>, PaktError> {
+    let limit = u64::from(max_frame_raw.min(MAX_FRAME_RAW));
+    if raw.is_empty() || raw.len() as u64 > limit {
+        return Err(PaktError::new(
+            ErrorCode::Frame,
+            "frame raw length exceeds limit",
+        ));
+    }
+    match codec {
+        M1Codec::Store => Ok(raw.to_vec()),
+        M1Codec::Zstd => encode_zstd(raw, max_frame_raw),
+        M1Codec::Xz => encode_xz(raw, max_frame_raw),
+    }
+}
+
+fn encode_zstd(raw: &[u8], max_frame_raw: u32) -> Result<Vec<u8>, PaktError> {
+    let mut compressor: FrameCompressor = FrameCompressor::new(CompressionLevel::Level(3));
+    compressor.set_content_checksum(true);
+    let encoded = compressor.compress_independent_frame(raw);
+    let info = read_frame_header_info(&encoded, false)
+        .map_err(|_| codec_err("zstd encoder produced invalid frame header"))?;
+    if info.dictionary_id.is_some()
+        || info.window_size > u64::from(max_frame_raw.min(MAX_FRAME_RAW))
+        || info.content_size != FrameContentSize::Known(raw.len() as u64)
+    {
+        return Err(PaktError::new(
+            ErrorCode::Frame,
+            "zstd encoder output violates M1 frame constraints",
+        ));
+    }
+    Ok(encoded)
+}
+
+fn xz_encoder_dict_size(max_frame_raw: u32) -> u32 {
+    let ceil = max_frame_raw.min(MAX_FRAME_RAW);
+    let mut dict = 4096u32;
+    while dict < ceil && dict < XZ_DEFAULT_DICT_SIZE {
+        dict *= 2;
+    }
+    dict.min(XZ_MAX_DICT_SIZE)
+}
+
+fn encode_xz(raw: &[u8], max_frame_raw: u32) -> Result<Vec<u8>, PaktError> {
+    let mut options = XzOptions::with_preset(XZ_ENCODER_PRESET);
+    let lzma = LzmaOptions::with_preset(XZ_ENCODER_PRESET);
+    options.lzma_options = LzmaOptions {
+        dict_size: xz_encoder_dict_size(max_frame_raw),
+        ..lzma
+    };
+    options.check_type = CheckType::Crc64;
+    options.block_size = None;
+    options.filters.clear();
+    let mut writer = XzWriter::new(Vec::new(), options)
+        .map_err(|_| codec_err("xz encoder initialization failed"))?;
+    writer
+        .write_all(raw)
+        .map_err(|_| codec_err("xz encoding failed"))?;
+    let encoded = writer
+        .finish()
+        .map_err(|_| codec_err("xz encoder finish failed"))?;
+    let layout = validate_xz_layout(&encoded)?;
+    if layout.dict_size > u64::from(XZ_DEFAULT_DICT_SIZE) {
+        return Err(PaktError::new(
+            ErrorCode::Frame,
+            "xz encoder dictionary exceeds limit",
+        ));
+    }
+    Ok(encoded)
+}
+
+fn effective_mem_limit(max_decoder_mem_kib: u32) -> u32 {
+    max_decoder_mem_kib.min(M1_LOCAL_DECODER_MEM_KIB)
+}
+
+fn precheck_mem(window_or_dict_bytes: u64, raw_len: u64, limit_kib: u32) -> Result<u32, PaktError> {
+    let limit = u64::from(limit_kib);
+    let working_kib = window_or_dict_bytes.div_ceil(1024);
+    let raw_kib = raw_len.div_ceil(1024);
+    let need = working_kib
+        .checked_add(raw_kib)
+        .and_then(|n| n.checked_add(u64::from(CODEC_WORKSPACE_OVERHEAD_KIB)))
+        .ok_or_else(|| PaktError::new(ErrorCode::LocalBudget, "decoder budget overflow"))?;
+    if need > limit {
+        return Err(PaktError::new(
+            ErrorCode::LocalBudget,
+            "frame working set exceeds declared decoder budget",
+        ));
+    }
+    u32::try_from(limit).map_err(|_| PaktError::new(ErrorCode::LocalBudget, "decoder budget"))
+}
+
+/// Decode one M1 frame body and enforce:
+/// - exact single container stream/frame,
+/// - declared raw length exact match (never writes past it),
+/// - memory precheck before any allocation (window/dict + raw + overhead),
+/// - codec errors mapped to E_CODEC (or E_RAW_LEN for length overflow).
+pub fn decode_frame_body(
+    codec_id: u8,
+    raw_len: u64,
+    body: &[u8],
+    max_decoder_mem_kib: u32,
+) -> Result<Vec<u8>, PaktError> {
+    let codec = M1Codec::from_codec_id(codec_id).ok_or_else(|| codec_err("unsupported codec"))?;
+    let limit_kib = effective_mem_limit(max_decoder_mem_kib);
+    if limit_kib == 0 {
+        return Err(PaktError::new(
+            ErrorCode::LocalBudget,
+            "decoder budget is zero",
+        ));
+    }
+    if raw_len == 0 {
+        return Err(PaktError::new(ErrorCode::Frame, "raw_len must be positive"));
+    }
+    let raw_len_usize = usize::try_from(raw_len)
+        .map_err(|_| PaktError::new(ErrorCode::LocalBudget, "raw length exceeds platform"))?;
+    if raw_len > u64::from(MAX_FRAME_RAW) {
+        return Err(PaktError::new(
+            ErrorCode::Frame,
+            "raw_len exceeds M1 frame limit",
+        ));
+    }
+    match codec {
+        M1Codec::Store => {
+            if body.len() as u64 != raw_len {
+                return Err(raw_len_err("store body length mismatch"));
+            }
+            Ok(body.to_vec())
+        }
+        M1Codec::Zstd => decode_zstd(raw_len_usize, body, limit_kib),
+        M1Codec::Xz => decode_xz(raw_len, raw_len_usize, body, limit_kib),
+    }
+}
+
+fn decode_zstd(raw_len: usize, body: &[u8], limit_kib: u32) -> Result<Vec<u8>, PaktError> {
+    if body.len() < 4 || body.get(..4) != Some(ZSTD_MAGIC.as_slice()) {
+        return Err(codec_err("zstd body must start with a standard frame"));
+    }
+    let info =
+        read_frame_header_info(body, false).map_err(|_| codec_err("invalid zstd frame header"))?;
+    if info.dictionary_id.is_some_and(|id| id != 0) {
+        return Err(codec_err("zstd dictionary_id must be zero"));
+    }
+    match info.content_size {
+        FrameContentSize::Known(n) => {
+            if n != raw_len as u64 {
+                return Err(raw_len_err("zstd frame content size mismatches raw_len"));
+            }
+        }
+        FrameContentSize::Unknown => {}
+    }
+    let frame_size = find_frame_compressed_size(body)
+        .map_err(|_| codec_err("zstd body is truncated or multi-frame"))?;
+    if frame_size != body.len() {
+        return Err(codec_err("zstd body must be exactly one frame"));
+    }
+    let limit = precheck_mem(info.window_size, raw_len as u64, limit_kib)?;
+    let max_window = (u64::from(limit) * 1024).max(info.window_size).min(1 << 30);
+    if max_window < info.window_size {
+        return Err(PaktError::new(
+            ErrorCode::LocalBudget,
+            "zstd window too big",
+        ));
+    }
+    let mut decoder = FrameDecoder::new();
+    decoder
+        .set_max_window_size(max_window)
+        .map_err(|_| codec_err("zstd window limit invalid"))?;
+    decoder.set_content_checksum(ContentChecksum::Verify);
+    let mut out = vec![0u8; raw_len];
+    let written = match decoder.decode_all(body, &mut out) {
+        Ok(n) => n,
+        Err(FrameDecoderError::TargetTooSmall) => {
+            return Err(raw_len_err("zstd decoded output exceeds raw_len"));
+        }
+        Err(FrameDecoderError::WindowSizeTooBig { .. }) => {
+            return Err(PaktError::new(
+                ErrorCode::LocalBudget,
+                "zstd window exceeds budget",
+            ));
+        }
+        Err(_) => return Err(codec_err("zstd decode failed")),
+    };
+    if written != raw_len {
+        return Err(raw_len_err("zstd output length mismatches raw_len"));
+    }
+    Ok(out)
+}
+
+fn decode_xz(
+    raw_len_u64: u64,
+    raw_len: usize,
+    body: &[u8],
+    limit_kib: u32,
+) -> Result<Vec<u8>, PaktError> {
+    let layout = validate_xz_layout(body)?;
+    precheck_mem(layout.dict_size, raw_len_u64, limit_kib)?;
+    let dict_u32 = u32::try_from(layout.dict_size)
+        .map_err(|_| PaktError::new(ErrorCode::LocalBudget, "xz dictionary exceeds u32"))?;
+    let needs_kib = u64::from(lzma2_get_memory_usage(dict_u32));
+    if needs_kib > u64::from(limit_kib) {
+        return Err(PaktError::new(
+            ErrorCode::LocalBudget,
+            "xz dictionary working set exceeds budget",
+        ));
+    }
+    let cursor = Cursor::new(body);
+    let mut reader = XzReader::new_mem_limit(cursor, false, limit_kib);
+    let mut out = Vec::with_capacity(raw_len);
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().checked_add(n).is_some_and(|len| len > raw_len) {
+                    return Err(raw_len_err("xz output exceeds raw_len"));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(_) => return Err(codec_err("xz decode failed")),
+        }
+    }
+    if out.len() != raw_len {
+        return Err(raw_len_err("xz output length mismatches raw_len"));
+    }
+    let inner = reader.into_inner();
+    if inner.position() != body.len() as u64 {
+        return Err(codec_err("xz stream did not consume body exactly"));
+    }
+    Ok(out)
+}
+
+struct XzLayout {
+    dict_size: u64,
+}
+
+fn read_u32_le(input: &[u8]) -> Option<u32> {
+    let bytes: [u8; 4] = input.get(..4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn read_vli(input: &[u8], pos: &mut usize, end: usize) -> Result<u64, PaktError> {
+    let mut value = 0u64;
+    for i in 0..9u32 {
+        if *pos >= end {
+            return Err(codec_err("truncated xz integer"));
+        }
+        let byte = *input
+            .get(*pos)
+            .ok_or_else(|| codec_err("truncated xz integer"))?;
+        *pos += 1;
+        let chunk = u64::from(byte & 0x7F)
+            .checked_shl(i * 7)
+            .ok_or_else(|| codec_err("xz integer overflow"))?;
+        value |= chunk;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err(codec_err("xz integer too long"))
+}
+
+fn round_up_4(value: u64) -> Option<u64> {
+    value.checked_add(3).map(|v| v & !3)
+}
+
+/// Validate a complete `.xz` stream: header -> single LZMA2 block ->
+/// index with one record -> footer, with no padding/extra bytes or streams.
+fn validate_xz_layout(body: &[u8]) -> Result<XzLayout, PaktError> {
+    let header = body
+        .get(..12)
+        .ok_or_else(|| codec_err("xz stream header truncated"))?;
+    if header.get(..6) != Some(XZ_MAGIC.as_slice()) {
+        return Err(codec_err("xz magic mismatch"));
+    }
+    let stream_flags = [header[6], header[7]];
+    if stream_flags[0] != 0 || stream_flags[1] & 0xF0 != 0 {
+        return Err(codec_err("xz reserved stream flags set"));
+    }
+    let check_id = stream_flags[1] & 0x0F;
+    let check_size = match check_id {
+        0x00 => 0usize,
+        0x01 => 4,
+        0x04 => 8,
+        0x0A => 32,
+        _ => return Err(codec_err("unsupported xz check id")),
+    };
+    let header_crc = read_u32_le(&header[8..12]).ok_or_else(|| codec_err("xz header crc"))?;
+    if header_crc != crc32(&stream_flags) {
+        return Err(codec_err("xz header crc mismatch"));
+    }
+    if body.len() < 12 + 12 {
+        return Err(codec_err("xz footer truncated"));
+    }
+    let footer_off = body.len() - 12;
+    let footer = body
+        .get(footer_off..)
+        .ok_or_else(|| codec_err("xz footer missing"))?;
+    if footer.get(10..12) != Some(b"YZ".as_slice()) {
+        return Err(codec_err("xz footer magic mismatch"));
+    }
+    let footer_crc = read_u32_le(footer).ok_or_else(|| codec_err("xz footer crc"))?;
+    if footer_crc != crc32(&footer[4..10]) {
+        return Err(codec_err("xz footer crc mismatch"));
+    }
+    if footer[8] != stream_flags[0] || footer[9] != stream_flags[1] {
+        return Err(codec_err("xz footer/header stream flags mismatch"));
+    }
+    let backward = read_u32_le(&footer[4..8]).ok_or_else(|| codec_err("xz footer index size"))?;
+    let index_size = u64::from(backward)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| codec_err("xz index size overflow"))?;
+    let index_start_u64 = (footer_off as u64)
+        .checked_sub(index_size)
+        .ok_or_else(|| codec_err("xz index truncated"))?;
+    let index_start = usize::try_from(index_start_u64).map_err(|_| codec_err("xz index offset"))?;
+    if index_start < 12 {
+        return Err(codec_err("xz index overlaps header"));
+    }
+    let index = body
+        .get(index_start..footer_off)
+        .ok_or_else(|| codec_err("xz index missing"))?;
+    if index.len() < 6 || index.len() % 4 != 0 {
+        return Err(codec_err("xz index size invalid"));
+    }
+    let crc_off = index.len() - 4;
+    let recorded_crc = read_u32_le(&index[crc_off..]).ok_or_else(|| codec_err("xz index crc"))?;
+    if recorded_crc != crc32(&index[..crc_off]) {
+        return Err(codec_err("xz index crc mismatch"));
+    }
+    let mut pos = 0usize;
+    let indicator = *index.first().ok_or_else(|| codec_err("xz index empty"))?;
+    if indicator != 0 {
+        return Err(codec_err("xz index indicator must be zero"));
+    }
+    pos += 1;
+    let records = read_vli(index, &mut pos, crc_off)?;
+    if records != 1 {
+        return Err(codec_err("xz stream must contain exactly one block"));
+    }
+    let unpadded_size = read_vli(index, &mut pos, crc_off)?;
+    let uncompressed_size = read_vli(index, &mut pos, crc_off)?;
+    if unpadded_size < 4 || uncompressed_size == 0 {
+        return Err(codec_err("xz index sizes invalid"));
+    }
+    let expected_crc_off = round_up_4(pos as u64).ok_or_else(|| codec_err("xz index padding"))?;
+    if expected_crc_off != crc_off as u64 {
+        return Err(codec_err("xz index padding length invalid"));
+    }
+    if index
+        .get(pos..crc_off)
+        .is_none_or(|pad| pad.iter().any(|&byte| byte != 0))
+    {
+        return Err(codec_err("xz index padding non-zero"));
+    }
+
+    let block_start = 12usize;
+    let bh_size_byte = *body
+        .get(block_start)
+        .ok_or_else(|| codec_err("xz block header missing"))?;
+    if bh_size_byte == 0 {
+        return Err(codec_err("xz zero-block stream is not accepted"));
+    }
+    let bh_size = (usize::from(bh_size_byte) + 1) * 4;
+    if !(8..=1024).contains(&bh_size) {
+        return Err(codec_err("xz block header size invalid"));
+    }
+    let bh_end = block_start
+        .checked_add(bh_size)
+        .ok_or_else(|| codec_err("xz block header overflow"))?;
+    if bh_end > index_start {
+        return Err(codec_err("xz block header overlaps index"));
+    }
+    let bh_crc = read_u32_le(&body[bh_end - 4..bh_end]).ok_or_else(|| codec_err("xz block crc"))?;
+    if bh_crc != crc32(&body[block_start..bh_end - 4]) {
+        return Err(codec_err("xz block header crc mismatch"));
+    }
+    let bh_data = &body[block_start + 1..bh_end - 4];
+    let block_flags = *bh_data.first().ok_or_else(|| codec_err("xz block flags"))?;
+    if block_flags & 0x3C != 0 {
+        return Err(codec_err("xz block reserved flags set"));
+    }
+    if (block_flags & 0x03) + 1 != 1 {
+        return Err(codec_err("xz block must contain exactly one filter"));
+    }
+    let has_compressed = block_flags & 0x40 != 0;
+    let has_uncompressed = block_flags & 0x80 != 0;
+    let mut bpos = 1usize;
+    let compressed_size = if has_compressed {
+        Some(read_vli(bh_data, &mut bpos, bh_data.len())?)
+    } else {
+        None
+    };
+    let uncompressed_size_field = if has_uncompressed {
+        Some(read_vli(bh_data, &mut bpos, bh_data.len())?)
+    } else {
+        None
+    };
+    let filter_id = read_vli(bh_data, &mut bpos, bh_data.len())?;
+    if filter_id != XZ_FILTER_LZMA2 {
+        return Err(codec_err("xz block filter must be LZMA2"));
+    }
+    let props_size = read_vli(bh_data, &mut bpos, bh_data.len())?;
+    if props_size != 1 {
+        return Err(codec_err("xz LZMA2 properties size must be one"));
+    }
+    if bpos >= bh_data.len() {
+        return Err(codec_err("xz LZMA2 properties missing"));
+    }
+    let prop = bh_data[bpos];
+    bpos += 1;
+    if prop > 40 {
+        return Err(codec_err("xz LZMA2 properties invalid"));
+    }
+    if bh_data
+        .get(bpos..)
+        .is_some_and(|rest| rest.iter().any(|&byte| byte != 0))
+    {
+        return Err(codec_err("xz block header padding non-zero"));
+    }
+    let dict_size = (2u64 | u64::from(prop & 1)) << (prop / 2 + 11);
+    let compressed_data_len = unpadded_size
+        .checked_sub(bh_size as u64)
+        .and_then(|n| n.checked_sub(check_size as u64))
+        .ok_or_else(|| codec_err("xz block unpadded size too small"))?;
+    if compressed_data_len == 0 {
+        return Err(codec_err("xz block has no compressed data"));
+    }
+    if let Some(field) = compressed_size {
+        if field != compressed_data_len {
+            return Err(codec_err("xz block compressed size field mismatch"));
+        }
+    }
+    if let Some(field) = uncompressed_size_field {
+        if field != uncompressed_size {
+            return Err(codec_err("xz block uncompressed size field mismatch"));
+        }
+    }
+    let compressed_data_start = block_start
+        .checked_add(bh_size)
+        .ok_or_else(|| codec_err("xz compressed data offset overflow"))?;
+    let compressed_data_end = (compressed_data_start as u64)
+        .checked_add(compressed_data_len)
+        .ok_or_else(|| codec_err("xz compressed data end overflow"))?;
+    let compressed_data_end_usize =
+        usize::try_from(compressed_data_end).map_err(|_| codec_err("xz block offset"))?;
+    let data_padding = (4 - (compressed_data_len % 4)) % 4;
+    let padded_data_end = compressed_data_end
+        .checked_add(data_padding)
+        .ok_or_else(|| codec_err("xz block padding overflow"))?;
+    let padded_data_end_usize =
+        usize::try_from(padded_data_end).map_err(|_| codec_err("xz padding offset"))?;
+    let block_end = padded_data_end
+        .checked_add(check_size as u64)
+        .ok_or_else(|| codec_err("xz block end overflow"))?;
+    if block_end != index_start as u64 {
+        return Err(codec_err("xz block/index boundaries mismatch"));
+    }
+    if body
+        .get(compressed_data_end_usize..padded_data_end_usize)
+        .is_none_or(|pad| pad.iter().any(|&byte| byte != 0))
+    {
+        return Err(codec_err("xz block padding non-zero"));
+    }
+    Ok(XzLayout { dict_size })
+}
+
+/// CRC-32 (IEEE 802.3, reflected polynomial `0xEDB88320`) used by XZ header,
+/// footer, block header and index.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Vec<u8> {
+        let mut data = Vec::new();
+        for i in 0..2000u32 {
+            data.extend_from_slice(format!("2026-12-22 line {i:04} pakt codec test\n").as_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn codec_ids_and_tiers_match_frozen_mapping() {
+        assert_eq!(M1Codec::parse_cli("store"), Some(M1Codec::Store));
+        assert_eq!(M1Codec::parse_cli("zstd"), Some(M1Codec::Zstd));
+        assert_eq!(M1Codec::parse_cli("xz"), Some(M1Codec::Xz));
+        assert_eq!(M1Codec::parse_cli("ZSTD"), None);
+        assert_eq!(M1Codec::Store.codec_id(), 0x00);
+        assert_eq!(M1Codec::Zstd.codec_id(), 0x10);
+        assert_eq!(M1Codec::Xz.codec_id(), 0x11);
+        assert_eq!(M1Codec::Store.tier_id(), 0);
+        assert_eq!(M1Codec::Zstd.tier_id(), 1);
+        assert_eq!(M1Codec::Xz.tier_id(), 2);
+        assert_eq!(M1Codec::from_codec_id(0x10), Some(M1Codec::Zstd));
+        assert_eq!(M1Codec::from_codec_id(0x01), None);
+    }
+
+    #[test]
+    fn store_roundtrip_and_length_guards() {
+        let raw = b"hello store";
+        let encoded = encode_frame_body(M1Codec::Store, raw, 8 * 1024 * 1024).unwrap();
+        assert_eq!(encoded, raw);
+        let decoded = decode_frame_body(0x00, raw.len() as u64, &encoded, 24_576).unwrap();
+        assert_eq!(decoded, raw);
+        let err = decode_frame_body(0x00, raw.len() as u64 + 1, &encoded, 24_576).unwrap_err();
+        assert_eq!(err.code, ErrorCode::RawLen);
+        let err = encode_frame_body(M1Codec::Store, b"", 1024).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Frame);
+    }
+
+    #[test]
+    fn zstd_roundtrip_uses_single_standard_frame() {
+        let raw = sample();
+        let encoded = encode_frame_body(M1Codec::Zstd, &raw, 8 * 1024 * 1024).unwrap();
+        assert_eq!(encoded.get(..4), Some(ZSTD_MAGIC.as_slice()));
+        let info = read_frame_header_info(&encoded, false).unwrap();
+        assert!(info.dictionary_id.is_none());
+        assert_eq!(info.content_size, FrameContentSize::Known(raw.len() as u64));
+        assert!(info.window_size <= 8 * 1024 * 1024);
+        assert_eq!(find_frame_compressed_size(&encoded).unwrap(), encoded.len());
+        let decoded = decode_frame_body(0x10, raw.len() as u64, &encoded, 24_576).unwrap();
+        assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn xz_roundtrip_is_single_block_crc64_lzma2() {
+        let raw = sample();
+        let encoded = encode_frame_body(M1Codec::Xz, &raw, 8 * 1024 * 1024).unwrap();
+        assert_eq!(encoded.get(..6), Some(XZ_MAGIC.as_slice()));
+        assert_eq!(encoded[7] & 0x0F, 0x04);
+        let layout = validate_xz_layout(&encoded).unwrap();
+        assert_eq!(layout.dict_size, u64::from(XZ_DEFAULT_DICT_SIZE));
+        let decoded = decode_frame_body(0x11, raw.len() as u64, &encoded, 24_576).unwrap();
+        assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn zstd_negative_container_and_length_errors() {
+        let raw = sample();
+        let encoded = encode_frame_body(M1Codec::Zstd, &raw, 8 * 1024 * 1024).unwrap();
+
+        // Skippable frame only.
+        let skippable = [0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0];
+        assert_eq!(
+            decode_frame_body(0x10, raw.len() as u64, &skippable, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+        // Trailing bytes after the single frame.
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(
+            decode_frame_body(0x10, raw.len() as u64, &trailing, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+        // Second concatenated frame.
+        let mut twice = encoded.clone();
+        twice.extend_from_slice(&encoded);
+        assert_eq!(
+            decode_frame_body(0x10, raw.len() as u64, &twice, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+        // Skippable frame after a valid frame.
+        let mut with_skip = encoded.clone();
+        with_skip.extend_from_slice(&skippable);
+        assert_eq!(
+            decode_frame_body(0x10, raw.len() as u64, &with_skip, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+        // raw_len mismatches.
+        assert_eq!(
+            decode_frame_body(0x10, raw.len() as u64 + 1, &encoded, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::RawLen
+        );
+        assert_eq!(
+            decode_frame_body(0x10, raw.len() as u64 - 1, &encoded, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::RawLen
+        );
+        // Truncated frame.
+        let cut = encoded.len() - 5;
+        assert_eq!(
+            decode_frame_body(0x10, raw.len() as u64, &encoded[..cut], 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+        // Checksum bit flip (frame has checksum enabled by our encoder).
+        let info = read_frame_header_info(&encoded, false).unwrap();
+        assert!(info.content_checksum);
+        let mut corrupt = encoded.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x55;
+        assert_eq!(
+            decode_frame_body(0x10, raw.len() as u64, &corrupt, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+        // Declared budget too small.
+        assert_eq!(
+            decode_frame_body(0x10, raw.len() as u64, &encoded, 512)
+                .unwrap_err()
+                .code,
+            ErrorCode::LocalBudget
+        );
+
+        // Non-zero Dictionary_ID in the zstd frame header -> E_CODEC.
+        let mut dict_frame = Vec::new();
+        dict_frame.extend_from_slice(&encoded[..4]);
+        dict_frame.push(encoded[4] | 0x01);
+        dict_frame.push(0x01);
+        dict_frame.extend_from_slice(&encoded[5..]);
+        assert_eq!(
+            read_frame_header_info(&dict_frame, false)
+                .unwrap()
+                .dictionary_id,
+            Some(1)
+        );
+        assert_eq!(
+            decode_frame_body(0x10, raw.len() as u64, &dict_frame, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+
+        // Large declared window with a tiny body -> E_LOCAL_BUDGET before
+        // any decoder allocation (descriptor 0x78 declares a 32 MiB window).
+        let mut big_window = Vec::new();
+        big_window.extend_from_slice(&encoded[..4]);
+        big_window.push(encoded[4] & !0x20);
+        big_window.push(0x78);
+        big_window.extend_from_slice(&encoded[5..]);
+        assert_eq!(
+            read_frame_header_info(&big_window, false)
+                .unwrap()
+                .window_size,
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            decode_frame_body(0x10, raw.len() as u64, &big_window, 65_536)
+                .unwrap_err()
+                .code,
+            ErrorCode::LocalBudget
+        );
+
+        // Unknown content size is accepted when the frame still yields exact
+        // raw_len output (reference streaming encoders emit this form).
+        let mut unknown_fcs = Vec::new();
+        unknown_fcs.extend_from_slice(&encoded[..4]);
+        unknown_fcs.push(encoded[4] & 0x04);
+        unknown_fcs.push(0x68);
+        unknown_fcs.extend_from_slice(&encoded[info.header_size..]);
+        assert_eq!(
+            read_frame_header_info(&unknown_fcs, false)
+                .unwrap()
+                .content_size,
+            FrameContentSize::Unknown
+        );
+        assert_eq!(
+            decode_frame_body(0x10, raw.len() as u64, &unknown_fcs, 24_576).unwrap(),
+            raw
+        );
+    }
+
+    fn xz_block_header(encoded: &[u8]) -> (usize, usize) {
+        let start = 12usize;
+        let size = (usize::from(encoded[start]) + 1) * 4;
+        (start, start + size)
+    }
+
+    fn fix_xz_block_header_crc(encoded: &mut [u8]) {
+        let (start, end) = xz_block_header(encoded);
+        let crc = crc32(&encoded[start..end - 4]);
+        encoded[end - 4..end].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    fn xz_block_filter_positions(encoded: &[u8]) -> (usize, usize) {
+        let (start, _end) = xz_block_header(encoded);
+        let flags = encoded[start + 1];
+        let mut pos = start + 2;
+        for bit in [0x40u8, 0x80] {
+            if flags & bit != 0 {
+                loop {
+                    let byte = encoded[pos];
+                    pos += 1;
+                    if byte & 0x80 == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        let filter_pos = pos;
+        assert_eq!(encoded[filter_pos], 0x21);
+        assert_eq!(encoded[filter_pos + 1], 1);
+        (filter_pos, filter_pos + 2)
+    }
+
+    #[test]
+    fn xz_negative_container_and_length_errors() {
+        let raw = sample();
+        let encoded = encode_frame_body(M1Codec::Xz, &raw, 8 * 1024 * 1024).unwrap();
+
+        // Trailing bytes after footer.
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(
+            decode_frame_body(0x11, raw.len() as u64, &trailing, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+        // Second concatenated stream.
+        let mut twice = encoded.clone();
+        twice.extend_from_slice(&encoded);
+        assert_eq!(
+            decode_frame_body(0x11, raw.len() as u64, &twice, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+        // Truncated footer.
+        let cut = encoded.len() - 4;
+        assert_eq!(
+            decode_frame_body(0x11, raw.len() as u64, &encoded[..cut], 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+        // Corrupted CRC64 check byte.
+        let index_start = encoded.len() - 12 - {
+            let footer = &encoded[encoded.len() - 12..];
+            let backward = read_u32_le(&footer[4..8]).unwrap();
+            (usize::try_from(backward).unwrap() + 1) * 4
+        };
+        let mut bad_check = encoded.clone();
+        // Last block check byte sits immediately before the index start.
+        let last_block_byte = index_start - 1;
+        bad_check[last_block_byte] ^= 0x01;
+        assert_eq!(
+            decode_frame_body(0x11, raw.len() as u64, &bad_check, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+        // raw_len mismatch (both shorter and longer).
+        assert_eq!(
+            decode_frame_body(0x11, raw.len() as u64 - 1, &encoded, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::RawLen
+        );
+        assert_eq!(
+            decode_frame_body(0x11, raw.len() as u64 + 1, &encoded, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::RawLen
+        );
+        // Unknown check id in header flags (and footer/header CRC adjusted).
+        let mut unknown_check = encoded.clone();
+        unknown_check[7] = (unknown_check[7] & 0xF0) | 0x02;
+        let hcrc = crc32(&unknown_check[6..8]);
+        unknown_check[8..12].copy_from_slice(&hcrc.to_le_bytes());
+        assert_eq!(
+            decode_frame_body(0x11, raw.len() as u64, &unknown_check, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+        // Declared budget too small (dict 8 MiB + output + overhead).
+        assert_eq!(
+            decode_frame_body(0x11, raw.len() as u64, &encoded, 4096)
+                .unwrap_err()
+                .code,
+            ErrorCode::LocalBudget
+        );
+
+        // Multi-filter chain (e.g. BCJ + LZMA2) -> E_CODEC.
+        let mut multi_filter = encoded.clone();
+        let (bh_start, _) = xz_block_header(&encoded);
+        multi_filter[bh_start + 1] |= 0x01;
+        fix_xz_block_header_crc(&mut multi_filter);
+        assert_eq!(
+            decode_frame_body(0x11, raw.len() as u64, &multi_filter, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+
+        // Non-LZMA2 filter id -> E_CODEC.
+        let mut non_lzma2 = encoded.clone();
+        let (filter_pos, _) = xz_block_filter_positions(&encoded);
+        non_lzma2[filter_pos] = 0x03;
+        fix_xz_block_header_crc(&mut non_lzma2);
+        assert_eq!(
+            decode_frame_body(0x11, raw.len() as u64, &non_lzma2, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+
+        // 32 MiB LZMA2 dictionary exceeds the local 24 MiB ceiling -> budget
+        // rejection before allocation, even if the archive declares more.
+        let mut big_dict = encoded.clone();
+        let (_, prop_pos) = xz_block_filter_positions(&encoded);
+        big_dict[prop_pos] = 26; // (2 | 0) << (13 + 11) = 32 MiB
+        fix_xz_block_header_crc(&mut big_dict);
+        assert_eq!(
+            validate_xz_layout(&big_dict).unwrap().dict_size,
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            decode_frame_body(0x11, raw.len() as u64, &big_dict, 65_536)
+                .unwrap_err()
+                .code,
+            ErrorCode::LocalBudget
+        );
+
+        // Multi-block XZ stream (index has multiple records) -> E_CODEC.
+        let multi_raw: Vec<u8> = (0..12_000usize).map(|i| (i % 251) as u8).collect();
+        let mut options = XzOptions::with_preset(6);
+        options.lzma_options = LzmaOptions {
+            dict_size: 4096,
+            ..LzmaOptions::with_preset(6)
+        };
+        options.check_type = CheckType::Crc64;
+        options.block_size = std::num::NonZeroU64::new(4096);
+        options.filters.clear();
+        let mut writer = XzWriter::new(Vec::new(), options).unwrap();
+        writer.write_all(&multi_raw).unwrap();
+        let multi_block = writer.finish().unwrap();
+        assert_eq!(
+            decode_frame_body(0x11, multi_raw.len() as u64, &multi_block, 24_576)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+
+        // Declared budget above the local ceiling is still capped locally.
+        assert_eq!(
+            decode_frame_body(0x11, raw.len() as u64, &encoded, 1_000_000)
+                .unwrap()
+                .len(),
+            raw.len()
+        );
+    }
+}

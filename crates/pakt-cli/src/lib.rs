@@ -8,6 +8,7 @@
 pub mod archive;
 pub mod cli;
 pub mod cmd;
+pub mod codec;
 pub mod error;
 pub mod fsutil;
 pub mod hexutil;

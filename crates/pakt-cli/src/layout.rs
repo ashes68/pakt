@@ -1,12 +1,13 @@
 //! M1 brick-directory static validation, O(1) brick reads, multi-brick
 //! manifest assembly and read-only generation-chain checks (M1-E01/E02/E07).
 
+use crate::codec::decode_frame_body;
 use crate::source::BrickSource;
 use pakt_crypto::brick::open_brick;
 use pakt_spec::brick::{BrickHeader, BRICK_FLAG_PARITY};
 use pakt_spec::consts::{
-    BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, FORMAT_VERSION, MAX_BRICK_STORED, SUPERBLOCK_LEN,
-    SUPERBLOCK_TAIL_LEN, SUPERBLOCK_TRAILER_MAGIC,
+    BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, FORMAT_VERSION, MAX_BRICK_STORED, MAX_FRAME_RAW,
+    SUPERBLOCK_LEN, SUPERBLOCK_TAIL_LEN, SUPERBLOCK_TRAILER_MAGIC,
 };
 use pakt_spec::directory::DirectoryEntry;
 use pakt_spec::error::{ErrorCode, PaktError};
@@ -272,23 +273,22 @@ pub fn validate_generation_chain<S: BrickSource + ?Sized>(
     Ok(())
 }
 
-/// Decode the single frame (S1: STORE only) of an opened brick plaintext and
-/// return its raw byte range. Padding must be zero and shorter than `pad_unit`.
-pub fn decode_single_frame_span(
-    opened: &[u8],
-    sb: &Superblock,
-) -> Result<(usize, usize), PaktError> {
+/// Decode the single frame of an opened brick plaintext (STORE, ZSTD or XZ)
+/// and return its decoded raw bytes. Padding must be zero and shorter than
+/// `pad_unit`.
+pub fn decode_single_frame_raw(opened: &[u8], sb: &Superblock) -> Result<Vec<u8>, PaktError> {
     let pad = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
-    if opened.len() % pad != 0 {
+    if pad == 0 || opened.len() % pad != 0 {
         return Err(err(
             ErrorCode::RawLen,
             "brick plaintext length is not pad_unit aligned",
         ));
     }
-    let (frame, used) = FrameHeader::decode(opened)?;
+    let (frame, used) = FrameHeader::decode_m1(opened, u64::from(MAX_FRAME_RAW))?;
+    let body_len = to_usize(frame.body_len, "frame body_len overflow")?;
     let raw_len = to_usize(frame.raw_len, "frame raw_len overflow")?;
     let end = used
-        .checked_add(raw_len)
+        .checked_add(body_len)
         .ok_or_else(|| err(ErrorCode::RawLen, "frame body end overflow"))?;
     if end > opened.len() {
         return Err(err(ErrorCode::RawLen, "frame body truncated"));
@@ -303,10 +303,14 @@ pub fn decode_single_frame_span(
     if padding.iter().any(|&b| b != 0) {
         return Err(err(ErrorCode::RawLen, "frame padding must be zero"));
     }
-    if opened.get(used..end).is_none() {
-        return Err(err(ErrorCode::RawLen, "frame body out of range"));
+    let body = opened
+        .get(used..end)
+        .ok_or_else(|| err(ErrorCode::RawLen, "frame body out of range"))?;
+    let decoded = decode_frame_body(frame.codec_id, frame.raw_len, body, sb.max_decoder_mem_kib)?;
+    if decoded.len() != raw_len {
+        return Err(err(ErrorCode::RawLen, "decoded frame length mismatch"));
     }
-    Ok((used, raw_len))
+    Ok(decoded)
 }
 
 /// Frame interval in a brick's logical byte stream (M1-E03 §4).
@@ -316,14 +320,14 @@ pub struct FrameSpan {
     pub raw_len: u64,
 }
 
-/// Parsed brick plaintext: STORE output bytes plus frame spans.
+/// Parsed brick plaintext: decoded output bytes plus frame spans.
 #[derive(Debug, Clone)]
 pub struct ParsedBrick {
     pub logical: Vec<u8>,
     pub frames: Vec<FrameSpan>,
 }
 
-/// Parse a multi-frame brick plaintext (M1-E03 §2–§4, STORE only in S2).
+/// Parse a multi-frame brick plaintext (M1-E03 §2–§4; STORE/ZSTD/XZ frames).
 ///
 /// The logical byte stream is the concatenation of decoded frame outputs;
 /// padding is zero and shorter than `pad_unit`; at least one frame is required.
@@ -390,16 +394,22 @@ pub fn parse_brick_frames(opened: &[u8], sb: &Superblock) -> Result<ParsedBrick,
         let body = opened
             .get(body_start..body_end)
             .ok_or_else(|| PaktError::new(ErrorCode::RawLen, "frame body out of range"))?;
-        if body.len() != raw_len {
+        let decoded = decode_frame_body(
+            header.codec_id,
+            header.raw_len,
+            body,
+            sb.max_decoder_mem_kib,
+        )?;
+        if decoded.len() != raw_len {
             return Err(PaktError::new(
                 ErrorCode::RawLen,
-                "STORE frame body_len does not equal raw_len",
+                "decoded frame length mismatch",
             ));
         }
         let raw_start = u64::try_from(logical.len())
             .map_err(|_| PaktError::new(ErrorCode::RawLen, "logical stream offset overflow"))?;
         logical.reserve(raw_len);
-        logical.extend_from_slice(body);
+        logical.extend_from_slice(&decoded);
         frames.push(FrameSpan {
             raw_start,
             raw_len: header.raw_len,
@@ -410,20 +420,6 @@ pub fn parse_brick_frames(opened: &[u8], sb: &Superblock) -> Result<ParsedBrick,
         return Err(err(ErrorCode::Frame, "brick plaintext contains no frame"));
     }
     Ok(ParsedBrick { logical, frames })
-}
-
-/// Convenience slice view over [`decode_single_frame_span`].
-pub fn decode_single_frame_raw<'a>(
-    opened: &'a [u8],
-    sb: &Superblock,
-) -> Result<&'a [u8], PaktError> {
-    let (start, len) = decode_single_frame_span(opened, sb)?;
-    let end = start
-        .checked_add(len)
-        .ok_or_else(|| err(ErrorCode::RawLen, "frame body end overflow"))?;
-    opened
-        .get(start..end)
-        .ok_or_else(|| err(ErrorCode::RawLen, "frame body out of range"))
 }
 
 /// Assemble manifest raw bytes from already decoded slices, enforcing M1-E01
@@ -535,7 +531,7 @@ pub fn read_manifest_bytes<S: BrickSource + ?Sized>(
             .checked_add(raw.len())
             .ok_or_else(|| format_err("manifest length overflow"))?;
         out.reserve(next_len - out.len());
-        out.extend_from_slice(raw);
+        out.extend_from_slice(&raw);
     }
     let total_u64 = u64::try_from(out.len()).map_err(|_| format_err("manifest length overflow"))?;
     if total_u64 == 0 {
@@ -1010,32 +1006,102 @@ mod tests {
         let fixture = build_m1_fixture(false).expect("fixture");
         let sb = fixture.superblock;
         let good = frame_plaintext(b"abc").expect("frame plaintext");
-        let (start, len) = decode_single_frame_span(&good, &sb).expect("valid span");
-        assert_eq!(start + len, 9);
         assert_eq!(decode_single_frame_raw(&good, &sb).unwrap(), b"abc");
 
         let mut nonzero = good.clone();
         *nonzero.last_mut().expect("padding") = 1;
         assert_eq!(
-            decode_single_frame_span(&nonzero, &sb).unwrap_err().code,
+            decode_single_frame_raw(&nonzero, &sb).unwrap_err().code,
             ErrorCode::RawLen
         );
         let mut overlong_padding = good;
         overlong_padding.extend_from_slice(&vec![0u8; 4096]);
         assert_eq!(
-            decode_single_frame_span(&overlong_padding, &sb)
+            decode_single_frame_raw(&overlong_padding, &sb)
                 .unwrap_err()
                 .code,
             ErrorCode::RawLen
         );
         // Unknown codec in the frame header -> E_CODEC.
         let mut bad_codec = frame_plaintext(b"abc").expect("frame plaintext");
-        bad_codec[0] = 0x10;
+        bad_codec[0] = 0x02;
         assert_eq!(
-            decode_single_frame_span(&bad_codec, &sb).unwrap_err().code,
+            decode_single_frame_raw(&bad_codec, &sb).unwrap_err().code,
             ErrorCode::Codec
         );
-        assert_ne!(CODEC_ID_STORE, 0x10);
+        assert_ne!(CODEC_ID_STORE, 0x02);
+    }
+
+    #[test]
+    fn single_and_multi_frame_decoders_accept_zstd_and_xz() {
+        use crate::codec::{encode_frame_body, M1Codec};
+        let fixture = build_m1_fixture(false).expect("fixture");
+        let sb = fixture.superblock;
+        let build_frame = |codec: M1Codec, raw: &[u8]| -> Vec<u8> {
+            let body = encode_frame_body(codec, raw, sb.max_frame_raw).expect("encode body");
+            let header = FrameHeader {
+                codec_id: codec.codec_id(),
+                raw_len: raw.len() as u64,
+                body_len: body.len() as u64,
+            };
+            let mut hdr = [0u8; 32];
+            let n = header.encode_m1(&mut hdr).expect("encode header");
+            let mut out = Vec::with_capacity(n + body.len());
+            out.extend_from_slice(&hdr[..n]);
+            out.extend_from_slice(&body);
+            out
+        };
+        let pad = TEST_PAD_UNIT as usize;
+
+        // Single compressed manifest-style frame decodes to exact raw bytes.
+        let raw = b"pakt compressed manifest frame payload";
+        for codec in [M1Codec::Zstd, M1Codec::Xz] {
+            let frame = build_frame(codec, raw);
+            let mut plain = frame.clone();
+            plain.resize(plain.len().div_ceil(pad) * pad, 0);
+            assert_eq!(decode_single_frame_raw(&plain, &sb).unwrap(), raw);
+
+            // Wrong declared raw_len -> E_RAW_LEN.
+            let body = encode_frame_body(codec, raw, sb.max_frame_raw).unwrap();
+            let bad_header = FrameHeader {
+                codec_id: codec.codec_id(),
+                raw_len: raw.len() as u64 + 1,
+                body_len: body.len() as u64,
+            };
+            let mut hdr = [0u8; 32];
+            let n = bad_header.encode_m1(&mut hdr).unwrap();
+            let mut bad = Vec::new();
+            bad.extend_from_slice(&hdr[..n]);
+            bad.extend_from_slice(&body);
+            bad.resize(bad.len().div_ceil(pad) * pad, 0);
+            assert_eq!(
+                decode_single_frame_raw(&bad, &sb).unwrap_err().code,
+                ErrorCode::RawLen
+            );
+        }
+
+        // Mixed compressed frames in one data brick preserve spans and order.
+        let first = build_frame(M1Codec::Zstd, b"hello compressed");
+        let second = build_frame(M1Codec::Xz, b" world xz");
+        let mut brick = Vec::new();
+        brick.extend_from_slice(&first);
+        brick.extend_from_slice(&second);
+        brick.resize(brick.len().div_ceil(pad) * pad, 0);
+        let parsed = parse_brick_frames(&brick, &sb).expect("mixed compressed brick");
+        assert_eq!(parsed.logical, b"hello compressed world xz");
+        assert_eq!(
+            parsed.frames,
+            vec![
+                FrameSpan {
+                    raw_start: 0,
+                    raw_len: 16
+                },
+                FrameSpan {
+                    raw_start: 16,
+                    raw_len: 9
+                }
+            ]
+        );
     }
 
     fn prev_superblock_buffer() -> [u8; SUPERBLOCK_LEN] {

@@ -5,8 +5,9 @@
 //! Empty files use the documented 1-brick layout (manifest brick only), see
 //! `docs/Pakt-M0-勘误-v0.4.2.md`.
 
+use crate::codec::{encode_frame_body, M1Codec};
 use crate::layout::{
-    assemble_manifest_slices, decode_single_frame_span, parse_brick_frames, read_brick,
+    assemble_manifest_slices, decode_single_frame_raw, parse_brick_frames, read_brick,
     validate_generation_chain, validate_static_directory, FrameSpan,
 };
 use crate::source::{BrickSource, MemorySource};
@@ -462,6 +463,7 @@ pub struct M1PackOptions {
     pub max_frame_raw: u32,
     pub max_decoder_mem_kib: u32,
     pub name_policy: u8,
+    pub codec: M1Codec,
 }
 
 impl Default for M1PackOptions {
@@ -471,6 +473,7 @@ impl Default for M1PackOptions {
             max_frame_raw: M1_MAX_FRAME_RAW,
             max_decoder_mem_kib: M1_MAX_DECODER_MEM_KIB,
             name_policy: NAME_POLICY_PORTABLE,
+            codec: M1Codec::Store,
         }
     }
 }
@@ -484,10 +487,25 @@ pub struct M1PackInput<'a> {
     pub secret: Secret<'a>,
 }
 
-fn m1_frame_header_len(raw_len: u64) -> Result<usize, PaktError> {
-    let header = FrameHeader::store(raw_len);
-    let mut buf = [0u8; 16];
-    header.encode(&mut buf)
+fn encode_m1_frame(codec: M1Codec, raw: &[u8], max_frame_raw: u32) -> Result<Vec<u8>, PaktError> {
+    let body = encode_frame_body(codec, raw, max_frame_raw)?;
+    let raw_len = u64::try_from(raw.len()).map_err(|_| format_err("frame raw length overflow"))?;
+    let body_len =
+        u64::try_from(body.len()).map_err(|_| format_err("frame body length overflow"))?;
+    let header = FrameHeader {
+        codec_id: codec.codec_id(),
+        raw_len,
+        body_len,
+    };
+    let mut hdr = [0u8; 32];
+    let hdr_len = header.encode_m1(&mut hdr)?;
+    let total = hdr_len
+        .checked_add(body.len())
+        .ok_or_else(|| format_err("encoded frame size overflow"))?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&hdr[..hdr_len]);
+    out.extend_from_slice(&body);
+    Ok(out)
 }
 
 fn padded_len(len: usize, pad: usize) -> Result<usize, PaktError> {
@@ -495,27 +513,27 @@ fn padded_len(len: usize, pad: usize) -> Result<usize, PaktError> {
         .ok_or_else(|| format_err("brick plaintext padding overflow"))
 }
 
-fn build_m1_brick_plaintext(frames: &[&[u8]], pad: usize) -> Result<Vec<u8>, PaktError> {
+fn build_m1_brick_plaintext(frames: &[Vec<u8>], pad: usize) -> Result<Vec<u8>, PaktError> {
     if frames.is_empty() {
         return Err(err(
             ErrorCode::Frame,
             "brick must contain at least one frame",
         ));
     }
-    let mut out = Vec::new();
+    let mut total = 0usize;
     for frame in frames {
         if frame.is_empty() {
-            return Err(err(ErrorCode::Frame, "frame raw payload must not be empty"));
+            return Err(err(ErrorCode::Frame, "encoded frame must not be empty"));
         }
-        let header = FrameHeader::store(
-            u64::try_from(frame.len()).map_err(|_| format_err("frame length overflow"))?,
-        );
-        let mut hdr = [0u8; 16];
-        let hdr_len = header.encode(&mut hdr)?;
-        out.extend_from_slice(&hdr[..hdr_len]);
+        total = total
+            .checked_add(frame.len())
+            .ok_or_else(|| format_err("brick plaintext size overflow"))?;
+    }
+    let padded = padded_len(total, pad)?;
+    let mut out = Vec::with_capacity(padded);
+    for frame in frames {
         out.extend_from_slice(frame);
     }
-    let padded = padded_len(out.len(), pad)?;
     out.resize(padded, 0);
     Ok(out)
 }
@@ -591,8 +609,8 @@ pub fn build_m1_archive_with_options(
         });
     }
 
-    let mut data_bricks: Vec<Vec<&[u8]>> = Vec::new();
-    let mut current_frames: Vec<&[u8]> = Vec::new();
+    let mut data_bricks: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut current_frames: Vec<Vec<u8>> = Vec::new();
     let mut current_raw = 0u64;
     let mut current_plain = 0usize;
     let mut extents: Vec<Extent> = Vec::new();
@@ -608,10 +626,8 @@ pub fn build_m1_archive_with_options(
         for chunk in entry.data.chunks(max_raw) {
             let chunk_len =
                 u64::try_from(chunk.len()).map_err(|_| format_err("chunk length overflow"))?;
-            let header_len = m1_frame_header_len(chunk_len)?;
-            let frame_plain = header_len
-                .checked_add(chunk.len())
-                .ok_or_else(|| format_err("frame plaintext size overflow"))?;
+            let encoded_frame = encode_m1_frame(options.codec, chunk, options.max_frame_raw)?;
+            let frame_plain = encoded_frame.len();
 
             let candidate_raw = current_raw
                 .checked_add(chunk_len)
@@ -652,7 +668,7 @@ pub fn build_m1_archive_with_options(
                 raw_offset: current_raw,
                 length: chunk_len,
             });
-            current_frames.push(chunk);
+            current_frames.push(encoded_frame);
             current_raw = candidate_raw;
             current_plain = candidate_plain;
         }
@@ -665,7 +681,7 @@ pub fn build_m1_archive_with_options(
         archive_uuid: input.uuid,
         created_ns: input.created_ns,
         generator: M1_GENERATOR,
-        tier_id: 0,
+        tier_id: u16::from(options.codec.tier_id()),
         pad_unit: options.pad_unit,
         max_decoder_mem_kib: options.max_decoder_mem_kib,
         cover_ratio_bp: 0,
@@ -699,7 +715,8 @@ pub fn build_m1_archive_with_options(
         brick_plaintexts.push(build_m1_brick_plaintext(frames, pad)?);
     }
     for chunk in &manifest_chunks {
-        brick_plaintexts.push(build_m1_brick_plaintext(&[*chunk], pad)?);
+        let frame = encode_m1_frame(M1Codec::Store, chunk, options.max_frame_raw)?;
+        brick_plaintexts.push(build_m1_brick_plaintext(&[frame], pad)?);
     }
 
     let zero_dek = Zeroizing::new([0u8; 32]);
@@ -900,16 +917,9 @@ pub fn verify_and_open_source<S: BrickSource + ?Sized>(
         }
         let is_manifest = i >= sb.manifest_brick && i < manifest_end;
         if is_manifest {
-            let (raw_start, raw_len) = decode_single_frame_span(&opened, &sb)?;
-            let raw_end = raw_start
-                .checked_add(raw_len)
-                .ok_or_else(|| format_err("manifest frame body out of range"))?;
-            let logical = opened
-                .get(raw_start..raw_end)
-                .ok_or_else(|| format_err("manifest frame body out of range"))?
-                .to_vec();
-            let raw_len_u64 =
-                u64::try_from(raw_len).map_err(|_| format_err("manifest frame length overflow"))?;
+            let logical = decode_single_frame_raw(&opened, &sb)?;
+            let raw_len_u64 = u64::try_from(logical.len())
+                .map_err(|_| format_err("manifest frame length overflow"))?;
             bricks.push(OpenedBrick {
                 logical,
                 frames: vec![FrameSpan {
@@ -1772,6 +1782,7 @@ mod tests {
             max_frame_raw,
             max_decoder_mem_kib: M1_MAX_DECODER_MEM_KIB,
             name_policy: NAME_POLICY_PORTABLE,
+            codec: M1Codec::Store,
         }
     }
 
@@ -1917,6 +1928,50 @@ mod tests {
             verify_and_open(&pw_archive, Secret::Password("m1-pw"), None).expect("verify pw");
         assert_eq!(pw_verified.entries.len(), 2);
         assert_eq!(pw_verified.entries[1].data, a);
+    }
+
+    #[test]
+    fn m1_builder_codec_roundtrips_and_records_tier_id() {
+        let payload: Vec<u8> = (0..3000usize)
+            .map(|i| b"2026-12-22 pakt codec line\n"[i % 25])
+            .collect();
+        let empty: Vec<u8> = Vec::new();
+        let entries = vec![
+            m1_entry("data.log", 1, &payload, TS + 2),
+            m1_entry("empty.bin", 1, &empty, TS + 1),
+            m1_entry("dir", 2, b"", TS + 3),
+        ];
+        let input = m1_input(&entries, Secret::Plaintext);
+        for (codec, tier_id) in [(M1Codec::Store, 0u16), (M1Codec::Zstd, 1), (M1Codec::Xz, 2)] {
+            let options = M1PackOptions {
+                codec,
+                max_frame_raw: 512,
+                ..m1_options(512)
+            };
+            let bytes =
+                build_m1_archive_with_options(&input, &options).expect("codec archive build");
+            let verified = verify_and_open(&bytes, Secret::Plaintext, None).expect("verify");
+            let data = verified
+                .entries
+                .iter()
+                .find(|entry| entry.path == "data.log")
+                .expect("data entry");
+            assert_eq!(data.data, payload);
+            let empty_entry = verified
+                .entries
+                .iter()
+                .find(|entry| entry.path == "empty.bin")
+                .expect("empty entry");
+            assert!(empty_entry.data.is_empty());
+            let sb = select_from_tail(&bytes[bytes.len() - SUPERBLOCK_TAIL_LEN..])
+                .expect("select superblock")
+                .superblock;
+            let manifest =
+                crate::layout::read_manifest_bytes(&MemorySource::new(&bytes), &sb, &[0u8; 32])
+                    .expect("manifest");
+            let view = decode_manifest(&manifest).expect("decode manifest");
+            assert_eq!(view.meta.tier_id, tier_id);
+        }
     }
 
     #[test]

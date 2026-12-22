@@ -1,4 +1,4 @@
-use crate::consts::{CODEC_ID_STORE, MAX_FRAME_RAW};
+use crate::consts::{CODEC_ID_STORE, CODEC_ID_XZ_PASSTHRU, CODEC_ID_ZSTD_PASSTHRU, MAX_FRAME_RAW};
 use crate::error::{ErrorCode, PaktError};
 use crate::varint;
 
@@ -58,10 +58,63 @@ impl FrameHeader {
         Ok(pos)
     }
 
+    fn validate_m1(&self) -> Result<(), PaktError> {
+        if self.raw_len == 0 || self.raw_len > MAX_FRAME_RAW as u64 {
+            return Err(PaktError::new(ErrorCode::Frame, "raw_len out of range"));
+        }
+        match self.codec_id {
+            CODEC_ID_STORE => {
+                if self.body_len != self.raw_len {
+                    return Err(PaktError::new(
+                        ErrorCode::Frame,
+                        "STORE body_len must equal raw_len",
+                    ));
+                }
+            }
+            CODEC_ID_ZSTD_PASSTHRU | CODEC_ID_XZ_PASSTHRU => {
+                if self.body_len == 0 {
+                    return Err(PaktError::new(
+                        ErrorCode::Frame,
+                        "compressed body_len must be positive",
+                    ));
+                }
+            }
+            _ => {
+                return Err(PaktError::new(
+                    ErrorCode::Codec,
+                    "unsupported codec in M1 frame header",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Encode an M1 frame header (empty codec params, flags and filters zero).
+    pub fn encode_m1(&self, out: &mut [u8]) -> Result<usize, PaktError> {
+        self.validate_m1()?;
+        let needed = 4 + varint::encoded_len(self.raw_len) + varint::encoded_len(self.body_len);
+        if out.len() < needed {
+            return Err(PaktError::new(
+                ErrorCode::Arg,
+                "frame header output buffer too small",
+            ));
+        }
+        out[0] = self.codec_id;
+        out[1] = 0; // frame_flags
+        out[2] = 0; // filter_count
+        out[3] = 0; // param_count varint
+        let mut pos = 4;
+        pos += varint::encode(self.raw_len, &mut out[pos..])?;
+        pos += varint::encode(self.body_len, &mut out[pos..])?;
+        Ok(pos)
+    }
+
     /// M1 frame header decode with a superblock-scoped `max_frame_raw` limit.
     ///
-    /// M1-S2 supports STORE only; codecs 0x10/0x11 are introduced in M1-S4.
-    /// `filter_count` and `frame_flags` must be zero (M2 filters not enabled).
+    /// Supports STORE (`0x00`), ZSTD-PASSTHRU (`0x10`) and XZ-PASSTHRU
+    /// (`0x11`). `filter_count` and `frame_flags` must be zero (M2 filters
+    /// not enabled). Codec params: STORE/XZ must be empty; ZSTD accepts
+    /// empty or one zero param (`Dictionary_ID=0`), other values are rejected.
     pub fn decode_m1(input: &[u8], max_frame_raw: u64) -> Result<(Self, usize), PaktError> {
         if input.len() < 4 {
             return Err(PaktError::new(
@@ -70,10 +123,13 @@ impl FrameHeader {
             ));
         }
         let codec_id = input[0];
-        if codec_id != CODEC_ID_STORE {
+        if !matches!(
+            codec_id,
+            CODEC_ID_STORE | CODEC_ID_ZSTD_PASSTHRU | CODEC_ID_XZ_PASSTHRU
+        ) {
             return Err(PaktError::new(
                 ErrorCode::Codec,
-                "unsupported codec in M1-S2 frame header",
+                "unsupported codec in M1 frame header",
             ));
         }
         if input[1] != 0 {
@@ -88,11 +144,34 @@ impl FrameHeader {
         }
         let (param_count, param_used) = varint::decode(&input[3..])?;
         let mut pos = 3 + param_used;
-        if param_count != 0 {
-            return Err(PaktError::new(
-                ErrorCode::Frame,
-                "STORE codec_params must be empty",
-            ));
+        match codec_id {
+            CODEC_ID_STORE | CODEC_ID_XZ_PASSTHRU => {
+                if param_count != 0 {
+                    return Err(PaktError::new(
+                        ErrorCode::Frame,
+                        "codec_params must be empty for this codec",
+                    ));
+                }
+            }
+            CODEC_ID_ZSTD_PASSTHRU => {
+                if param_count > 1 {
+                    return Err(PaktError::new(
+                        ErrorCode::Frame,
+                        "zstd codec_params accepts at most one param",
+                    ));
+                }
+                if param_count == 1 {
+                    let (param, used) = varint::decode(&input[pos..])?;
+                    pos += used;
+                    if param != 0 {
+                        return Err(PaktError::new(
+                            ErrorCode::Codec,
+                            "zstd codec_params[0] must be zero",
+                        ));
+                    }
+                }
+            }
+            _ => {}
         }
         let (raw_len, raw_used) = varint::decode(&input[pos..])?;
         pos += raw_used;
@@ -102,20 +181,14 @@ impl FrameHeader {
         if raw_len == 0 || raw_len > limit {
             return Err(PaktError::new(ErrorCode::Frame, "raw_len out of M1 range"));
         }
-        if body_len != raw_len {
-            return Err(PaktError::new(
-                ErrorCode::Frame,
-                "STORE body_len must equal raw_len",
-            ));
-        }
         let header = Self {
             codec_id,
             raw_len,
             body_len,
         };
+        header.validate_m1()?;
         Ok((header, pos))
     }
-
     pub fn decode(input: &[u8]) -> Result<(Self, usize), PaktError> {
         if input.len() < 4 {
             return Err(PaktError::new(
@@ -282,6 +355,67 @@ mod tests {
             FrameHeader::decode_m1(&[0, 0, 0], 8).unwrap_err().code,
             ErrorCode::Truncated
         );
+    }
+
+    #[test]
+    fn m1_frame_header_codec_params_and_body_len_rules() {
+        // ZSTD without params and with the allowed single param [0].
+        let (zstd, used) =
+            FrameHeader::decode_m1(&[0x10, 0, 0, 0, 5, 9], 8).expect("zstd empty params");
+        assert_eq!(
+            zstd,
+            FrameHeader {
+                codec_id: 0x10,
+                raw_len: 5,
+                body_len: 9
+            }
+        );
+        assert_eq!(used, 6);
+        let (zstd_param0, used) =
+            FrameHeader::decode_m1(&[0x10, 0, 0, 1, 0, 5, 9], 8).expect("zstd zero param");
+        assert_eq!(zstd_param0, zstd);
+        assert_eq!(used, 7);
+        // Non-zero dictionary reference -> E_CODEC; >1 params -> E_FRAME.
+        assert_eq!(
+            FrameHeader::decode_m1(&[0x10, 0, 0, 1, 1, 5, 9], 8)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+        assert_eq!(
+            FrameHeader::decode_m1(&[0x10, 0, 0, 2, 0, 0, 5, 9], 8)
+                .unwrap_err()
+                .code,
+            ErrorCode::Frame
+        );
+        // XZ params must be empty; body_len 0 invalid.
+        let (xz, used) = FrameHeader::decode_m1(&[0x11, 0, 0, 0, 5, 9], 8).expect("xz header");
+        assert_eq!(xz.codec_id, 0x11);
+        assert_eq!(used, 6);
+        assert_eq!(
+            FrameHeader::decode_m1(&[0x11, 0, 0, 1, 0, 5, 9], 8)
+                .unwrap_err()
+                .code,
+            ErrorCode::Frame
+        );
+        assert_eq!(
+            FrameHeader::decode_m1(&[0x11, 0, 0, 0, 5, 0], 8)
+                .unwrap_err()
+                .code,
+            ErrorCode::Frame
+        );
+        // Encode uses empty params and body_len distinct from raw_len for codecs.
+        let header = FrameHeader {
+            codec_id: 0x10,
+            raw_len: 5,
+            body_len: 9,
+        };
+        let mut buf = [0u8; 16];
+        let len = header.encode_m1(&mut buf).expect("encode");
+        assert_eq!(&buf[..len], &[0x10, 0, 0, 0, 5, 9]);
+        let (decoded, used) = FrameHeader::decode_m1(&buf[..len], 8).expect("decode");
+        assert_eq!(decoded, header);
+        assert_eq!(used, len);
     }
 
     #[test]

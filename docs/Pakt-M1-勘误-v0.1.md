@@ -70,6 +70,7 @@
    - `body` 必须恰为一个非 skippable 的 zstd 帧：`body[0..4]` 即魔数 `28 B5 2F FD`；不得含 skippable frame（`50..5F 2A 4D 18`）、不得串联第二帧、帧末尾必须恰为 `body_len`（无尾部多余字节）→ 违反 `E_CODEC`。
    - 帧头 `Dictionary_ID` 必须为 0（非 0 → `E_CODEC`）；按帧头声明的窗口大小预检：`window_size + 解码工作集 > max_decoder_mem_kib` 或超本地预算 → `E_LOCAL_BUDGET`（在分配窗口缓冲前拒绝；工作集口径在 M1-S4 实测记录并写进 bench 说明）。
    - 解压输出必须恰为 `raw_len` 且解码器不得写出超过 `raw_len` 字节（超长立即中止）：不符 → `E_RAW_LEN`；块结构/校验（若帧带 checksum）/截断错误 → `E_CODEC`。
+4. 实现注（M1-S4）：`structured-zstd =0.5.0` 已满足上述约束，无需回退 C 绑定。编码用 `FrameCompressor` level 3 并写 FCS 与 content checksum，输出前校验 Dictionary_ID 缺省、窗口 ≤ `max_frame_raw`、FCS=`raw_len`；解码用 `read_frame_header_info` + `find_frame_compressed_size` 验证单帧/边界/字典/窗口，`FrameDecoder` 显式 `ContentChecksum::Verify`；FCS 允许 Unknown（输出仍按 `raw_len` 限制），预算预检在 `FrameDecoder` 分配前执行。
 
 ## 5. M1-E05 XZ-PASSTHRU（0x11）参数子集与拒绝路径
 
@@ -80,6 +81,11 @@
    - 流必须自 `body[0]` 起为一个完整 XZ 流：12 B Stream Header（魔数 `FD 37 7A 58 5A 00`，flags 合法且 CRC32 通过）；恰 1 个 Block；Block Header 过滤器链恰 1 项且为 LZMA2（ID `0x21`），其它过滤器（BCJ 等）或多项 → `E_CODEC`；check 类型取 XZ 标准值（0x00 None、0x01 CRC32、0x04 CRC64、0x0A SHA-256），未知 → `E_CODEC`；Index 与 Stream Footer（`YZ`）必须恰在 `body_len` 处结束，Footer 之后不得有流填充或多余字节，不得串联第二个流 → `E_CODEC`。
    - 由 LZMA2 properties 解析 `dict_size`；`dict_size + 解码工作集 > max_decoder_mem_kib` 或超本地预算 → `E_LOCAL_BUDGET`（在分配字典缓冲前预检）。
    - 解压输出必须恰为 `raw_len`（超出立即中止）→ `E_RAW_LEN`；截断、校验失败、索引不符、格式错误 → `E_CODEC`。
+4. 实现注（M1-S4）：`lzma-rust2 =0.27.0` 已满足约束，无需回退 liblzma 绑定。编码用 `XzWriter` preset 6、CRC64、单 Block、清空 filters，LZMA2 字典取不小于 `max_frame_raw` 的 2 的幂（最小 4096、上限 8 MiB）；解码先用 `validate_xz_layout` 校验 Stream Header/Block Header（含可选 size 字段、padding 全零、单 LZMA2 过滤器）/Index/Stream Footer 与精确 `body_len` 边界并解析 `dict_size`，随后预检预算，再用 `XzReader::new_mem_limit` 读取至 `raw_len`（超长立即 `E_RAW_LEN`），结束时要求游标恰为 `body_len` 且输出长度恰为 `raw_len`。32 MiB 字典/窗口帧在预检阶段以 `E_LOCAL_BUDGET` 拒绝（分配前），不会进入高内存路径；编码默认 8 MiB 字典档。
+5. 工作集口径与实测（M1-S4，供 M1-A11）：
+   - 有效预算 = `min(超块 max_decoder_mem_kib, 24576 KiB)`；预检需求 = `ceil(window_or_dict / 1024) + ceil(raw_len / 1024) + CODEC_WORKSPACE_OVERHEAD_KIB(2048)`；超过有效预算 → `E_LOCAL_BUDGET`；XZ 另要求 `lzma2_get_memory_usage(dict) <= 有效预算`。预检先于窗口/字典/输出分配。
+   - 探针口径：预读帧体后采样进程基线工作集，解码并持有输出后采样峰值工作集，取峰值增量；覆盖输出 `raw_len`、窗口/字典与解码器状态/分配器余量，不含 KDF、清单解析与输入帧体缓冲。
+   - 2026-12-22 本机实测（Windows 10，i5-10400，release；原始 8 MiB，窗口/字典 8 MiB，5 次）：ZSTD 峰值增量中位 8,452 KiB（最大 8,452）；XZ 中位 17,588 KiB（最大 17,592）；均 ≤ 声明 24,576 KiB。按公式该档最坏预算 8,192 + 8,192 + 2,048 = 18,432 KiB ≤ 24,576 KiB；实测 XZ 在 dict+输出之外的增量约 1,204 KiB，由 2,048 KiB 余量覆盖。原始 JSON：`docs/bench-results/m1/decoder-mem-20261222.json`；复现：`pwsh -File tools/measure_m1_decoder_mem.ps1`（构建 `crates/pakt-cli/examples/mem_probe.rs`）。
 
 ## 6. M1-E06 路径策略：NFC、大小写折叠与 name_policy
 
@@ -126,4 +132,5 @@
 | NFC | unicode-normalization | =0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 | M1-S3 |
 | 大小写折叠 | caseless | =0.2.2 | MIT | M1-S3 |
 
+- M1-S4 依赖落地（2026-12-22）：`structured-zstd =0.5.0`（Apache-2.0）与 `lzma-rust2 =0.27.0`（Apache-2.0）精确 pin 于 `pakt-cli`，均为纯 Rust、无 C 构建依赖；`deny.toml` 许可白名单无需再增项。`cargo deny check`：advisories/bans/licenses/sources 全 ok（新增传递依赖带来 `block-buffer`/`cpufeatures`/`crypto-common`/`digest`/`sha2` 双版本 warning，按 `multiple-versions="warn"` 仅告警）；`cargo audit --deny warnings`：55 包 0 漏洞。`structured-zstd` 保持默认 features（含 `cli`/`dict-builder`/`ldm` 等），本阶段不额外裁剪以降低回归风险。
 - 偏离登记：规格 v0.7 §10 曾写“ZSTD-PASSTHRU 用 `zstd`（C 绑定）”。M1-S0 评估：本机 rustup 仅 `stable-x86_64-pc-windows-gnu`，无 C 编译器（无 gcc/cl/clang），任何 `*-sys` C 绑定都会让本地 `cargo test` 无法运行；且纯 Rust 依赖利于后续 Android/交叉编译。故 M1 首选纯 Rust `structured-zstd =0.5.0`（Apache-2.0，上游 CI 强制与参考 C zstd 双向互操作）。M1-S4 用参考 zstd 产物做互操作与负向向量；若其窗口上限/单帧校验接口不满足本勘误，则回退 `zstd` C 绑定（精确 pin + 本机补 C 工具链），并在 M1 签核记录披露。XZ 同理：首选 `lzma-rust2`，不满足则回退 liblzma 绑定。

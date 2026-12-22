@@ -4,6 +4,19 @@
 
 ## M1（2026-12-22 ~ ）— 可用归档 MVP
 
+### M1-S4 zstd/XZ 透传编解码、严格容器校验与解码内存预算（2026-12-22）
+
+- 依赖：`pakt-cli` 精确 pin `structured-zstd = "=0.5.0"`（Apache-2.0）与 `lzma-rust2 = "=0.27.0"`（Apache-2.0），`Cargo.lock` 更新；两者均为纯 Rust、无 C 构建依赖，`deny.toml` 现有白名单已覆盖（`cargo deny check` 四种检查 ok，`cargo audit --deny warnings` 55 包 0 漏洞）。
+- 新增 `pakt-cli/src/codec.rs`（`M1Codec::{Store,Zstd,Xz}`、`codec_id`/`tier_id`/`parse_cli`、`encode_frame_body`/`decode_frame_body`）：
+  - `0x10 ZSTD-PASSTHRU`：编码为恰 1 个标准 zstd 帧（FCS=`raw_len`、Dictionary_ID 省略、窗口 ≤ `max_frame_raw`、level 3、写 content checksum、`codec_params` 空）；解码强制魔数、单帧且恰在 `body_len` 结束、拒绝 skippable/串联/尾随/非零 Dictionary_ID，允许 FCS 未知（按 `raw_len` 校验输出），按帧头窗口预检预算后再分配。
+  - `0x11 XZ-PASSTHRU`：编码为单流、恰 1 Block、仅 LZMA2、CRC64（`check_id=0x04`）、无流填充/尾随、`codec_params` 空；LZMA2 字典取不小于 `max_frame_raw` 的 2 的幂（最小 4096、上限 8 MiB，默认 8 MiB）。解码先手写校验 Stream Header/Block Header/过滤器链（恰 1 项 LZMA2）/Index/Stream Footer、标志与 CRC32/索引记录与可选 size 字段、块 padding 全零与精确 `body_len` 边界（未知 check、BCJ/多过滤/多 Block/多流/尾随/截断/索引不符均 `E_CODEC`），从 props 解析 `dict_size` 后预检预算（分配前 `E_LOCAL_BUDGET`），读取时以 `raw_len` 为上限（超长立即 `E_RAW_LEN`）。
+  - 预算口径：有效上限 `min(sb.max_decoder_mem_kib, 24576)`；`预检需求 = ceil(window_or_dict/1024) + ceil(raw_len/1024) + 2048 KiB`（`CODEC_WORKSPACE_OVERHEAD_KIB=2048`），XZ 另比较 `lzma2_get_memory_usage(dict)`；超限 `E_LOCAL_BUDGET`。工作集实测（Windows i5-10400 release 探针，8 MiB 原始数据 + 8 MiB 窗口/字典，5 次）：ZSTD 峰值增量中位 **8,452 KiB**、XZ **17,588 KiB**（最大 17,592 KiB），均 ≤ 声明 24,576 KiB，记录于 `docs/bench-results/m1/decoder-mem-20261222.json`；探针为 `crates/pakt-cli/examples/mem_probe.rs` + `tools/measure_m1_decoder_mem.ps1`。
+- `pakt-spec/src/frame.rs`：`FrameHeader::decode_m1` 扩展接受 `0x10/0x11` 与对应 `codec_params` 规则（ZSTD 仅空或 `[0]`，`params[0]≥1` `E_CODEC`、`param_count>1` `E_FRAME`；STORE/XZ 非空 `E_FRAME`；压缩 codec `body_len>0`），新增 `validate_m1`/`encode_m1`；M0 `encode/decode` 路径未改，黄金向量逐字节不变。
+- `pakt-cli/src/layout.rs`、`archive.rs`、`cmd/pack.rs`：单帧/多帧/manifest 解码接入 codec（压缩帧与 STORE/XZ 混合数据砖可用）；`M1PackOptions.codec` 默认 `Store`，builder 数据帧按选项编码、清单砖固定 STORE、`META.tier_id` 映射 store→0/zstd→1/xz→2；`pack` 新增 `--codec <store|zstd|xz>`（缺值/重复/非法值 `E_ARG` 退出 2，不产生产物）。
+- 测试与互操作证据：`codec` 单测 6 项覆盖往返与负向（skippable/尾随/串联/截断/校验翻转/Dictionary_ID/未知 check/多过滤/非 LZMA2/多 Block/多流/32 MiB 字典或窗口超预算/声明预算过小/未知 FCS 可解）；`frame` 规则单测、`layout` 压缩/混合帧测试、`archive` 三 codec 往返+tier_id 测试、CLI `--codec` 往返+参数错误测试；新增 `tests/codec_interop.rs`：内嵌参考工具生成帧离线解码 + 当本机有 `zstd 1.6.0`/`xz 5.8.5` 时做双向互操作（Pakt 帧被参考 CLI 接受并还原，参考 CLI 帧被 Pakt 解码器接受；本机 5 项均实际执行通过）。
+- 本地门禁（Windows，rustc 1.100.1 / MSVC）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **147 passed, 0 failed**（`pakt-cli` 单测 42 + CLI 集成 12 + codec 互操作 2 + `pakt-conformance` 10 + `pakt-crypto` 24 + `pakt-spec` 53 + 属性 4；较 M1-S3 +12）；`vectors/v0` 13/13、`vectors/v1` 1/1、release CLI 构建通过；`cargo deny check` 四种检查 ok（新增传递依赖带来 `block-buffer`/`cpufeatures`/`crypto-common`/`digest`/`sha2` 双版本 warning，按 `multiple-versions="warn"` 仅告警）、`cargo audit --deny warnings` 55 包 0 漏洞。
+- 兼容与边界：`docs/spec-pakt-1.md` 与 `vectors/v0/` 未改，未新增 `vectors/v1` 条目；S4 尚未推送，待用户确认后观察双平台 CI；本机声明的 `max_decoder_mem_kib=24576` 会以 `E_LOCAL_BUDGET` 拒绝 32 MiB 字典/窗口的 XZ 帧（预检先于分配），编码默认字典为 8 MiB 档；10 GiB 混合语料基准、5 次中位原始 JSON、随机读 <100 ms 与 `pakt bench kdf` 证据留 M1-S5。
+
 ### M1-S3 完整路径安全、`--loose-names` 与落盘元数据（2026-12-22）
 
 - 依赖：`pakt-spec` 精确 pin `unicode-normalization = "=0.1.26"`（`(MIT OR Apache-2.0) AND Unicode-3.0`）与 `caseless = "=0.2.2"`（MIT）；`deny.toml` 白名单加入 `Unicode-3.0`；`pakt-spec` 增加 `extern crate alloc` 并使用迭代器形式避免多余分配；`Cargo.lock` 新增 `caseless`、`unicode-normalization`、`tinyvec`。

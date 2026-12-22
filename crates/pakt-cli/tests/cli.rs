@@ -868,6 +868,132 @@ fn assert_no_temp_files_verbatim(dir: &Path) {
     }
 }
 
+#[test]
+fn cli_codec_store_zstd_xz_roundtrip_and_argument_errors() {
+    let dir = TestDir::new("codecs");
+    let input_dir = dir.path().join("tree");
+    fs::create_dir_all(&input_dir).unwrap();
+    let payload: Vec<u8> = (0..5000usize)
+        .map(|i| b"2026-12-22 pakt cli codec line\n"[i % 29])
+        .collect();
+    fs::write(input_dir.join("data.log"), &payload).unwrap();
+    fs::write(input_dir.join("empty.bin"), b"").unwrap();
+
+    for codec in ["store", "zstd", "xz"] {
+        let archive = dir.path().join(format!("{codec}.pakt"));
+        let archive_s = archive.to_str().unwrap();
+        let out = run(
+            &[
+                "pack",
+                "-o",
+                archive_s,
+                "--plaintext",
+                "--codec",
+                codec,
+                input_dir.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "codec={codec} stderr={}",
+            stderr(&out)
+        );
+
+        let out = run(&["verify", archive_s, "--plaintext"], &[]);
+        assert!(
+            out.status.success(),
+            "codec={codec} stderr={}",
+            stderr(&out)
+        );
+        let verify = stdout(&out);
+        assert!(
+            verify.contains("file: tree/data.log (5000 bytes)\n"),
+            "{verify}"
+        );
+
+        let out = run(&["list", archive_s, "--plaintext"], &[]);
+        assert!(
+            out.status.success(),
+            "codec={codec} stderr={}",
+            stderr(&out)
+        );
+        assert_eq!(
+            stdout(&out),
+            "d tree\nf 5000 tree/data.log\nf 0 tree/empty.bin\n"
+        );
+
+        let out_dir = dir.path().join(format!("out-{codec}"));
+        let out = run(
+            &[
+                "extract",
+                archive_s,
+                "-C",
+                out_dir.to_str().unwrap(),
+                "--plaintext",
+            ],
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "codec={codec} stderr={}",
+            stderr(&out)
+        );
+        assert_eq!(
+            fs::read(out_dir.join("tree").join("data.log")).unwrap(),
+            payload
+        );
+        assert_eq!(
+            fs::read(out_dir.join("tree").join("empty.bin")).unwrap(),
+            b""
+        );
+        assert_no_temp_files(&out_dir);
+    }
+
+    let help = run(&["pack", "--help"], &[]);
+    assert!(help.status.success());
+    assert!(stdout(&help).contains("--codec <store|zstd|xz>"));
+
+    let bad_archive = dir.path().join("bad.pakt");
+    let bad_s = bad_archive.to_str().unwrap();
+    let input_s = input_dir.join("data.log");
+    let input_s = input_s.to_str().unwrap();
+    for args in [
+        vec![
+            "pack",
+            "-o",
+            bad_s,
+            "--plaintext",
+            "--codec",
+            "gzip",
+            input_s,
+        ],
+        vec![
+            "pack",
+            "-o",
+            bad_s,
+            "--plaintext",
+            "--codec",
+            "zstd",
+            "--codec",
+            "xz",
+            input_s,
+        ],
+        vec!["pack", "-o", bad_s, "--plaintext", input_s, "--codec"],
+    ] {
+        let out = run(&args, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?} stderr={}",
+            stderr(&out)
+        );
+        assert!(stderr(&out).contains("E_ARG"), "{}", stderr(&out));
+        assert!(!bad_archive.exists());
+    }
+    assert_no_temp_files(dir.path());
+}
+
 #[cfg(unix)]
 #[test]
 fn cli_unix_rejects_nonportable_names_under_both_policies_and_symlinks() {

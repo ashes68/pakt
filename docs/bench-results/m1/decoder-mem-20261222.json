@@ -1,0 +1,115 @@
+{
+  "probe": "M1-S4 single-frame decoder working set (preloaded frame body; baseline sampled after input read; peak sampled after decode)",
+  "date": "2026-12-22",
+  "platform": "Microsoft Windows NT 10.0.19045.0",
+  "cpu": "Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz",
+  "raw_bytes": 8388608,
+  "local_declared_max_decoder_mem_kib": 24576,
+  "tool": "crates/pakt-cli/examples/mem_probe.rs + tools/measure_m1_decoder_mem.ps1",
+  "summary": [
+    {
+      "codec": "zstd",
+      "runs": 5,
+      "median_delta_peak_kib": 8452.0,
+      "max_delta_peak_kib": 8452.0
+    },
+    {
+      "codec": "xz",
+      "runs": 5,
+      "median_delta_peak_kib": 17588.0,
+      "max_delta_peak_kib": 17592.0
+    }
+  ],
+  "runs": [
+    {
+      "codec": "zstd",
+      "run": 1,
+      "frame_bytes": 57030,
+      "baseline_ws_kib": 4948.0,
+      "peak_ws_kib": 13400.0,
+      "delta_peak_kib": 8452.0,
+      "hold_ws_kib": 13396.0
+    },
+    {
+      "codec": "zstd",
+      "run": 2,
+      "frame_bytes": 57030,
+      "baseline_ws_kib": 4944.0,
+      "peak_ws_kib": 13396.0,
+      "delta_peak_kib": 8452.0,
+      "hold_ws_kib": 13392.0
+    },
+    {
+      "codec": "zstd",
+      "run": 3,
+      "frame_bytes": 57030,
+      "baseline_ws_kib": 4948.0,
+      "peak_ws_kib": 13400.0,
+      "delta_peak_kib": 8452.0,
+      "hold_ws_kib": 13396.0
+    },
+    {
+      "codec": "zstd",
+      "run": 4,
+      "frame_bytes": 57030,
+      "baseline_ws_kib": 4972.0,
+      "peak_ws_kib": 13424.0,
+      "delta_peak_kib": 8452.0,
+      "hold_ws_kib": 13420.0
+    },
+    {
+      "codec": "zstd",
+      "run": 5,
+      "frame_bytes": 57030,
+      "baseline_ws_kib": 4952.0,
+      "peak_ws_kib": 13400.0,
+      "delta_peak_kib": 8448.0,
+      "hold_ws_kib": 13396.0
+    },
+    {
+      "codec": "xz",
+      "run": 1,
+      "frame_bytes": 7120,
+      "baseline_ws_kib": 4916.0,
+      "peak_ws_kib": 22504.0,
+      "delta_peak_kib": 17588.0,
+      "hold_ws_kib": 13292.0
+    },
+    {
+      "codec": "xz",
+      "run": 2,
+      "frame_bytes": 7120,
+      "baseline_ws_kib": 4912.0,
+      "peak_ws_kib": 22500.0,
+      "delta_peak_kib": 17588.0,
+      "hold_ws_kib": 13288.0
+    },
+    {
+      "codec": "xz",
+      "run": 3,
+      "frame_bytes": 7120,
+      "baseline_ws_kib": 4900.0,
+      "peak_ws_kib": 22488.0,
+      "delta_peak_kib": 17588.0,
+      "hold_ws_kib": 13260.0
+    },
+    {
+      "codec": "xz",
+      "run": 4,
+      "frame_bytes": 7120,
+      "baseline_ws_kib": 4916.0,
+      "peak_ws_kib": 22508.0,
+      "delta_peak_kib": 17592.0,
+      "hold_ws_kib": 13296.0
+    },
+    {
+      "codec": "xz",
+      "run": 5,
+      "frame_bytes": 7120,
+      "baseline_ws_kib": 4896.0,
+      "peak_ws_kib": 22480.0,
+      "delta_peak_kib": 17584.0,
+      "hold_ws_kib": 13252.0
+    }
+  ]
+}
