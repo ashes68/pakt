@@ -1150,7 +1150,7 @@ mod tests {
 
         // Single compressed manifest-style frame decodes to exact raw bytes.
         let raw = b"pakt compressed manifest frame payload";
-        for codec in [M1Codec::Zstd, M1Codec::Xz] {
+        for codec in [M1Codec::PaktLz, M1Codec::Zstd, M1Codec::Xz] {
             let frame = build_frame(codec, raw);
             let mut plain = frame.clone();
             plain.resize(plain.len().div_ceil(pad) * pad, 0);
@@ -1177,24 +1177,30 @@ mod tests {
         }
 
         // Mixed compressed frames in one data brick preserve spans and order.
-        let first = build_frame(M1Codec::Zstd, b"hello compressed");
-        let second = build_frame(M1Codec::Xz, b" world xz");
+        let first = build_frame(M1Codec::PaktLz, b"hello paktlz");
+        let second = build_frame(M1Codec::Zstd, b" world zstd");
+        let third = build_frame(M1Codec::Xz, b" xz");
         let mut brick = Vec::new();
         brick.extend_from_slice(&first);
         brick.extend_from_slice(&second);
+        brick.extend_from_slice(&third);
         brick.resize(brick.len().div_ceil(pad) * pad, 0);
         let parsed = parse_brick_frames(&brick, &sb).expect("mixed compressed brick");
-        assert_eq!(parsed.logical, b"hello compressed world xz");
+        assert_eq!(parsed.logical, b"hello paktlz world zstd xz");
         assert_eq!(
             parsed.frames,
             vec![
                 FrameSpan {
                     raw_start: 0,
-                    raw_len: 16
+                    raw_len: 12
                 },
                 FrameSpan {
-                    raw_start: 16,
-                    raw_len: 9
+                    raw_start: 12,
+                    raw_len: 11
+                },
+                FrameSpan {
+                    raw_start: 23,
+                    raw_len: 3
                 }
             ]
         );

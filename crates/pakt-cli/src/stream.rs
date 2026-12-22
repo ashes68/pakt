@@ -1354,6 +1354,32 @@ mod tests {
         );
         assert_eq!(filtered_streamed, filtered_in_memory);
         assert_ne!(filtered_streamed, streamed);
+
+        let paktlz_options = M1PackOptions {
+            codec: M1Codec::PaktLz,
+            max_frame_raw: crate::archive::M2_FAST_MAX_FRAME_RAW,
+            ..options
+        };
+        let paktlz_in_memory = build_m1_archive_with_options(
+            &M1PackInput {
+                entries: &pack_entries,
+                created_ns: TS,
+                uuid: UUID,
+                salt: SALT,
+                dek: &DEK,
+                secret: Secret::Plaintext,
+            },
+            &paktlz_options,
+        )
+        .unwrap();
+        let paktlz_streamed = stream_build(
+            &entries,
+            &[&data_a, &data_b, &[]],
+            &paktlz_options,
+            Secret::Plaintext,
+        );
+        assert_eq!(paktlz_streamed, paktlz_in_memory);
+        assert_ne!(paktlz_streamed, streamed);
     }
 
     #[test]

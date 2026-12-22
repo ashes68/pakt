@@ -582,6 +582,8 @@ fn finalize_archive(
 pub const M1_GENERATOR: &str = "pakt-m1";
 pub const M1_PAD_UNIT: u32 = 4096;
 pub const M1_MAX_FRAME_RAW: u32 = 8 * 1024 * 1024;
+/// PaktLZ FAST tier frame ceiling (E-M2-11): 4 MiB.
+pub const M2_FAST_MAX_FRAME_RAW: u32 = 4 * 1024 * 1024;
 pub const M1_MAX_DECODER_MEM_KIB: u32 = 24_576;
 pub const M1_MAX_INPUT_TOTAL: usize = 32 * 1024 * 1024;
 pub const M1_FILE_MODE: u16 = 0o644;
@@ -2196,7 +2198,12 @@ mod tests {
             m1_entry("dir", 2, b"", TS + 3),
         ];
         let input = m1_input(&entries, Secret::Plaintext);
-        for (codec, tier_id) in [(M1Codec::Store, 0u16), (M1Codec::Zstd, 1), (M1Codec::Xz, 2)] {
+        for (codec, tier_id) in [
+            (M1Codec::Store, 0u16),
+            (M1Codec::PaktLz, 1),
+            (M1Codec::Zstd, 1),
+            (M1Codec::Xz, 2),
+        ] {
             let options = M1PackOptions {
                 codec,
                 max_frame_raw: 512,
@@ -2245,7 +2252,12 @@ mod tests {
         .expect("chain");
         let unfiltered = build_m1_archive_with_options(&input, &m1_options(512))
             .expect("unfiltered store archive");
-        for (codec, tier_id) in [(M1Codec::Store, 0u16), (M1Codec::Zstd, 1), (M1Codec::Xz, 2)] {
+        for (codec, tier_id) in [
+            (M1Codec::Store, 0u16),
+            (M1Codec::PaktLz, 1),
+            (M1Codec::Zstd, 1),
+            (M1Codec::Xz, 2),
+        ] {
             let options = M1PackOptions {
                 codec,
                 max_frame_raw: 512,

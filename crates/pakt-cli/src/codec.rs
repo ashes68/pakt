@@ -1,4 +1,6 @@
-//! M1 passthrough codec adapters (ZSTD-PASSTHRU `0x10`, XZ-PASSTHRU `0x11`).
+//! Frame codec adapters: PaktLZ (`0x01`), ZSTD-PASSTHRU (`0x10`) and
+//! XZ-PASSTHRU (`0x11`). 0x02 PaktLZ-HC shares the decoder only (M2-S4 does
+//! not implement an HC encoder).
 //!
 //! Frame payload bytes are kept as one complete external codec stream:
 //! exactly one zstd frame for `0x10`, exactly one single-block single-stream
@@ -39,6 +41,7 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum M1Codec {
     Store,
+    PaktLz,
     Zstd,
     Xz,
 }
@@ -48,6 +51,7 @@ impl M1Codec {
     pub fn parse_cli(value: &str) -> Option<Self> {
         match value {
             "store" => Some(Self::Store),
+            "paktlz" => Some(Self::PaktLz),
             "zstd" => Some(Self::Zstd),
             "xz" => Some(Self::Xz),
             _ => None,
@@ -57,15 +61,18 @@ impl M1Codec {
     pub const fn codec_id(self) -> u8 {
         match self {
             Self::Store => CODEC_ID_STORE,
+            Self::PaktLz => CODEC_ID_PAKTLZ,
             Self::Zstd => CODEC_ID_ZSTD_PASSTHRU,
             Self::Xz => CODEC_ID_XZ_PASSTHRU,
         }
     }
 
-    /// META `tier_id` mapping frozen by D-M1-07 (`store=0, zstd=1, xz=2`).
+    /// META `tier_id` mapping: store=0, fast codecs=1, xz/balanced=2
+    /// (D-M1-07; PaktLZ 0x01 maps to FAST=1 per E-M2-11).
     pub const fn tier_id(self) -> u8 {
         match self {
             Self::Store => 0,
+            Self::PaktLz => 1,
             Self::Zstd => 1,
             Self::Xz => 2,
         }
@@ -74,6 +81,7 @@ impl M1Codec {
     pub const fn from_codec_id(codec_id: u8) -> Option<Self> {
         match codec_id {
             CODEC_ID_STORE => Some(Self::Store),
+            CODEC_ID_PAKTLZ => Some(Self::PaktLz),
             CODEC_ID_ZSTD_PASSTHRU => Some(Self::Zstd),
             CODEC_ID_XZ_PASSTHRU => Some(Self::Xz),
             _ => None,
@@ -105,6 +113,15 @@ pub fn encode_frame_body(
     }
     match codec {
         M1Codec::Store => Ok(raw.to_vec()),
+        M1Codec::PaktLz => {
+            if raw.len() > crate::paktlz::PAKTLZ_FAST_MAX_FRAME_RAW {
+                return Err(PaktError::new(
+                    ErrorCode::Frame,
+                    "paktlz fast frame exceeds 4 MiB",
+                ));
+            }
+            crate::paktlz::encode_fast(raw)
+        }
         M1Codec::Zstd => encode_zstd(raw, max_frame_raw),
         M1Codec::Xz => encode_xz(raw, max_frame_raw),
     }
@@ -231,6 +248,7 @@ pub fn decode_frame_body(
             }
             Ok(body.to_vec())
         }
+        M1Codec::PaktLz => Err(codec_err("paktlz decode dispatch error")),
         M1Codec::Zstd => decode_zstd(raw_len_usize, body, limit_kib),
         M1Codec::Xz => decode_xz(raw_len, raw_len_usize, body, limit_kib),
     }
@@ -599,17 +617,43 @@ mod tests {
     #[test]
     fn codec_ids_and_tiers_match_frozen_mapping() {
         assert_eq!(M1Codec::parse_cli("store"), Some(M1Codec::Store));
+        assert_eq!(M1Codec::parse_cli("paktlz"), Some(M1Codec::PaktLz));
         assert_eq!(M1Codec::parse_cli("zstd"), Some(M1Codec::Zstd));
         assert_eq!(M1Codec::parse_cli("xz"), Some(M1Codec::Xz));
         assert_eq!(M1Codec::parse_cli("ZSTD"), None);
         assert_eq!(M1Codec::Store.codec_id(), 0x00);
+        assert_eq!(M1Codec::PaktLz.codec_id(), 0x01);
         assert_eq!(M1Codec::Zstd.codec_id(), 0x10);
         assert_eq!(M1Codec::Xz.codec_id(), 0x11);
         assert_eq!(M1Codec::Store.tier_id(), 0);
+        assert_eq!(M1Codec::PaktLz.tier_id(), 1);
         assert_eq!(M1Codec::Zstd.tier_id(), 1);
         assert_eq!(M1Codec::Xz.tier_id(), 2);
         assert_eq!(M1Codec::from_codec_id(0x10), Some(M1Codec::Zstd));
-        assert_eq!(M1Codec::from_codec_id(0x01), None);
+        assert_eq!(M1Codec::from_codec_id(0x01), Some(M1Codec::PaktLz));
+        assert_eq!(M1Codec::from_codec_id(0x02), None);
+    }
+
+    #[test]
+    fn paktlz_fast_roundtrip_and_frame_limit() {
+        let raw = sample();
+        let encoded = encode_frame_body(M1Codec::PaktLz, &raw, 4 * 1024 * 1024).unwrap();
+        assert_eq!(&encoded[..4], b"PZL1");
+        assert_eq!(
+            decode_frame_body(0x01, raw.len() as u64, &encoded, 24_576).unwrap(),
+            raw
+        );
+        assert_eq!(
+            decode_frame_body(0x02, raw.len() as u64, &encoded, 24_576).unwrap(),
+            raw
+        );
+        let too_big = vec![0u8; crate::paktlz::PAKTLZ_FAST_MAX_FRAME_RAW + 1];
+        assert_eq!(
+            encode_frame_body(M1Codec::PaktLz, &too_big, 8 * 1024 * 1024)
+                .unwrap_err()
+                .code,
+            ErrorCode::Frame
+        );
     }
 
     #[test]

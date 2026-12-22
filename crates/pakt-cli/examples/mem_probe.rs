@@ -17,6 +17,7 @@ fn parse_codec(text: &str) -> Result<M1Codec, Box<dyn std::error::Error>> {
     match text {
         "zstd" => Ok(M1Codec::Zstd),
         "xz" => Ok(M1Codec::Xz),
+        "paktlz" => Ok(M1Codec::PaktLz),
         _ => Err(format!("unsupported codec: {text}").into()),
     }
 }
@@ -50,7 +51,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let raw_path = args.get(3).ok_or("missing raw path")?;
             let frame_path = args.get(4).ok_or("missing frame path")?;
             let raw = fs::read(raw_path)?;
-            let frame = encode_frame_body(codec, &raw, 8 * 1024 * 1024)
+            let max_frame = if codec == M1Codec::PaktLz {
+                4 * 1024 * 1024
+            } else {
+                8 * 1024 * 1024
+            };
+            let frame = encode_frame_body(codec, &raw, max_frame)
                 .map_err(|err| format!("encode failed: {err}"))?;
             fs::write(frame_path, &frame)?;
             println!(

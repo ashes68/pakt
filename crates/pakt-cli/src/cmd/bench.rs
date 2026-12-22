@@ -4,9 +4,12 @@
 //! output is intentionally plain (optional JSON) so benchmark evidence can be
 //! captured without extra dependencies.
 
+use crate::archive::M1_MAX_DECODER_MEM_KIB;
 use crate::cmd::set_once;
 use crate::error::CliError;
+use crate::paktlz::{self, PAKTLZ_FAST_MAX_FRAME_RAW, PAKTLZ_FAST_WINDOW_LOG};
 use pakt_crypto::kdf::argon2id;
+use std::fs;
 use std::time::Instant;
 use zeroize::Zeroizing;
 
@@ -231,6 +234,211 @@ fn print_json(runs: usize, results: &[TierResult]) {
         );
     }
     println!("]}}");
+}
+
+const CODEC_USAGE: &str = "\
+usage: pakt bench codec --input FILE --codec paktlz [--runs N] [--json]
+  splits FILE into 4 MiB frames, encodes with PaktLZ 0x01 FAST (window_log=23),
+  checks every decode byte-for-byte, and reports warm-cache single-thread timings
+  default runs: 1 (1..=100); MB/s is 10^6 bytes/second";
+
+fn formatted_samples(values: &[f64], digits: usize) -> String {
+    values
+        .iter()
+        .map(|value| format!("{value:.digits$}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_codec_json(
+    runs: usize,
+    input_bytes: u64,
+    frame_count: usize,
+    compressed_bytes: usize,
+    encode_ms: &[f64],
+    decode_ms: &[f64],
+    decode_mb_s: &[f64],
+    encode_mb_s: &[f64],
+    encode_median_ms: f64,
+    decode_median_ms: f64,
+    decode_median_mb_s: f64,
+    encode_median_mb_s: f64,
+) {
+    let ratio = compressed_bytes as f64 / input_bytes as f64;
+    println!(
+        "{{\"command\":\"bench codec\",\"codec\":\"paktlz\",\"codec_id\":1,\"tier\":\"fast\",\"window_log\":{},\"max_frame_raw\":{},\"max_decoder_mem_kib\":{},\"runs\":{},\"threads\":1,\"cache\":\"warm\",\"speed_unit\":\"MB/s (10^6 bytes/s)\",\"input_bytes\":{},\"frame_count\":{},\"compressed_bytes\":{},\"compression_ratio\":{:.6},\"encode_samples_ms\":[{}],\"encode_median_ms\":{:.3},\"decode_samples_ms\":[{}],\"decode_median_ms\":{:.3},\"encode_mb_s_samples\":[{}],\"encode_mb_s_median\":{:.3},\"decode_mb_s_samples\":[{}],\"decode_mb_s_median\":{:.3}}}",
+        PAKTLZ_FAST_WINDOW_LOG,
+        PAKTLZ_FAST_MAX_FRAME_RAW,
+        M1_MAX_DECODER_MEM_KIB,
+        runs,
+        input_bytes,
+        frame_count,
+        compressed_bytes,
+        ratio,
+        formatted_samples(encode_ms, 3),
+        encode_median_ms,
+        formatted_samples(decode_ms, 3),
+        decode_median_ms,
+        formatted_samples(encode_mb_s, 3),
+        encode_median_mb_s,
+        formatted_samples(decode_mb_s, 3),
+        decode_median_mb_s,
+    );
+}
+
+/// `pakt bench codec --input FILE --codec paktlz [--runs N] [--json]`
+pub fn run_codec(args: &[String]) -> Result<(), CliError> {
+    let mut input: Option<String> = None;
+    let mut codec: Option<String> = None;
+    let mut runs: Option<String> = None;
+    let mut json = false;
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{CODEC_USAGE}");
+                return Ok(());
+            }
+            "--json" => {
+                if json {
+                    return Err(CliError::arg("duplicate option --json"));
+                }
+                json = true;
+            }
+            "--input" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --input"))?;
+                set_once(&mut input, value.clone(), "--input")?;
+            }
+            "--codec" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --codec"))?;
+                set_once(&mut codec, value.clone(), "--codec")?;
+            }
+            "--runs" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --runs"))?;
+                set_once(&mut runs, value.clone(), "--runs")?;
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::arg(format!("unknown option {other}")));
+            }
+            other => {
+                return Err(CliError::arg(format!(
+                    "unexpected positional argument {other}"
+                )))
+            }
+        }
+        i += 1;
+    }
+    let input = input.ok_or_else(|| CliError::arg("missing required option --input"))?;
+    let codec = codec.ok_or_else(|| CliError::arg("missing required option --codec"))?;
+    if codec != "paktlz" {
+        return Err(CliError::arg("invalid --codec (expected paktlz)"));
+    }
+    let runs = match runs {
+        Some(value) => {
+            let parsed: usize = value
+                .parse()
+                .map_err(|_| CliError::arg("--runs must be an integer between 1 and 100"))?;
+            if !(1..=100).contains(&parsed) {
+                return Err(CliError::arg("--runs must be between 1 and 100"));
+            }
+            parsed
+        }
+        None => 1,
+    };
+    let data = fs::read(&input).map_err(|e| CliError::io("read benchmark input", e))?;
+    if data.is_empty() {
+        return Err(CliError::arg("benchmark input must not be empty"));
+    }
+    let chunks: Vec<&[u8]> = data.chunks(PAKTLZ_FAST_MAX_FRAME_RAW).collect();
+    let input_bytes = data.len() as u64;
+    let mut encode_ms = Vec::with_capacity(runs);
+    let mut decode_ms = Vec::with_capacity(runs);
+    let mut encode_mb_s = Vec::with_capacity(runs);
+    let mut decode_mb_s = Vec::with_capacity(runs);
+    let mut compressed_bytes: Option<usize> = None;
+    for _ in 0..runs {
+        let started = Instant::now();
+        let mut bodies = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            bodies.push(paktlz::encode_fast(std::hint::black_box(*chunk))?);
+        }
+        let elapsed_encode_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let total_compressed: usize = bodies.iter().map(Vec::len).sum();
+        if let Some(expected) = compressed_bytes {
+            if total_compressed != expected {
+                return Err(CliError::pakt(pakt_spec::error::PaktError::new(
+                    pakt_spec::error::ErrorCode::Codec,
+                    "paktlz bench encoder is not deterministic",
+                )));
+            }
+        } else {
+            compressed_bytes = Some(total_compressed);
+        }
+        let started = Instant::now();
+        let mut decoded = Vec::with_capacity(chunks.len());
+        for (body, chunk) in bodies.iter().zip(chunks.iter()) {
+            let out = paktlz::decode(body, chunk.len() as u64, None, M1_MAX_DECODER_MEM_KIB)?;
+            decoded.push(std::hint::black_box(out));
+        }
+        let elapsed_decode_ms = started.elapsed().as_secs_f64() * 1000.0;
+        for (out, chunk) in decoded.iter().zip(chunks.iter()) {
+            if out.as_slice() != *chunk {
+                return Err(CliError::pakt(pakt_spec::error::PaktError::new(
+                    pakt_spec::error::ErrorCode::Codec,
+                    "paktlz bench decode mismatch",
+                )));
+            }
+        }
+        encode_ms.push(elapsed_encode_ms);
+        decode_ms.push(elapsed_decode_ms);
+        encode_mb_s.push(input_bytes as f64 / elapsed_encode_ms / 1000.0);
+        decode_mb_s.push(input_bytes as f64 / elapsed_decode_ms / 1000.0);
+    }
+    let compressed_bytes = compressed_bytes.expect("at least one run");
+    let encode_median_ms = median(&encode_ms);
+    let decode_median_ms = median(&decode_ms);
+    let encode_median_mb_s = median(&encode_mb_s);
+    let decode_median_mb_s = median(&decode_mb_s);
+    if json {
+        print_codec_json(
+            runs,
+            input_bytes,
+            chunks.len(),
+            compressed_bytes,
+            &encode_ms,
+            &decode_ms,
+            &decode_mb_s,
+            &encode_mb_s,
+            encode_median_ms,
+            decode_median_ms,
+            decode_median_mb_s,
+            encode_median_mb_s,
+        );
+    } else {
+        println!(
+            "codec=paktlz tier=fast input_bytes={} frame_count={} compressed_bytes={} compression_ratio={:.6} runs={} encode_median_ms={:.3} encode_mb_s={:.3} decode_median_ms={:.3} decode_mb_s={:.3}",
+            input_bytes,
+            chunks.len(),
+            compressed_bytes,
+            compressed_bytes as f64 / input_bytes as f64,
+            runs,
+            encode_median_ms,
+            encode_median_mb_s,
+            decode_median_ms,
+            decode_median_mb_s,
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

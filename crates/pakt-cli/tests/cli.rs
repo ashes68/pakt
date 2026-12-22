@@ -879,7 +879,7 @@ fn cli_codec_store_zstd_xz_roundtrip_and_argument_errors() {
     fs::write(input_dir.join("data.log"), &payload).unwrap();
     fs::write(input_dir.join("empty.bin"), b"").unwrap();
 
-    for codec in ["store", "zstd", "xz"] {
+    for codec in ["store", "paktlz", "zstd", "xz"] {
         let archive = dir.path().join(format!("{codec}.pakt"));
         let archive_s = archive.to_str().unwrap();
         let out = run(
@@ -948,11 +948,18 @@ fn cli_codec_store_zstd_xz_roundtrip_and_argument_errors() {
             b""
         );
         assert_no_temp_files(&out_dir);
+        if codec == "paktlz" {
+            let out = run(&["inspect", archive_s], &[]);
+            assert!(out.status.success(), "{}", stderr(&out));
+            let inspect = stdout(&out);
+            assert!(inspect.contains("max_frame_raw: 4194304"), "{inspect}");
+            assert!(inspect.contains("max_decoder_mem_kib: 24576"), "{inspect}");
+        }
     }
 
     let help = run(&["pack", "--help"], &[]);
     assert!(help.status.success());
-    assert!(stdout(&help).contains("--codec <store|zstd|xz>"));
+    assert!(stdout(&help).contains("--codec <store|paktlz|zstd|xz>"));
 
     let bad_archive = dir.path().join("bad.pakt");
     let bad_s = bad_archive.to_str().unwrap();
@@ -1006,7 +1013,7 @@ fn cli_filter_chain_roundtrip_and_argument_errors() {
     fs::write(input_dir.join("data.log"), &payload).unwrap();
     fs::write(input_dir.join("empty.bin"), b"").unwrap();
 
-    for codec in ["store", "zstd", "xz"] {
+    for codec in ["store", "paktlz", "zstd", "xz"] {
         let archive = dir.path().join(format!("filtered-{codec}.pakt"));
         let archive_s = archive.to_str().unwrap();
         let out = run(
@@ -1371,6 +1378,83 @@ fn cli_bench_kdf_json_contract_and_duplicate_tier() {
         "{}",
         stderr(&out)
     );
+}
+
+#[test]
+fn cli_bench_codec_json_contract_and_argument_errors() {
+    let dir = TestDir::new("bench-codec");
+    let input = dir.path().join("bench.bin");
+    let payload = b"2026-12-22 pakt bench codec line\n".repeat(300);
+    fs::write(&input, &payload).unwrap();
+    let input_s = input.to_str().unwrap();
+    let out = run(
+        &[
+            "bench", "codec", "--input", input_s, "--codec", "paktlz", "--runs", "2", "--json",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    for needle in [
+        "\"command\":\"bench codec\"",
+        "\"codec\":\"paktlz\"",
+        "\"codec_id\":1",
+        "\"tier\":\"fast\"",
+        "\"window_log\":23",
+        "\"max_frame_raw\":4194304",
+        "\"max_decoder_mem_kib\":24576",
+        "\"runs\":2",
+        "\"threads\":1",
+        "\"cache\":\"warm\"",
+        "\"frame_count\":1",
+        "\"compression_ratio\":",
+        "\"encode_samples_ms\":[",
+        "\"encode_median_ms\":",
+        "\"decode_samples_ms\":[",
+        "\"decode_median_ms\":",
+        "\"decode_mb_s_samples\":[",
+        "\"decode_mb_s_median\":",
+    ] {
+        assert!(text.contains(needle), "missing {needle} in {text}");
+    }
+    let help = run(&["bench", "codec", "--help"], &[]);
+    assert!(help.status.success());
+    assert!(stdout(&help).contains("--codec paktlz"));
+
+    for args in [
+        vec!["bench", "codec", "--codec", "paktlz", "--json"],
+        vec!["bench", "codec", "--input", input_s, "--json"],
+        vec![
+            "bench", "codec", "--input", input_s, "--codec", "zstd", "--json",
+        ],
+        vec![
+            "bench", "codec", "--input", input_s, "--codec", "paktlz", "--runs", "0",
+        ],
+        vec![
+            "bench", "codec", "--input", input_s, "--codec", "paktlz", "--runs", "101",
+        ],
+        vec![
+            "bench",
+            "codec",
+            "--input",
+            input_s,
+            "--codec",
+            "paktlz",
+            "--unknown",
+        ],
+    ] {
+        let out = run(&args, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?} stderr={}",
+            stderr(&out)
+        );
+        assert!(stderr(&out).contains("E_ARG"), "{}", stderr(&out));
+    }
+    let out = run(&["bench", "unknown"], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("bench requires a subcommand: kdf or codec"));
 }
 
 #[test]

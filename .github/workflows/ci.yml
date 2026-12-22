@@ -80,6 +80,13 @@ jobs:
           "$BIN" verify ci-smoke/hello-filter.pakt --plaintext
           "$BIN" extract ci-smoke/hello-filter.pakt -C ci-smoke/out-filter --plaintext
           cmp ci-smoke/hello.txt ci-smoke/out-filter/hello.txt
+          "$BIN" pack -o ci-smoke/hello-paktlz.pakt --plaintext --codec paktlz ci-smoke/hello.txt
+          "$BIN" verify ci-smoke/hello-paktlz.pakt --plaintext
+          "$BIN" extract ci-smoke/hello-paktlz.pakt -C ci-smoke/out-paktlz --plaintext
+          cmp ci-smoke/hello.txt ci-smoke/out-paktlz/hello.txt
+          "$BIN" bench codec --input ci-smoke/hello.txt --codec paktlz --runs 1 --json > ci-smoke/codec.json
+          grep -q '"codec":"paktlz"' ci-smoke/codec.json
+          grep -q '"codec_id":1' ci-smoke/codec.json
 
       - name: Setup Python
         uses: actions/setup-python@v7.1.0

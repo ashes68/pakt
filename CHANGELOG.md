@@ -4,6 +4,16 @@
 
 ## M2（2026-12-22 ~ ）— 压缩竞争力 + 收件人路径
 
+### M2-S4 PaktLZ 0x01 FAST 编码器、CLI `--codec paktlz`/`bench codec` 与 G1 基准（2026-12-22，本地完成；未推送）
+
+- 先冻结口径再收尾：`docs/Pakt-M2-勘误-v0.2.md` 新增 E-M2-11（不改 E-M2-02 冻结 PZL1 位流），明确 `pack --codec paktlz` → 0x01/`tier_id=1`/4 MiB 帧/`window_log=23`（8 MiB 窗口）/`max_decoder_mem_kib=24,576`、编码器确定性策略（512 KiB 目标块、4 B 哈希链深 64、rep0..rep3、最小匹配 4/rep 3、一步懒惰、逐块 order0/order1 选小）、`bench codec` JSON 契约与 G1 体积单调口径（≤1.30 达标、<1.15 优于目标带）。
+- 实现：`crates/pakt-cli/src/paktlz.rs` 新增 `encode_fast(raw)` 与 5 个单测；`codec.rs` 新增 `M1Codec::PaktLz`（0x01 编解码、0x02 仅解码）与 4 MiB 帧限；`archive.rs`/`stream.rs`/`layout.rs`/`cmd/pack.rs` 接入；`cmd/bench.rs` 新增 `bench codec --input FILE --codec paktlz [--runs N] [--json]`（4 MiB 切帧、逐帧编解码一致性、原始样本/中位）；`cli.rs` 用法同步；`tests/cli.rs` codec 往返覆盖 paktlz 并新增 `bench codec` JSON 契约/参数错误集成测试；`examples/mem_probe.rs` 支持 paktlz。无新增第三方 crate，`Cargo.lock` 未变。
+- 语料与证据：新增 `tools/gen_m2_codec_corpus.py`（确定性 55 文件 / 13,652,786 B，聚合 SHA-256 `3fa471ab6c516ef609b0343e48bb3791555306236afefd6e06b20239bd9876b1`）、`tools/bench_m2_s4.py`、`tools/measure_m2_decoder_mem.ps1`；落盘 `docs/bench-results/m2/{corpus-manifest.json,7z-baseline-mx9.json,m2-s4-g1-bench-20261222.json,decoder-mem-20261222.json}`。7z 26.06 `-mx9` 基线 5,279,118 B 记录一次复用。
+- G1 实测（Windows 10 / i5-10400 / rustc 1.100.1 / release / 单线程热缓存）：`bench codec --codec paktlz --runs 5` 解码中位 **515.902 MB/s**（样本 515.116/517.802/515.902/516.373/504.952；目标 500–1000，PASS），编码中位 1685.742 ms（8.099 MB/s，非门禁项）；PaktLZ 压缩体 5,662,263 B，体积倍数 **1.072577×7z**（≤1.30 达标且 <1.15 优于目标带）；CLI roundtrip 归档 5,674,287 B（容器开销 12,024 B，解出聚合 SHA-256 一致）。解码内存探针 4 MiB raw / 36,929 B 编码帧：5 次 `delta_peak_kib` 中位/最大 4,204 KiB ≤ 24,576 KiB。
+- 文档：同步 `docs/M2范围冻结-v1.md`（S4 本地完成）、`docs/错误码负向覆盖表-v2.md`（FAST 帧限/`bench codec` 参数负向）、`docs/Pakt-M2-勘误-v0.2.md`（M2-S4 落实记录与边界）、README、本文件、`docs/开发进度.md`。未改 `docs/spec-pakt-1.md` 与 `vectors/v0`、`v1`、`v2`、`v4`、`v5`。
+- 本地门禁（Windows，rustc 1.100.1 / MSVC）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、`cargo test --workspace --locked --offline`（**201 passed, 0 failed**：pakt-cli 单测 70 + CLI 集成 18 + codec 互操作 2 + conformance 14 + crypto 30 + pakt-filters 7 + pakt-spec 56 + 属性 4；较 M2-S3 +6）、release CLI/fuzz 构建、Rust 向量 v0 13/13 + v1 1/1 + v2 3/3 + v4 2/2 + v5 3/3、独立 Python v0 13/13 + v1 1/1 + v2 3/3 + v4 2/2 + v5 3/3、`fuzz-paktlz` 10^6 次 0 panic（elapsed 2490 ms）、`cargo deny check` 四类 ok（6 组重复依赖 warning）、`cargo audit --deny warnings`（82 个依赖 crate，0 漏洞告警）、`actionlint .github/workflows/ci.yml` 全部通过。
+- 边界：0x02 PaktLZ-HC 编码器未实现；编码器只在匹配 token 后按累计 ≥512 KiB 切块，纯字面量/无匹配长流可保持单块至 4 MiB（E-M2-11 “目标块”实现边界）；字面量 order1 选择为表大小预判后实际编码比较；G1 仅证明 0x01 FAST 在固定语料热缓存单核达标，不外推到其他语料/平台；G1 JSON `git.dirty=true` 为提交前事实；解码热路径两轮 A/B（packed order0 表、单循环 renorm）均回退已放弃；本轮未推送（本地为主）。
+
 ### M2-S3 五个必选过滤器、帧头过滤链、`vectors/v5` 与独立校验（2026-12-22，本地完成；未推送）
 
 - 先冻结再实现：`docs/Pakt-M2-勘误-v0.2.md` E-M2-03.0..03.2 写入公共约定、五个过滤器伪代码、帧头解析顺序/错误映射、冻结样本与负向表，并决定因 `vectors/v2` 已冻结而将过滤器向量另立 `vector_set=v5`（`vectors/v5/`）；实现记录见 E-M2-03.3。未改 `docs/spec-pakt-1.md` 与 `vectors/v0`、`v1`、`v2`、`v4`。

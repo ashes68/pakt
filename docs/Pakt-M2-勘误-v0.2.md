@@ -1,7 +1,7 @@
 # Pakt — M2 勘误与实施约定 v0.2
 
 日期：2026-12-22
-状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1；M2-S3 冻结并本地实现五个必选过滤器与帧头过滤链）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
+状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1；M2-S3 冻结并本地实现五个必选过滤器与帧头过滤链；M2-S4 落地 PaktLZ 0x01 FAST 编码器、CLI `--codec paktlz`/`bench codec` 与 G1 基准证据）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M2范围冻结-v1.md`、`docs/M1签核记录-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`
 
 ## 0. 变更记录
@@ -10,6 +10,7 @@
 - 2026-12-22 M2-S1：冻结 PaktLZ PZL1 位流（E-M2-02 逐字节定义、长度/距离编码、rANS 四流、阶 0/1 表、extra 位打包、记忆/预算/错误码表）；随后才允许实现解码器与生成 `vectors/v2`。冻结后只允许新增流版本/新向量集，不原地改 PZL1 或已冻结 v2 向量。**落地状态**：共用解码器（0x01/0x02）、参考 fixture 编码器、`vectors/v2` 3 条向量、独立 Python v2 校验、负向单测与 `fuzz-paktlz` 已本地落地；冻结定义未改动，待推送后以双平台 CI 闭合。
 - 2026-12-22 M2-S2：落地 E-M2-06 收件人路径（`pakt keygen`、`PAKTKEY1`、bech32 `pakt1…`、`slot_kind=4` X25519+ML-KEM-768 封装/解封、多收件人槽、`--recipient`/`--identity`）；新增 `vectors/v4`（V4.00/V4.01）、`tools/verify_vectors_v4.py`、`fuzz-recipient`；收口依赖精确 pin 与实施约定（见 E-M2-06 落地区段）。本轮未改 v0/v1 冻结字节与 `docs/spec-pakt-1.md`。
 - 2026-12-22 M2-S3：冻结 E-M2-03 公共约定/五过滤器伪代码/样本向量与 `vector_set=v5` 决定，随后落地 `pakt-filters`、帧头过滤链、归档/CLI `--filter` 接线、`vectors/v5`（V5.00–V5.02）、独立 `tools/verify_vectors_v5.py` 与 `fuzz-filters`；落实记录见 E-M2-03.3。本轮未改 `docs/spec-pakt-1.md` 与 `vectors/v0`、`v1`、`v2`、`v4`。
+- 2026-12-22 M2-S4：按 E-M2-11 落地 PaktLZ 0x01 FAST 确定性编码器、CLI `pack --codec paktlz` 与 `bench codec`、固定语料 `m2-codec-v1`/7z 基线/G1 原始 JSON 与解码内存探针；G1 PASS（解码 5 次中位 515.902 MB/s，体积 1.072577×7z）；落实记录与边界见 E-M2-11 末尾。本轮未改 E-M2-02 冻结的 PZL1 位流、`vectors/v0`、`v1`、`v2`、`v4`、`v5` 或依赖。
 
 ## 1. 基线与适用范围
 
@@ -280,3 +281,28 @@ M1 最终提交 `33102e3` 已于 2026-12-22 推送，用户确认 GitHub Actions
 - 所有门禁数据用 `docs/bench-results/m2/` 原始 JSON + 5 次中位；必须写清语料版本/聚合 SHA-256、机器、工具链、档位参数、单线程/多线程、冷/热缓存；速度/体积/内存指标按 `M2范围冻结-v1.md` §6。
 - PaktLZ FAST 门禁（G1）：0x01 在固定语料达到 500–1000 MB/s 单核解码与 1.15–1.30×7z `-mx9` 体积；若在规格 6 周硬门禁内未达标，触发 D-M2-01：记录实测与差距，FAST 暂用 `0x10 ZSTD-PASSTHRU`，优先独立验收 keygen/收件人槽，PaktLZ 必选解码仍须在 1.0 冻结前补齐；不得以降低安全/测试门禁换进度。
 - 每次推送后补记 CI run ID（拿不到就写“用户确认全绿 + 日期，未记录 run ID”），不得编造。
+
+### E-M2-11 M2-S4 PaktLZ 0x01 FAST 编码器、CLI 与 G1 基准口径（2026-12-22 实现约定）
+
+- 本约定不改 E-M2-02 冻结的 PZL1 位流；只固定 M2-S4 生产编码器的确定性策略、CLI 档位映射与基准口径。0x02 PaktLZ-HC 编码器仍为可选项，本步不实现。
+- CLI：`pack --codec paktlz` 映射 `0x01 PaktLZ`、META `tier_id=1`（FAST），默认档位参数 `max_frame_raw = 4 MiB (4,194,304 B)`、PZL1 `window_log=23`（8 MiB 窗口）、`max_decoder_mem_kib=24,576`；清单帧仍固定 `STORE` 空过滤链。未指定 `--codec paktlz` 的既有命令与归档字节不变；旧 `--codec store|zstd|xz` 映射不变。
+- 编码器实现约定（FAST，确定性）：
+  - 单帧 `raw_len` 为 1..=4 MiB；按输出 token 边界切成若干 PZL1 block，目标块原始量 512 KiB（单块输入 ≤512 KiB 时只有 1 块；块尾必须至少产生 1 字节输出）。帧内跨块共享历史窗口与 rep 缓存；块独立统计频率表与 rANS 流。
+  - LZ 匹配：按 4 字节哈希链查找帧内历史（有效历史 ≤ `min(frame_len, 8 MiB)`），单次链深上限 64，距离 ≤ 8 MiB 且 ≤ 已有输出；先试 rep0..rep3，再查哈希链；新匹配最小长度 4，rep 匹配允许最小长度 3；长度与距离编码复用 E-M2-02 的 `encode_length_value`/`encode_distance_value`，忽略相等长度候选时优先较小距离。
+  - 匹配选择采用一步懒惰：当前最佳匹配长度 < 48 且下一位置最佳匹配比当前长至少 2 字节时，当前位置输出 1 个字面量并在下一位置取匹配；否则取当前位置最佳匹配。匹配选中后按实际字节向前扩展到不一致或帧尾。所有平局规则固定，保证同输入重复编码逐字节一致。
+  - 字面量模型：每块分别估算 order0 与 order1（稀疏表）编码代价，选择估算字节数更小者；代价相同时取 order0。order1 仅在实际减少总字节时使用；空字面量/单字面量等边界走确定性路径。litlen/matchlen/distance 流固定 order0。块内 rANS 频率归一化复用 E-M2-02 的 `normalize_counts`（确定性，按余数降序、符号升序分配）。
+  - 编码失败/输入超限映射：空输入/超 4 MiB → `E_FRAME`（由帧层校验）；内部编码错误按 `E_CODEC`，不 panic、不写出半帧。
+- 纯 codec 基准命令：`pakt bench codec --input FILE --codec paktlz [--runs N] [--json]`。输入文件按 4 MiB 切帧（最后一帧可小于 4 MiB），逐帧调用 `paktlz::encode_fast` 与 `paktlz::decode`，校验解码结果与原文件逐字节一致；JSON 含 `input_bytes`、`frame_count`、`compressed_bytes`、`compression_ratio`、`encode_samples_ms`、`decode_samples_ms`、`decode_mb_s_samples` 及中位数，单线程/热缓存口径，不含容器/加密/过滤器开销。`--runs` 范围 1..=100，默认 1。
+- `m2-codec-v1` 固定语料与 G1 口径：
+  - `tools/gen_m2_codec_corpus.py` 确定性生成，覆盖文本/日志、源码或二进制可执行形态、已压缩不可压数据、小文件集合、SQLite/结构化数据；输出目录仅用于临时基准（不提交大文件），文件清单（相对路径/字节数/SHA-256）、总字节、按路径排序拼接后的 `m2-codec-v1.bin` 聚合 SHA-256 冻结到 `docs/bench-results/m2/corpus-manifest.json`，后续不可修改（变更须升版本）。
+  - 7z 基线：同机同语料拼接文件 `m2-codec-v1.bin` 用 `7z a -t7z -mx9 -mmt=1 -bd` 生成体积基线并记录 7z 版本/命令/归档大小/文件 SHA-256，落盘 `docs/bench-results/m2/7z-baseline-mx9.json` 后复用。
+  - PaktLZ 体积：同拼接文件按 4 MiB 切帧调用 `encode_fast`（`window_log=23`、无容器/清单/加密/过滤器），`paktlz_bytes / 7z_bytes` 即“×7z”体积倍数；体积倍数越小越好：**≤1.30× 达标，低于 1.15× 为优于目标区间（不视为不达标，不触发降级）**，上限 1.30× 为达标阈值（对 M2-A3/M2-S4 的 1.15–1.30× 目标带作此单调性澄清）。单核解码吞吐取 `bench codec --runs 5` 的 `decode_mb_s` 中位，目标 500–1000 MB/s；原始 JSON（含每次样本、中位、目标、达标布尔与口径）落盘 `docs/bench-results/m2/`。
+  - 解码内存：FAST 声明 `max_decoder_mem_kib=24,576`（4 MiB 帧 + 固定 1 MiB 工作区 + 余量），实际工作集另记；未达标按 D-M2-01 如实登记并触发降级预案（FAST 暂用 0x10），不降低测试/安全门禁，不编造或替代口径。
+
+**落实记录（2026-12-22，本地完成；未推送）**
+
+- 编码器与 CLI：`crates/pakt-cli/src/paktlz.rs` 新增 `encode_fast(raw)`（1..=4 MiB → 单 PZL1 流；8 MiB 窗口、4 字节哈希链深 64、rep0..rep3、新匹配最小 4/rep 最小 3、一步懒惰、每块 order0/order1 选小）；`codec.rs` 将 `--codec paktlz` 映射 `0x01`/`tier_id=1`，帧层限制 4 MiB；`pack`/`bench codec`/`cli` 用法与 `tests/cli.rs` 集成测试接通；`.github/workflows/ci.yml` 增 release paktlz pack/verify/extract/cmp 与 `bench codec --json` 冒烟。无新增第三方 crate，`Cargo.lock` 无改动。
+- 语料与证据：`tools/gen_m2_codec_corpus.py` 确定性生成 55 文件 / 13,652,786 B（聚合 SHA-256 `3fa471ab6c516ef609b0343e48bb3791555306236afefd6e06b20239bd9876b1`）；冻结清单 `docs/bench-results/m2/corpus-manifest.json`；7z 26.06 `-mx9` 基线 5,279,118 B（`7z-baseline-mx9.json`，只记录一次复用）；`tools/bench_m2_s4.py` 落盘 `m2-s4-g1-bench-20261222.json`（`git.dirty=true` 为提交前事实）；`tools/measure_m2_decoder_mem.ps1` 落盘 `decoder-mem-20261222.json`。
+- G1 实测（Windows 10 19045 / i5-10400 / rustc 1.100.1 / release / 单线程热缓存）：`bench codec --codec paktlz --runs 5` 解码样本 `[515.116, 517.802, 515.902, 516.373, 504.952]` MB/s，中位 **515.902 MB/s**（目标 500–1000，`decode_target_pass=true`）；编码中位 1685.742 ms（8.099 MB/s，非门禁项）；PaktLZ 压缩体 5,662,263 B，体积倍数 **1.072577×7z**（≤1.30 达标且 <1.15 优于目标带）；CLI roundtrip 归档 5,674,287 B（容器开销 12,024 B），解出聚合 SHA-256 与语料一致。解码工作集探针 4 MiB 帧：5 次 `delta_peak_kib` 中位/最大均为 **4,204 KiB**，远低于声明 24,576 KiB。
+- 实现边界（如实登记，不改冻结字节）：① 编码器只在选中匹配 token 后检查累计输出 ≥512 KiB 并 flush block；无匹配的纯字面量/不可压长流在单帧内可保持 1 个 block（仍为合法 PZL1，属于“目标块”而非硬上限的实现边界，后续可在不改格式的前提下细化）；② 字面量模型选择先用 order1 稀疏表字节数做预判、再实际编码比较总字节（与 E-M2-11 “估算代价”措辞存在精度差异，结果与 tie-break 仍确定）；③ 0x02 PaktLZ-HC 编码器本步不实现；④ G1 仅证明 0x01 FAST 在 `m2-codec-v1` 上热缓存单核达标，不外推到其他语料/平台；⑤ 解码热路径 A/B 试过 packed order0 表与单循环 rANS 归一化，分别测得中位 509.811/491.468 MB/s，均较基线回退，已回退不保留（原始 JSON 仍为最终代码基线）。
+- 本地门禁（2026-12-22，Windows rustc 1.100.1/MSVC）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、`cargo test --workspace --locked --offline`（**201 passed, 0 failed**）、release CLI/fuzz 构建通过；Rust 向量 v0 13/13、v1 1/1、v2 3/3、v4 2/2、v5 3/3，独立 Python v0 13/13、v1 1/1、v2 3/3、v4 2/2、v5 3/3；`fuzz-paktlz` 10^6 次 `status=ok`（elapsed 2490 ms）；`cargo deny check` 四类 ok（既有重复依赖 warning）、`cargo audit --deny warnings`（82 个依赖 crate 无漏洞告警）、`actionlint .github/workflows/ci.yml` 通过。

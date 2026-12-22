@@ -1,0 +1,142 @@
+{
+  "schema": "pakt-m2-s4-g1-bench-v1",
+  "date": "2026-12-22T16:15:25+08:00",
+  "gate": "G1 (M2-A3 / E-M2-10 / E-M2-11)",
+  "environment": {
+    "os": "Windows-10-10.0.19045-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 165 Stepping 3, GenuineIntel",
+    "cpu": "Intel64 Family 6 Model 165 Stepping 3, GenuineIntel",
+    "python": "3.13.16",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "git": {
+      "head": "9a4eda05ca04024f110e04785a1d0fa8f59e61a0",
+      "dirty": true
+    },
+    "pakt_path_basename": "pakt.exe",
+    "build": "release",
+    "threads": 1,
+    "cache": "warm",
+    "speed_unit": "MB/s (10^6 bytes/s)",
+    "timing_scope": "in-memory paktlz::encode_fast/decode over 4 MiB frames; no container, manifest, encryption or filter overhead"
+  },
+  "corpus": {
+    "version": "m2-codec-v1",
+    "file_count": 55,
+    "total_bytes": 13652786,
+    "aggregate_sha256": "3fa471ab6c516ef609b0343e48bb3791555306236afefd6e06b20239bd9876b1",
+    "manifest_sha256": "45560c7a67d56ae1a28ad37ab81259b205d1645edb27d8dc0898121b8fe5afc9",
+    "manifest_path": "docs/bench-results/m2/corpus-manifest.json",
+    "generator_note": "corpus=m2-codec-v1 files=55 bytes=13652786 sha256=3fa471ab6c516ef609b0343e48bb3791555306236afefd6e06b20239bd9876b1"
+  },
+  "codec_bench": {
+    "command": "bench codec",
+    "codec": "paktlz",
+    "codec_id": 1,
+    "tier": "fast",
+    "window_log": 23,
+    "max_frame_raw": 4194304,
+    "max_decoder_mem_kib": 24576,
+    "runs": 5,
+    "threads": 1,
+    "cache": "warm",
+    "speed_unit": "MB/s (10^6 bytes/s)",
+    "input_bytes": 13652786,
+    "frame_count": 4,
+    "compressed_bytes": 5662263,
+    "compression_ratio": 0.414733,
+    "encode_samples_ms": [
+      1776.485,
+      1725.158,
+      1683.925,
+      1685.742,
+      1684.113
+    ],
+    "encode_median_ms": 1685.742,
+    "decode_samples_ms": [
+      26.504,
+      26.367,
+      26.464,
+      26.44,
+      27.038
+    ],
+    "decode_median_ms": 26.464,
+    "encode_mb_s_samples": [
+      7.685,
+      7.914,
+      8.108,
+      8.099,
+      8.107
+    ],
+    "encode_mb_s_median": 8.099,
+    "decode_mb_s_samples": [
+      515.116,
+      517.802,
+      515.902,
+      516.373,
+      504.952
+    ],
+    "decode_mb_s_median": 515.902
+  },
+  "codec_bench_command": [
+    "C:\\Users\\ashes68\\Desktop\\pakt\\target\\release\\pakt.exe",
+    "bench",
+    "codec",
+    "--input",
+    "C:\\Users\\ashes68\\AppData\\Local\\Temp\\pakt-m2-s4-bench-r0bylzi1\\m2-codec-v1.bin",
+    "--codec",
+    "paktlz",
+    "--runs",
+    "5",
+    "--json"
+  ],
+  "sevenzip_baseline": {
+    "schema": "pakt-m2-s4-7z-baseline-v1",
+    "date": "2026-12-22",
+    "corpus_version": "m2-codec-v1",
+    "corpus_total_bytes": 13652786,
+    "corpus_aggregate_sha256": "3fa471ab6c516ef609b0343e48bb3791555306236afefd6e06b20239bd9876b1",
+    "sevenzip_version": "7-Zip 26.06 (x64) 2026-11-06",
+    "sevenzip_executable": "7z.exe",
+    "command": "7z a -t7z -mx9 -mmt=1 -bd corpus.7z corpus.bin",
+    "archive_member_name": "corpus.bin",
+    "archive_member_crc32": "2904331B",
+    "method": "LZMA2:24",
+    "blocks": 1,
+    "archive_size_bytes": 5279118,
+    "archive_sha256": "b252f9b406fdf4ec841b4b86073f52a9336582bb01f73bd524234d321275c684",
+    "note": "Recorded once on the m2-codec-v1 concatenated stream and reused for G1 volume comparison; do not regenerate per run."
+  },
+  "verdict": {
+    "decode_mb_s_median": 515.902,
+    "decode_target_mb_s": [
+      500.0,
+      1000.0
+    ],
+    "decode_target_pass": true,
+    "paktlz_bytes": 5662263,
+    "sevenzip_mx9_bytes": 5279118,
+    "volume_ratio_vs_7z": 1.072577,
+    "volume_target_max_ratio": 1.3,
+    "volume_target_pass": true,
+    "volume_better_than_1_15": true,
+    "max_decoder_mem_kib_declared": 24576,
+    "g1_pass": true
+  },
+  "cli_roundtrip": {
+    "archive_bytes": 5674287,
+    "archive_overhead_bytes": 12024,
+    "extracted_sha256": "3fa471ab6c516ef609b0343e48bb3791555306236afefd6e06b20239bd9876b1",
+    "matches_corpus": true,
+    "commands": [
+      "pakt pack -o <archive> --plaintext --codec paktlz <m2-codec-v1.bin>",
+      "pakt verify <archive> --plaintext",
+      "pakt extract <archive> -C <dir> --plaintext"
+    ]
+  },
+  "notes": [
+    "Volume ratio target is monotone: <= 1.30x 7z -mx9 passes; < 1.15x is better than the nominal target band per E-M2-11 clarification.",
+    "Decode speed target uses the 5-run median of decode_mb_s_samples (single-thread, warm cache, 10^6 bytes/s).",
+    "Decoder working set is measured separately by tools/measure_m2_decoder_mem.ps1 and stored in decoder-mem-20261222.json."
+  ]
+}

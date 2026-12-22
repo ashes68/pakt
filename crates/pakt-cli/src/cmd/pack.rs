@@ -4,7 +4,7 @@
 //! two-phase temporary output; the CLI no longer buffers a whole archive (or
 //! all input files) in memory and no longer enforces the M1-S2 32 MiB cap.
 
-use crate::archive::{M1PackOptions, Secret, M1_DIR_MODE, M1_FILE_MODE};
+use crate::archive::{M1PackOptions, Secret, M1_DIR_MODE, M1_FILE_MODE, M2_FAST_MAX_FRAME_RAW};
 use crate::cmd::{resolve_secret, set_once};
 use crate::codec::M1Codec;
 use crate::error::CliError;
@@ -22,7 +22,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--loose-names] [--codec <store|zstd|xz>] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] INPUT...\nnote: --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --codec defaults to store; --filter may repeat up to 8 in frame-header order";
+const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--loose-names] [--codec <store|paktlz|zstd|xz>] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] INPUT...\nnote: --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --codec defaults to store; paktlz selects FAST (4 MiB frames, 8 MiB window); --filter may repeat up to 8 in frame-header order";
 const MAX_ARCHIVE_PATH_LEN: usize = 4096;
 const MAX_WALK_DEPTH: usize = 256;
 const STREAM_READ_BUF: usize = 1024 * 1024;
@@ -81,7 +81,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     return Err(CliError::arg("duplicate option --codec"));
                 }
                 codec = Some(M1Codec::parse_cli(value).ok_or_else(|| {
-                    CliError::arg("invalid --codec (expected store, zstd or xz)")
+                    CliError::arg("invalid --codec (expected store, paktlz, zstd or xz)")
                 })?);
             }
             "-p" | "--password" => {
@@ -163,12 +163,16 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             ));
         }
     };
-    let options = M1PackOptions {
+    let codec = codec.unwrap_or(M1Codec::Store);
+    let mut options = M1PackOptions {
         name_policy,
-        codec: codec.unwrap_or(M1Codec::Store),
+        codec,
         filters: FilterChain::new(&filters).map_err(|_| CliError::arg("invalid --filter chain"))?,
         ..M1PackOptions::default()
     };
+    if codec == M1Codec::PaktLz {
+        options.max_frame_raw = M2_FAST_MAX_FRAME_RAW;
+    }
     let entry_count = entries.len();
     let out_path = Path::new(&output);
     let summary = write_new_atomic_stream(out_path, None, |file| {

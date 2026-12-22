@@ -108,33 +108,51 @@ impl<'a> Cursor<'a> {
     }
 }
 
-struct FreqTable {
-    scale_bits: u32,
-    freq: [u16; 256],
-    start: [u16; 256],
-    decode: Vec<u16>,
+fn build_starts(freq: &[u16; 256]) -> [u16; 256] {
+    let mut start = [0u16; 256];
+    let mut cursor = 0u32;
+    for symbol in 0..256 {
+        start[symbol] = cursor as u16;
+        cursor += u32::from(freq[symbol]);
+    }
+    start
 }
 
-impl FreqTable {
-    fn from_freqs(freq: [u16; 256], scale_bits: u32) -> Result<Self, PaktError> {
-        let total = 1u32 << scale_bits;
+fn build_flat_decode_row(freq: &[u16; 256], start: &[u16; 256]) -> [u32; 1024] {
+    let mut decode = [0u32; 1024];
+    for symbol in 0..256usize {
+        let count = usize::from(freq[symbol]);
+        if count > 0 {
+            let begin = usize::from(start[symbol]);
+            let packed = (symbol as u32)
+                | ((u32::from(freq[symbol]) - 1) << 8)
+                | (u32::from(start[symbol]) << 20);
+            decode[begin..begin + count].fill(packed);
+        }
+    }
+    decode
+}
+
+struct Order0Table {
+    freq: [u16; 256],
+    start: [u16; 256],
+    decode: Box<[u16; 4096]>,
+}
+
+impl Order0Table {
+    fn from_freqs(freq: [u16; 256]) -> Result<Self, PaktError> {
         let mut sum = 0u32;
         for &value in &freq {
             sum = sum
                 .checked_add(u32::from(value))
                 .ok_or_else(|| codec_err("paktlz frequency sum overflow"))?;
         }
-        if sum != total {
+        if sum != PAKTLZ_ORDER0_TOTAL {
             return Err(codec_err("paktlz frequency table sum mismatch"));
         }
-        let mut start = [0u16; 256];
-        let mut cursor = 0u32;
-        for symbol in 0..256 {
-            start[symbol] = cursor as u16;
-            cursor += u32::from(freq[symbol]);
-        }
-        let mut decode = vec![0u16; total as usize];
-        for symbol in 0..256 {
+        let start = build_starts(&freq);
+        let mut decode = Box::new([0u16; 4096]);
+        for symbol in 0..256usize {
             let count = usize::from(freq[symbol]);
             if count > 0 {
                 let begin = usize::from(start[symbol]);
@@ -142,28 +160,34 @@ impl FreqTable {
             }
         }
         Ok(Self {
-            scale_bits,
             freq,
             start,
             decode,
         })
     }
-
-    fn total(&self) -> u32 {
-        1u32 << self.scale_bits
-    }
 }
 
 struct Order1Table {
-    rows: Vec<Option<FreqTable>>,
+    offsets: [u16; 256],
+    rows: Box<[u32]>,
 }
 
-fn parse_order0_table(cur: &mut Cursor<'_>) -> Result<FreqTable, PaktError> {
+impl Order1Table {
+    fn row_offset(&self, context: u8) -> Result<usize, PaktError> {
+        let row = self.offsets[usize::from(context)];
+        if row == u16::MAX {
+            return Err(codec_err("paktlz missing order1 context row"));
+        }
+        Ok(usize::from(row) * 1024)
+    }
+}
+
+fn parse_order0_table(cur: &mut Cursor<'_>) -> Result<Order0Table, PaktError> {
     let mut freq = [0u16; 256];
     for slot in &mut freq {
         *slot = cur.u16_le()?;
     }
-    FreqTable::from_freqs(freq, PAKTLZ_ORDER0_SCALE_BITS)
+    Order0Table::from_freqs(freq)
 }
 
 fn parse_order1_table(cur: &mut Cursor<'_>) -> Result<Order1Table, PaktError> {
@@ -171,7 +195,9 @@ fn parse_order1_table(cur: &mut Cursor<'_>) -> Result<Order1Table, PaktError> {
     if ctx_count > 256 {
         return Err(codec_err("paktlz order1 context count exceeds 256"));
     }
-    let mut rows: Vec<Option<FreqTable>> = (0..256).map(|_| None).collect();
+    let mut offsets = [u16::MAX; 256];
+    let mut flat_rows: Vec<u32> =
+        Vec::with_capacity(usize::try_from(ctx_count).unwrap_or(0) * 1024);
     let mut previous_ctx: Option<u8> = None;
     for _ in 0..ctx_count {
         let context = cur.u8()?;
@@ -205,9 +231,62 @@ fn parse_order1_table(cur: &mut Cursor<'_>) -> Result<Order1Table, PaktError> {
             }
             freq[usize::from(symbol)] = value;
         }
-        rows[usize::from(context)] = Some(FreqTable::from_freqs(freq, PAKTLZ_ORDER1_SCALE_BITS)?);
+        let mut sum = 0u32;
+        for &value in &freq {
+            sum = sum
+                .checked_add(u32::from(value))
+                .ok_or_else(|| codec_err("paktlz frequency sum overflow"))?;
+        }
+        if sum != PAKTLZ_ORDER1_TOTAL {
+            return Err(codec_err("paktlz frequency table sum mismatch"));
+        }
+        let start = build_starts(&freq);
+        let row_index = flat_rows.len() / 1024;
+        offsets[usize::from(context)] =
+            u16::try_from(row_index).map_err(|_| codec_err("paktlz order1 row index overflow"))?;
+        let row = build_flat_decode_row(&freq, &start);
+        flat_rows.extend_from_slice(&row);
     }
-    Ok(Order1Table { rows })
+    Ok(Order1Table {
+        offsets,
+        rows: flat_rows.into_boxed_slice(),
+    })
+}
+
+#[inline(always)]
+fn rans_renorm(mut state: u32, payload: &[u8], cursor: &mut usize) -> Result<u32, PaktError> {
+    if state < PAKTLZ_RANS_L {
+        let Some(&byte) = payload.get(*cursor) else {
+            return Err(codec_err("paktlz rANS payload truncated"));
+        };
+        *cursor += 1;
+        state = (state << 8) | u32::from(byte);
+        while state < PAKTLZ_RANS_L {
+            let Some(&byte) = payload.get(*cursor) else {
+                return Err(codec_err("paktlz rANS payload truncated"));
+            };
+            *cursor += 1;
+            state = (state << 8) | u32::from(byte);
+        }
+    }
+    Ok(state)
+}
+
+#[inline(always)]
+fn rans_step_o0(
+    state: &mut u32,
+    payload: &[u8],
+    cursor: &mut usize,
+    table: &Order0Table,
+) -> Result<u8, PaktError> {
+    let current = *state;
+    let slot = (current as usize) & 4095;
+    let symbol = usize::from(table.decode[slot]) & 255;
+    let freq = u32::from(table.freq[symbol]);
+    let start = u32::from(table.start[symbol]);
+    let updated = freq * (current >> 12) + ((slot as u32) - start);
+    *state = rans_renorm(updated, payload, cursor)?;
+    Ok(symbol as u8)
 }
 
 struct RansStream<'a> {
@@ -262,46 +341,84 @@ impl<'a> RansStream<'a> {
         })
     }
 
-    fn decode_symbol(&mut self, table: &FreqTable) -> Result<u8, PaktError> {
-        if self.remaining == 0 {
-            return Err(codec_err("paktlz rANS symbol count exhausted"));
-        }
+    #[inline(always)]
+    fn decode_symbol_raw(&mut self, table: &Order0Table) -> Result<u8, PaktError> {
         let lane = self.next_lane;
-        self.next_lane = (self.next_lane + 1) & 3;
-        let state = self.states[lane];
-        let total = table.total();
-        let mask = total - 1;
-        let slot = (state & mask) as usize;
-        let symbol = table.decode[slot];
-        let freq = u32::from(table.freq[usize::from(symbol)]);
-        if freq == 0 {
-            return Err(codec_err("paktlz rANS decoded zero-frequency symbol"));
-        }
-        let start = u32::from(table.start[usize::from(symbol)]);
-        let slot_u32 = (slot as u32) & mask;
-        if slot_u32 < start || slot_u32 - start >= freq {
-            return Err(codec_err("paktlz rANS decode slot mismatch"));
-        }
-        let new_state =
-            u64::from(freq) * u64::from(state >> table.scale_bits) + u64::from(slot_u32 - start);
-        if new_state >= u64::from(PAKTLZ_RANS_MAX_STATE) {
-            return Err(codec_err("paktlz rANS state overflow"));
-        }
-        let mut updated = new_state as u32;
-        while updated < PAKTLZ_RANS_L {
-            let payload = self.payloads[lane];
-            let cursor = self.cursors[lane];
-            if cursor >= payload.len() {
-                return Err(codec_err("paktlz rANS payload truncated"));
+        self.next_lane = (lane + 1) & 3;
+        let current = self.states[lane];
+        let slot = (current as usize) & 4095;
+        let symbol = usize::from(table.decode[slot]) & 255;
+        let freq = u32::from(table.freq[symbol]);
+        let start = u32::from(table.start[symbol]);
+        let updated = freq * (current >> 12) + ((slot as u32) - start);
+        let payload = self.payloads[lane];
+        let mut cursor = self.cursors[lane];
+        self.states[lane] = rans_renorm(updated, payload, &mut cursor)?;
+        self.cursors[lane] = cursor;
+        Ok(symbol as u8)
+    }
+
+    fn decode_symbols_o0_raw(
+        &mut self,
+        table: &Order0Table,
+        dst: &mut [u8],
+    ) -> Result<(), PaktError> {
+        if dst.len() < 16 {
+            for slot in dst.iter_mut() {
+                *slot = self.decode_symbol_raw(table)?;
             }
-            updated = (updated << 8) | u32::from(payload[cursor]);
-            self.cursors[lane] = cursor + 1;
-            if updated >= PAKTLZ_RANS_MAX_STATE {
-                return Err(codec_err("paktlz rANS state overflow after renorm"));
-            }
+            return Ok(());
         }
-        self.states[lane] = updated;
-        self.remaining -= 1;
+        let mut pos = 0usize;
+        while pos < dst.len() && self.next_lane != 0 {
+            dst[pos] = self.decode_symbol_raw(table)?;
+            pos += 1;
+        }
+        let groups = (dst.len() - pos) / 4;
+        if groups > 0 {
+            let mut s0 = self.states[0];
+            let mut s1 = self.states[1];
+            let mut s2 = self.states[2];
+            let mut s3 = self.states[3];
+            let [p0, p1, p2, p3] = self.payloads;
+            let mut c0 = self.cursors[0];
+            let mut c1 = self.cursors[1];
+            let mut c2 = self.cursors[2];
+            let mut c3 = self.cursors[3];
+            let (chunks, _) = dst[pos..pos + groups * 4].as_chunks_mut::<4>();
+            for chunk in chunks {
+                chunk[0] = rans_step_o0(&mut s0, p0, &mut c0, table)?;
+                chunk[1] = rans_step_o0(&mut s1, p1, &mut c1, table)?;
+                chunk[2] = rans_step_o0(&mut s2, p2, &mut c2, table)?;
+                chunk[3] = rans_step_o0(&mut s3, p3, &mut c3, table)?;
+            }
+            self.states = [s0, s1, s2, s3];
+            self.cursors = [c0, c1, c2, c3];
+            pos += groups * 4;
+            self.next_lane = 0;
+        }
+        while pos < dst.len() {
+            dst[pos] = self.decode_symbol_raw(table)?;
+            pos += 1;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn decode_symbol_order1_raw(&mut self, row: &[u32]) -> Result<u8, PaktError> {
+        let lane = self.next_lane;
+        self.next_lane = (lane + 1) & 3;
+        let current = self.states[lane];
+        let slot = (current as usize) & 1023;
+        let entry = row[slot];
+        let symbol = entry & 0xff;
+        let freq = ((entry >> 8) & 0xfff) + 1;
+        let start = entry >> 20;
+        let updated = freq * (current >> 10) + ((slot as u32) - start);
+        let payload = self.payloads[lane];
+        let mut cursor = self.cursors[lane];
+        self.states[lane] = rans_renorm(updated, payload, &mut cursor)?;
+        self.cursors[lane] = cursor;
         Ok(symbol as u8)
     }
 
@@ -317,6 +434,21 @@ impl<'a> RansStream<'a> {
         }
         Ok(())
     }
+}
+
+#[inline(always)]
+fn decode_o0_chunk(
+    stream: &mut RansStream<'_>,
+    table: &Order0Table,
+    dst: &mut [u8],
+) -> Result<(), PaktError> {
+    let count = dst.len() as u64;
+    if count > stream.remaining {
+        return Err(codec_err("paktlz rANS symbol count exhausted"));
+    }
+    stream.decode_symbols_o0_raw(table, dst)?;
+    stream.remaining -= count;
+    Ok(())
 }
 
 struct ExtraReader<'a> {
@@ -336,26 +468,33 @@ impl<'a> ExtraReader<'a> {
         if count > 32 {
             return Err(codec_err("paktlz extra bit count exceeds 32"));
         }
-        let total_bits = self
-            .bytes
-            .len()
-            .checked_mul(8)
-            .ok_or_else(|| codec_err("paktlz extra bit length overflow"))?;
-        let end = self
-            .bit_pos
-            .checked_add(count as usize)
-            .ok_or_else(|| codec_err("paktlz extra bit position overflow"))?;
-        if end > total_bits {
+        let end = self.bit_pos + count as usize;
+        if end > self.bytes.len().saturating_mul(8) {
             return Err(codec_err("paktlz extra bits truncated"));
         }
-        let mut value = 0u32;
-        for bit_index in 0..count {
-            let byte = self.bytes[self.bit_pos >> 3];
-            let bit = (byte >> (self.bit_pos & 7)) & 1;
-            value |= u32::from(bit) << bit_index;
-            self.bit_pos += 1;
+        let byte_index = self.bit_pos >> 3;
+        let bit_offset = self.bit_pos & 7;
+        let bytes_needed = (bit_offset + count as usize + 7) >> 3;
+        let tail = &self.bytes[byte_index..];
+        let mut packed = if tail.len() >= 4 {
+            u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]])
+        } else {
+            let mut value = 0u32;
+            for (index, &byte) in tail[..bytes_needed].iter().enumerate() {
+                value |= u32::from(byte) << (8 * index);
+            }
+            value
+        } as u64;
+        if bytes_needed > 4 {
+            packed |= u64::from(tail[4]) << 32;
         }
-        Ok(value)
+        let mask = if count == 32 {
+            u64::from(u32::MAX)
+        } else {
+            (1u64 << count) - 1
+        };
+        self.bit_pos = end;
+        Ok(((packed >> bit_offset) & mask) as u32)
     }
 
     fn finish(&self) -> Result<(), PaktError> {
@@ -440,13 +579,22 @@ pub fn decode(
         return Err(codec_err("paktlz block_count out of range"));
     }
 
-    let mut out = Vec::with_capacity(raw_len_usize);
+    let mut out = vec![0u8; raw_len_usize];
+    let mut out_len = 0usize;
     let mut rep = [0u64; 4];
     for _ in 0..block_count {
-        decode_block(&mut cur, raw_len, &mut out, window_size, dict, &mut rep)?;
+        decode_block(
+            &mut cur,
+            raw_len,
+            &mut out,
+            &mut out_len,
+            window_size,
+            dict,
+            &mut rep,
+        )?;
     }
     cur.finish()?;
-    if out.len() as u64 != raw_len {
+    if out_len as u64 != raw_len {
         return Err(raw_len_err("paktlz decoded length does not match raw_len"));
     }
     Ok(out)
@@ -455,7 +603,8 @@ pub fn decode(
 fn decode_block(
     cur: &mut Cursor<'_>,
     raw_len: u64,
-    out: &mut Vec<u8>,
+    out: &mut [u8],
+    out_len: &mut usize,
     window_size: u64,
     dict: &[u8],
     rep: &mut [u64; 4],
@@ -481,7 +630,7 @@ fn decode_block(
         return Err(codec_err("paktlz block produces no output"));
     }
     let remaining_raw = raw_len
-        .checked_sub(out.len() as u64)
+        .checked_sub(*out_len as u64)
         .ok_or_else(|| raw_len_err("paktlz output exceeds raw_len"))?;
     if min_output > remaining_raw {
         return Err(raw_len_err("paktlz block minimum output exceeds raw_len"));
@@ -496,139 +645,158 @@ fn decode_block(
 
     let literal_table = match literal_model {
         0 => LiteralTable::Order0(Box::new(parse_order0_table(cur)?)),
-        1 => LiteralTable::Order1(parse_order1_table(cur)?),
+        1 => LiteralTable::Order1(Box::new(parse_order1_table(cur)?)),
         _ => return Err(codec_err("paktlz literal_model must be 0 or 1")),
     };
     let mut lit_stream = RansStream::parse(cur, literal_count)?;
     let litlen_table = parse_order0_table(cur)?;
     let mut litlen_stream = RansStream::parse(cur, seq_count)?;
-    let (matchlen_table, mut matchlen_stream, distance_table, mut distance_stream) =
-        if match_count > 0 {
-            let mlen_table = parse_order0_table(cur)?;
-            let mlen_stream = RansStream::parse(cur, match_count)?;
-            let dist_table = parse_order0_table(cur)?;
-            let dist_stream = RansStream::parse(cur, match_count)?;
-            (
-                Some(mlen_table),
-                Some(mlen_stream),
-                Some(dist_table),
-                Some(dist_stream),
-            )
-        } else {
-            (None, None, None, None)
-        };
-
-    let block_start = out.len();
+    let block_start = *out_len;
+    let mut produced = block_start;
     let mut literal_decoded = 0u64;
     let mut literal_ctx = 0u8;
-    for sequence in 0..seq_count {
-        let lit_len_symbol = litlen_stream.decode_symbol(&litlen_table)?;
-        let lit_len = decode_length(lit_len_symbol, &mut extra)?;
-        if lit_len > raw_len - out.len() as u64 {
-            return Err(raw_len_err("paktlz literal run exceeds raw_len"));
-        }
-        let next_literal_total = literal_decoded
-            .checked_add(lit_len)
-            .ok_or_else(|| codec_err("paktlz literal count overflow"))?;
-        if next_literal_total > literal_count {
-            return Err(codec_err(
-                "paktlz literal_count does not match literal runs",
-            ));
-        }
-        for _ in 0..lit_len {
-            let byte = match &literal_table {
-                LiteralTable::Order0(table) => lit_stream.decode_symbol(table.as_ref())?,
-                LiteralTable::Order1(table) => {
-                    let row = table.rows[usize::from(literal_ctx)]
-                        .as_ref()
-                        .ok_or_else(|| codec_err("paktlz missing order1 context row"))?;
-                    let value = lit_stream.decode_symbol(row)?;
-                    literal_ctx = value;
-                    value
-                }
-            };
-            out.push(byte);
-        }
-        literal_decoded = next_literal_total;
 
-        if sequence < match_count {
-            let mlen_table = matchlen_table
-                .as_ref()
-                .ok_or_else(|| codec_err("paktlz missing match_len table"))?;
-            let mlen_stream = matchlen_stream
-                .as_mut()
-                .ok_or_else(|| codec_err("paktlz missing match_len stream"))?;
-            let match_len_symbol = mlen_stream.decode_symbol(mlen_table)?;
-            let match_len_base = decode_length(match_len_symbol, &mut extra)?;
-            let match_len = match_len_base
-                .checked_add(3)
-                .ok_or_else(|| codec_err("paktlz match_len overflow"))?;
-            if match_len > raw_len - out.len() as u64 {
-                return Err(raw_len_err("paktlz match exceeds raw_len"));
-            }
+    if match_count > 0 {
+        let mlen_table = parse_order0_table(cur)?;
+        let mut mlen_stream = RansStream::parse(cur, match_count)?;
+        let dist_table = parse_order0_table(cur)?;
+        let mut dist_stream = RansStream::parse(cur, match_count)?;
+        let dict_len = dict.len();
+        let mut remaining_matches = match_count;
+        let mut litlen_chunk = [0u8; 1024];
+        let mut matchlen_chunk = [0u8; 1024];
+        let mut dist_chunk = [0u8; 1024];
+        while remaining_matches > 0 {
+            let take = remaining_matches.min(1024) as usize;
+            decode_o0_chunk(&mut litlen_stream, &litlen_table, &mut litlen_chunk[..take])?;
+            decode_o0_chunk(&mut mlen_stream, &mlen_table, &mut matchlen_chunk[..take])?;
+            decode_o0_chunk(&mut dist_stream, &dist_table, &mut dist_chunk[..take])?;
+            for index in 0..take {
+                let lit_len_symbol = litlen_chunk[index];
+                let lit_len = decode_length(lit_len_symbol, &mut extra)?;
+                decode_literal_run(
+                    raw_len,
+                    literal_count,
+                    &mut literal_decoded,
+                    lit_len,
+                    &literal_table,
+                    &mut lit_stream,
+                    out,
+                    &mut produced,
+                    &mut literal_ctx,
+                )?;
 
-            let dist_table = distance_table
-                .as_ref()
-                .ok_or_else(|| codec_err("paktlz missing distance table"))?;
-            let dist_stream = distance_stream
-                .as_mut()
-                .ok_or_else(|| codec_err("paktlz missing distance stream"))?;
-            let dist_symbol = dist_stream.decode_symbol(dist_table)?;
-            let mut rep_index: Option<usize> = None;
-            let dist = if dist_symbol < 4 {
-                let r = usize::from(dist_symbol);
-                let value = rep[r];
-                if value == 0 {
-                    return Err(codec_err("paktlz rep distance is uninitialized"));
+                let match_len_symbol = matchlen_chunk[index];
+                let match_len_base = decode_length(match_len_symbol, &mut extra)?;
+                let match_len = match_len_base
+                    .checked_add(3)
+                    .ok_or_else(|| codec_err("paktlz match_len overflow"))?;
+                if match_len > raw_len - produced as u64 {
+                    return Err(raw_len_err("paktlz match exceeds raw_len"));
                 }
-                rep_index = Some(r);
-                value
-            } else if dist_symbol <= PAKTLZ_MAX_DISTANCE_SYMBOL {
-                let slot = u32::from(dist_symbol - 4);
-                let extra_value = if slot == 0 {
-                    0u64
-                } else {
-                    u64::from(extra.read_bits(slot)?)
-                };
-                (1u64 << slot) + extra_value
-            } else {
-                return Err(codec_err("paktlz distance symbol out of range"));
-            };
-            let history_len = dict.len() as u64 + out.len() as u64;
-            if dist == 0 || dist > window_size || dist > history_len {
-                return Err(codec_err("paktlz distance exceeds window or history"));
-            }
-            if let Some(r) = rep_index {
-                if r > 0 {
-                    for index in (1..=r).rev() {
-                        rep[index] = rep[index - 1];
+
+                let dist_symbol = dist_chunk[index];
+                let mut rep_index: Option<usize> = None;
+                let dist = if dist_symbol < 4 {
+                    let r = usize::from(dist_symbol);
+                    let value = rep[r];
+                    if value == 0 {
+                        return Err(codec_err("paktlz rep distance is uninitialized"));
                     }
+                    rep_index = Some(r);
+                    value
+                } else if dist_symbol <= PAKTLZ_MAX_DISTANCE_SYMBOL {
+                    let slot = u32::from(dist_symbol - 4);
+                    let extra_value = if slot == 0 {
+                        0u64
+                    } else {
+                        u64::from(extra.read_bits(slot)?)
+                    };
+                    (1u64 << slot) + extra_value
+                } else {
+                    return Err(codec_err("paktlz distance symbol out of range"));
+                };
+                let history_len = dict_len as u64 + produced as u64;
+                if dist == 0 || dist > window_size || dist > history_len {
+                    return Err(codec_err("paktlz distance exceeds window or history"));
+                }
+                if let Some(r) = rep_index {
+                    if r > 0 {
+                        for index in (1..=r).rev() {
+                            rep[index] = rep[index - 1];
+                        }
+                        rep[0] = dist;
+                    }
+                } else {
+                    rep[3] = rep[2];
+                    rep[2] = rep[1];
+                    rep[1] = rep[0];
                     rep[0] = dist;
                 }
-            } else {
-                rep[3] = rep[2];
-                rep[2] = rep[1];
-                rep[1] = rep[0];
-                rep[0] = dist;
-            }
 
-            let match_len_usize =
-                usize::try_from(match_len).map_err(|_| raw_len_err("paktlz match_len overflow"))?;
-            let dist_usize =
-                usize::try_from(dist).map_err(|_| codec_err("paktlz distance overflow"))?;
-            let dict_len = dict.len();
-            let source_start = dict_len + out.len() - dist_usize;
-            for offset in 0..match_len_usize {
-                let source = source_start + offset;
-                let byte = if source < dict_len {
-                    dict[source]
+                let match_len_usize = usize::try_from(match_len)
+                    .map_err(|_| raw_len_err("paktlz match_len overflow"))?;
+                let dist_usize =
+                    usize::try_from(dist).map_err(|_| codec_err("paktlz distance overflow"))?;
+                let source_start = dict_len + produced - dist_usize;
+                if source_start >= dict_len {
+                    let src = source_start - dict_len;
+                    let dst = produced;
+                    if dist_usize == 1 {
+                        let value = out[src];
+                        out[dst..dst + match_len_usize].fill(value);
+                    } else if dist_usize >= match_len_usize {
+                        if match_len_usize <= 16 && dist_usize >= 16 && dst + 16 <= out.len() {
+                            out.copy_within(src..src + 16, dst);
+                        } else if match_len_usize <= 32 && dist_usize >= 32 && dst + 32 <= out.len()
+                        {
+                            out.copy_within(src..src + 32, dst);
+                        } else {
+                            out.copy_within(src..src + match_len_usize, dst);
+                        }
+                    } else {
+                        out.copy_within(src..src + dist_usize, dst);
+                        let mut copied = dist_usize;
+                        while copied < match_len_usize {
+                            let step = (match_len_usize - copied).min(copied);
+                            out.copy_within(dst..dst + step, dst + copied);
+                            copied += step;
+                        }
+                    }
                 } else {
-                    out[source - dict_len]
-                };
-                out.push(byte);
+                    for offset in 0..match_len_usize {
+                        let source = source_start + offset;
+                        let byte = if source < dict_len {
+                            dict[source]
+                        } else {
+                            out[source - dict_len]
+                        };
+                        out[produced + offset] = byte;
+                    }
+                }
+                produced += match_len_usize;
             }
+            remaining_matches -= take as u64;
         }
+        mlen_stream.finish()?;
+        dist_stream.finish()?;
     }
+
+    let mut litlen_tail = [0u8; 1];
+    decode_o0_chunk(&mut litlen_stream, &litlen_table, &mut litlen_tail)?;
+    let lit_len_symbol = litlen_tail[0];
+    let lit_len = decode_length(lit_len_symbol, &mut extra)?;
+    decode_literal_run(
+        raw_len,
+        literal_count,
+        &mut literal_decoded,
+        lit_len,
+        &literal_table,
+        &mut lit_stream,
+        out,
+        &mut produced,
+        &mut literal_ctx,
+    )?;
 
     if literal_decoded != literal_count {
         return Err(codec_err("paktlz literal stream count mismatch"));
@@ -636,21 +804,68 @@ fn decode_block(
     extra.finish()?;
     lit_stream.finish()?;
     litlen_stream.finish()?;
-    if let Some(stream) = matchlen_stream {
-        stream.finish()?;
-    }
-    if let Some(stream) = distance_stream {
-        stream.finish()?;
-    }
-    if out.len() == block_start {
+    if produced == block_start {
         return Err(codec_err("paktlz block produced no output"));
     }
+    *out_len = produced;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn decode_literal_run(
+    raw_len: u64,
+    literal_count: u64,
+    literal_decoded: &mut u64,
+    lit_len: u64,
+    literal_table: &LiteralTable,
+    lit_stream: &mut RansStream<'_>,
+    out: &mut [u8],
+    produced: &mut usize,
+    literal_ctx: &mut u8,
+) -> Result<(), PaktError> {
+    if lit_len > raw_len - *produced as u64 {
+        return Err(raw_len_err("paktlz literal run exceeds raw_len"));
+    }
+    let next_literal_total = literal_decoded
+        .checked_add(lit_len)
+        .ok_or_else(|| codec_err("paktlz literal count overflow"))?;
+    if next_literal_total > literal_count {
+        return Err(codec_err(
+            "paktlz literal_count does not match literal runs",
+        ));
+    }
+    if lit_len > lit_stream.remaining {
+        return Err(codec_err("paktlz rANS symbol count exhausted"));
+    }
+    let lit_len_usize =
+        usize::try_from(lit_len).map_err(|_| raw_len_err("paktlz literal run overflow"))?;
+    let dst = &mut out[*produced..*produced + lit_len_usize];
+    match literal_table {
+        LiteralTable::Order0(table) => {
+            lit_stream.decode_symbols_o0_raw(table, dst)?;
+        }
+        LiteralTable::Order1(table) => {
+            let mut ctx = *literal_ctx;
+            for slot in dst.iter_mut() {
+                let offset = table.row_offset(ctx)?;
+                let row = &table.rows[offset..offset + 1024];
+                let value = lit_stream.decode_symbol_order1_raw(row)?;
+                *slot = value;
+                ctx = value;
+            }
+            *literal_ctx = ctx;
+        }
+    }
+    lit_stream.remaining -= lit_len;
+    *produced += lit_len_usize;
+    *literal_decoded = next_literal_total;
     Ok(())
 }
 
 enum LiteralTable {
-    Order0(Box<FreqTable>),
-    Order1(Order1Table),
+    Order0(Box<Order0Table>),
+    Order1(Box<Order1Table>),
 }
 
 // ---------------------------------------------------------------------------
@@ -860,13 +1075,13 @@ fn encode_order1_literals(literals: &[u8]) -> Result<Order1Encoded, PaktError> {
         ctx = byte;
     }
     let mut rows: Vec<(u8, [u16; 256])> = Vec::new();
-    let mut tables: Vec<Option<FreqTable>> = (0..256).map(|_| None).collect();
+    let mut tables: Vec<Option<([u16; 256], [u16; 256])>> = (0..256).map(|_| None).collect();
     for context in 0..256usize {
         if counts[context].iter().any(|&count| count > 0) {
             let freqs = normalize_counts(&counts[context], PAKTLZ_ORDER1_TOTAL)?;
-            let table = FreqTable::from_freqs(freqs, PAKTLZ_ORDER1_SCALE_BITS)?;
+            let starts = build_starts(&freqs);
             rows.push((context as u8, freqs));
-            tables[context] = Some(table);
+            tables[context] = Some((freqs, starts));
         }
     }
     let mut symbols = Vec::with_capacity(literals.len());
@@ -874,12 +1089,12 @@ fn encode_order1_literals(literals: &[u8]) -> Result<Order1Encoded, PaktError> {
     let mut starts = Vec::with_capacity(literals.len());
     let mut ctx = 0u8;
     for &literal in literals {
-        let table = tables[usize::from(ctx)]
+        let (row_freqs, row_starts) = tables[usize::from(ctx)]
             .as_ref()
             .ok_or_else(|| codec_err("paktlz order1 encoder missing context row"))?;
         symbols.push(literal);
-        freqs.push(table.freq[usize::from(literal)]);
-        starts.push(table.start[usize::from(literal)]);
+        freqs.push(row_freqs[usize::from(literal)]);
+        starts.push(row_starts[usize::from(literal)]);
         ctx = literal;
     }
     Ok(Order1Encoded {
@@ -904,14 +1119,14 @@ fn prepare_order0_stream(symbols: &[u8]) -> Result<PreparedOrder0, PaktError> {
             .ok_or_else(|| codec_err("paktlz symbol count overflow"))?;
     }
     let freqs = normalize_counts(&counts, PAKTLZ_ORDER0_TOTAL)?;
-    let table = FreqTable::from_freqs(freqs, PAKTLZ_ORDER0_SCALE_BITS)?;
+    let starts = build_starts(&freqs);
     let symbol_freqs = symbols
         .iter()
-        .map(|&symbol| table.freq[usize::from(symbol)])
+        .map(|&symbol| freqs[usize::from(symbol)])
         .collect();
     let symbol_starts = symbols
         .iter()
-        .map(|&symbol| table.start[usize::from(symbol)])
+        .map(|&symbol| starts[usize::from(symbol)])
         .collect();
     Ok(PreparedOrder0 {
         freqs,
@@ -1123,6 +1338,415 @@ pub fn encode_fixture_blocks(
     Ok((body, raw))
 }
 
+// ---------------------------------------------------------------------------
+// PaktLZ FAST production encoder (`0x01`), E-M2-11 implementation contract.
+// ---------------------------------------------------------------------------
+
+pub const PAKTLZ_FAST_MAX_FRAME_RAW: usize = 4 * 1024 * 1024;
+pub const PAKTLZ_FAST_WINDOW_LOG: u8 = 23;
+const PAKTLZ_FAST_BLOCK_TARGET: usize = 512 * 1024;
+const PAKTLZ_FAST_MAX_CHAIN: usize = 64;
+const PAKTLZ_FAST_NICE_LEN: usize = 128;
+const PAKTLZ_FAST_LAZY_MAX: usize = 48;
+const PAKTLZ_FAST_MIN_HASH_BITS: u32 = 12;
+const PAKTLZ_FAST_MAX_HASH_BITS: u32 = 20;
+
+#[derive(Debug, Clone, Copy)]
+struct FastMatch {
+    len: usize,
+    dist: usize,
+}
+
+fn fast_hash_bits(raw_len: usize) -> u32 {
+    let mut bits = PAKTLZ_FAST_MIN_HASH_BITS;
+    while bits < PAKTLZ_FAST_MAX_HASH_BITS && (1usize << bits) < raw_len.saturating_mul(2) {
+        bits += 1;
+    }
+    bits
+}
+
+fn fast_hash4(raw: &[u8], pos: usize, hash_bits: u32) -> usize {
+    let value = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+    (value.wrapping_mul(0x9E37_79B1) >> (32 - hash_bits)) as usize
+}
+
+fn fast_hash_insert(raw: &[u8], pos: usize, hash_bits: u32, head: &mut [u32], prev: &mut [u32]) {
+    if pos + 4 <= raw.len() {
+        let hash = fast_hash4(raw, pos, hash_bits);
+        prev[pos] = head[hash];
+        head[hash] = pos as u32;
+    }
+}
+
+fn fast_match_length(raw: &[u8], source: usize, pos: usize, start: usize) -> usize {
+    let remaining = raw.len() - pos;
+    let mut len = start;
+    while len < remaining && raw[source + len] == raw[pos + len] {
+        len += 1;
+    }
+    len
+}
+
+fn fast_find_match(
+    raw: &[u8],
+    pos: usize,
+    window_size: usize,
+    rep: &[usize; 4],
+    head: &[u32],
+    prev: &[u32],
+    hash_bits: u32,
+) -> Option<FastMatch> {
+    let remaining = raw.len() - pos;
+    if remaining < 3 {
+        return None;
+    }
+    let mut best_len = 0usize;
+    let mut best_dist = 0usize;
+    for &dist in rep {
+        if dist == 0 || dist > pos || dist > window_size {
+            continue;
+        }
+        let source = pos - dist;
+        if raw[source] != raw[pos]
+            || raw[source + 1] != raw[pos + 1]
+            || raw[source + 2] != raw[pos + 2]
+        {
+            continue;
+        }
+        let len = fast_match_length(raw, source, pos, 3);
+        if len > best_len {
+            best_len = len;
+            best_dist = dist;
+            if len == remaining {
+                return Some(FastMatch {
+                    len: best_len,
+                    dist: best_dist,
+                });
+            }
+        }
+    }
+    if remaining < 4 {
+        return (best_len >= 3).then_some(FastMatch {
+            len: best_len,
+            dist: best_dist,
+        });
+    }
+    let hash = fast_hash4(raw, pos, hash_bits);
+    let mut candidate = head[hash];
+    let mut depth = 0usize;
+    while candidate != u32::MAX && depth < PAKTLZ_FAST_MAX_CHAIN {
+        let source = candidate as usize;
+        if source >= pos {
+            break;
+        }
+        let dist = pos - source;
+        if dist > window_size {
+            break;
+        }
+        if best_len < remaining
+            && raw[source] == raw[pos]
+            && raw[source + 1] == raw[pos + 1]
+            && raw[source + 2] == raw[pos + 2]
+            && raw[source + 3] == raw[pos + 3]
+        {
+            let len = fast_match_length(raw, source, pos, 4);
+            if len > best_len {
+                best_len = len;
+                best_dist = dist;
+                if len == remaining || len >= PAKTLZ_FAST_NICE_LEN {
+                    break;
+                }
+            }
+        }
+        candidate = prev[source];
+        depth += 1;
+    }
+    (best_len >= 3).then_some(FastMatch {
+        len: best_len,
+        dist: best_dist,
+    })
+}
+
+fn push_length_symbol(
+    symbols: &mut Vec<u8>,
+    bits: &mut BitWriter,
+    value: u32,
+) -> Result<(), PaktError> {
+    let (symbol, extra, extra_bits) = encode_length_value(value)?;
+    symbols.push(symbol);
+    bits.write_bits(extra, extra_bits);
+    Ok(())
+}
+
+fn varint_len(value: usize) -> usize {
+    let mut remaining = value as u64;
+    let mut len = 1usize;
+    while remaining >= 0x80 {
+        remaining >>= 7;
+        len += 1;
+    }
+    len
+}
+
+fn encode_fast_literal_section(literals: &[u8]) -> Result<(u8, Vec<u8>), PaktError> {
+    let order0 = {
+        let prepared = prepare_order0_stream(literals)?;
+        let mut bytes = Vec::new();
+        write_order0_table(&mut bytes, &prepared.freqs);
+        write_rans_stream(
+            &mut bytes,
+            literals,
+            &prepared.symbol_freqs,
+            &prepared.symbol_starts,
+            PAKTLZ_ORDER0_SCALE_BITS,
+        )?;
+        bytes
+    };
+    if literals.len() < 1024 {
+        return Ok((0, order0));
+    }
+    let mut counts: Vec<[u32; 256]> = vec![[0u32; 256]; 256];
+    let mut context = 0u8;
+    for &byte in literals {
+        let count = &mut counts[usize::from(context)][usize::from(byte)];
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| codec_err("paktlz fast literal count overflow"))?;
+        context = byte;
+    }
+    let mut row_count = 0usize;
+    let mut table_bytes = 0usize;
+    for row in &counts {
+        let entries = row.iter().filter(|&&count| count > 0).count();
+        if entries > 0 {
+            row_count += 1;
+            table_bytes += 1 + varint_len(entries) + entries * 3;
+        }
+    }
+    table_bytes += varint_len(row_count);
+    if table_bytes >= order0.len() {
+        return Ok((0, order0));
+    }
+    let encoded = encode_order1_literals(literals)?;
+    let mut bytes = Vec::new();
+    push_varint(&mut bytes, encoded.rows.len() as u64)?;
+    for (context, freqs) in &encoded.rows {
+        bytes.push(*context);
+        let entry_count = freqs.iter().filter(|&&freq| freq > 0).count();
+        push_varint(&mut bytes, entry_count as u64)?;
+        for (symbol, &freq) in freqs.iter().enumerate() {
+            if freq > 0 {
+                bytes.push(symbol as u8);
+                bytes.extend_from_slice(&freq.to_le_bytes());
+            }
+        }
+    }
+    write_rans_stream(
+        &mut bytes,
+        &encoded.symbols,
+        &encoded.freqs,
+        &encoded.starts,
+        PAKTLZ_ORDER1_SCALE_BITS,
+    )?;
+    if bytes.len() < order0.len() {
+        Ok((1, bytes))
+    } else {
+        Ok((0, order0))
+    }
+}
+
+fn encode_fast_block(
+    literals: &[u8],
+    lit_lens: &[u8],
+    match_lens: &[u8],
+    distances: &[u8],
+    extra_bytes: Vec<u8>,
+) -> Result<Vec<u8>, PaktError> {
+    if lit_lens.len() != match_lens.len() + 1 || distances.len() != match_lens.len() {
+        return Err(codec_err("paktlz fast block stream count mismatch"));
+    }
+    let (literal_model, literal_section) = encode_fast_literal_section(literals)?;
+    let mut out = Vec::new();
+    push_varint(&mut out, lit_lens.len() as u64)?;
+    push_varint(&mut out, literals.len() as u64)?;
+    out.push(literal_model);
+    push_varint(&mut out, extra_bytes.len() as u64)?;
+    out.extend_from_slice(&extra_bytes);
+    out.extend_from_slice(&literal_section);
+
+    let litlen = prepare_order0_stream(lit_lens)?;
+    write_order0_table(&mut out, &litlen.freqs);
+    write_rans_stream(
+        &mut out,
+        lit_lens,
+        &litlen.symbol_freqs,
+        &litlen.symbol_starts,
+        PAKTLZ_ORDER0_SCALE_BITS,
+    )?;
+    if !match_lens.is_empty() {
+        let match_len_stream = prepare_order0_stream(match_lens)?;
+        write_order0_table(&mut out, &match_len_stream.freqs);
+        write_rans_stream(
+            &mut out,
+            match_lens,
+            &match_len_stream.symbol_freqs,
+            &match_len_stream.symbol_starts,
+            PAKTLZ_ORDER0_SCALE_BITS,
+        )?;
+        let distance_stream = prepare_order0_stream(distances)?;
+        write_order0_table(&mut out, &distance_stream.freqs);
+        write_rans_stream(
+            &mut out,
+            distances,
+            &distance_stream.symbol_freqs,
+            &distance_stream.symbol_starts,
+            PAKTLZ_ORDER0_SCALE_BITS,
+        )?;
+    }
+    Ok(out)
+}
+
+fn encode_fast_flush_block(
+    blocks: &mut Vec<Vec<u8>>,
+    literals: &mut Vec<u8>,
+    lit_lens: &mut Vec<u8>,
+    match_lens: &mut Vec<u8>,
+    distances: &mut Vec<u8>,
+    bits: &mut BitWriter,
+    block_raw_len: &mut usize,
+) -> Result<(), PaktError> {
+    let extra_bytes = std::mem::replace(bits, BitWriter::new()).finish();
+    let block = encode_fast_block(literals, lit_lens, match_lens, distances, extra_bytes)?;
+    blocks.push(block);
+    literals.clear();
+    lit_lens.clear();
+    match_lens.clear();
+    distances.clear();
+    *block_raw_len = 0;
+    Ok(())
+}
+
+/// Encode one FAST PaktLZ (`0x01`) frame body with the deterministic M2-S4
+/// encoder. Input must be 1..=4 MiB (E-M2-11); output is a single PZL1 stream.
+pub fn encode_fast(raw: &[u8]) -> Result<Vec<u8>, PaktError> {
+    if raw.is_empty() || raw.len() > PAKTLZ_FAST_MAX_FRAME_RAW {
+        return Err(frame_err("paktlz fast frame raw length out of range"));
+    }
+    let window_size = 1usize << PAKTLZ_FAST_WINDOW_LOG;
+    let hash_bits = fast_hash_bits(raw.len());
+    let mut head = vec![u32::MAX; 1usize << hash_bits];
+    let mut prev = vec![u32::MAX; raw.len()];
+    let mut rep = [0usize; 4];
+    let mut blocks: Vec<Vec<u8>> = Vec::new();
+    let mut literals = Vec::new();
+    let mut lit_lens = Vec::new();
+    let mut match_lens = Vec::new();
+    let mut distances = Vec::new();
+    let mut bits = BitWriter::new();
+    let mut block_raw_len = 0usize;
+    let mut pos = 0usize;
+    let mut lit_start = 0usize;
+
+    while pos < raw.len() {
+        let Some(matched) = fast_find_match(raw, pos, window_size, &rep, &head, &prev, hash_bits)
+        else {
+            fast_hash_insert(raw, pos, hash_bits, &mut head, &mut prev);
+            pos += 1;
+            continue;
+        };
+        let mut pos_inserted = false;
+        if matched.len < PAKTLZ_FAST_LAZY_MAX && pos + 1 < raw.len() {
+            fast_hash_insert(raw, pos, hash_bits, &mut head, &mut prev);
+            pos_inserted = true;
+            if let Some(next) =
+                fast_find_match(raw, pos + 1, window_size, &rep, &head, &prev, hash_bits)
+            {
+                if next.len >= matched.len + 2 {
+                    pos += 1;
+                    continue;
+                }
+            }
+        }
+        let lit_len = pos - lit_start;
+        let lit_len_u32 =
+            u32::try_from(lit_len).map_err(|_| codec_err("paktlz fast literal run exceeds u32"))?;
+        literals.extend_from_slice(&raw[lit_start..pos]);
+        push_length_symbol(&mut lit_lens, &mut bits, lit_len_u32)?;
+
+        let match_len = matched.len;
+        let match_value = u32::try_from(match_len - 3)
+            .map_err(|_| codec_err("paktlz fast match length exceeds u32"))?;
+        push_length_symbol(&mut match_lens, &mut bits, match_value)?;
+        if let Some(rep_index) = rep.iter().position(|&value| value == matched.dist) {
+            distances.push(rep_index as u8);
+            if rep_index > 0 {
+                let value = rep[rep_index];
+                for index in (1..=rep_index).rev() {
+                    rep[index] = rep[index - 1];
+                }
+                rep[0] = value;
+            }
+        } else {
+            let distance_u32 = u32::try_from(matched.dist)
+                .map_err(|_| codec_err("paktlz fast distance exceeds u32"))?;
+            let (symbol, extra, extra_bits) = encode_distance_value(distance_u32)?;
+            distances.push(symbol);
+            bits.write_bits(extra, extra_bits);
+            rep[3] = rep[2];
+            rep[2] = rep[1];
+            rep[1] = rep[0];
+            rep[0] = matched.dist;
+        }
+        block_raw_len += lit_len + match_len;
+
+        let insert_from = if pos_inserted { pos + 1 } else { pos };
+        for insert_pos in insert_from..pos + match_len {
+            fast_hash_insert(raw, insert_pos, hash_bits, &mut head, &mut prev);
+        }
+        pos += match_len;
+        lit_start = pos;
+        if pos < raw.len() && block_raw_len >= PAKTLZ_FAST_BLOCK_TARGET {
+            push_length_symbol(&mut lit_lens, &mut bits, 0)?;
+            encode_fast_flush_block(
+                &mut blocks,
+                &mut literals,
+                &mut lit_lens,
+                &mut match_lens,
+                &mut distances,
+                &mut bits,
+                &mut block_raw_len,
+            )?;
+        }
+    }
+    let trailing = raw.len() - lit_start;
+    let trailing_u32 = u32::try_from(trailing)
+        .map_err(|_| codec_err("paktlz fast trailing literal run exceeds u32"))?;
+    literals.extend_from_slice(&raw[lit_start..]);
+    push_length_symbol(&mut lit_lens, &mut bits, trailing_u32)?;
+    block_raw_len += trailing;
+    if block_raw_len == 0 {
+        return Err(codec_err("paktlz fast frame produced no output"));
+    }
+    encode_fast_flush_block(
+        &mut blocks,
+        &mut literals,
+        &mut lit_lens,
+        &mut match_lens,
+        &mut distances,
+        &mut bits,
+        &mut block_raw_len,
+    )?;
+    let mut body = Vec::new();
+    body.extend_from_slice(&PAKTLZ_MAGIC);
+    body.push(0);
+    body.push(PAKTLZ_FAST_WINDOW_LOG);
+    push_varint(&mut body, blocks.len() as u64)?;
+    for block in blocks {
+        body.extend_from_slice(&block);
+    }
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1140,6 +1764,89 @@ mod tests {
             tokens: vec![token(literals, 0, 0)],
             literal_model: model,
         }
+    }
+
+    fn fast_pseudo_random(len: usize) -> Vec<u8> {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            out.push((state >> 32) as u8);
+        }
+        out
+    }
+
+    fn fast_decode(body: &[u8], raw_len: usize) -> Vec<u8> {
+        decode(body, raw_len as u64, None, 24_576).expect("fast paktlz decode")
+    }
+
+    #[test]
+    fn fast_encoder_roundtrips_edge_and_structured_inputs() {
+        let pieces: Vec<Vec<u8>> = vec![
+            b"a".to_vec(),
+            b"ab".to_vec(),
+            b"abc".to_vec(),
+            b"abcd".to_vec(),
+            b"hello paktlz fast encoder\n".to_vec(),
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_vec(),
+            b"the quick brown fox jumps over the lazy dog ".repeat(80),
+            fast_pseudo_random(4096),
+            vec![0u8; 70_000],
+        ];
+        for raw in pieces {
+            let body = encode_fast(&raw).unwrap();
+            assert_eq!(&body[..4], &PAKTLZ_MAGIC);
+            assert_eq!(body[4], 0);
+            assert_eq!(body[5], PAKTLZ_FAST_WINDOW_LOG);
+            assert_eq!(fast_decode(&body, raw.len()), raw);
+        }
+        let mut multi = Vec::new();
+        for line in 0..30_000u32 {
+            multi.extend_from_slice(format!("line {line:05} abcdefghijklmnop\n").as_bytes());
+        }
+        assert!(multi.len() > 600_000);
+        let body = encode_fast(&multi).unwrap();
+        let (blocks, used) = varint::decode(&body[6..]).unwrap();
+        assert!(used >= 1 && blocks > 1, "expected multi-block stream");
+        assert_eq!(fast_decode(&body, multi.len()), multi);
+    }
+
+    #[test]
+    fn fast_encoder_is_deterministic_and_compresses_repetitive() {
+        let raw = b"2026-12-22 paktlz fast tier repeated log line\n".repeat(1500);
+        let first = encode_fast(&raw).unwrap();
+        let second = encode_fast(&raw).unwrap();
+        assert_eq!(first, second);
+        assert!(
+            first.len() < raw.len() / 4,
+            "expected >4x compression, got {} from {}",
+            first.len(),
+            raw.len()
+        );
+        assert_eq!(fast_decode(&first, raw.len()), raw);
+    }
+
+    #[test]
+    fn fast_literal_model_prefers_order1_for_contextual_data() {
+        let literals = b"abababababababababababababababab".repeat(200);
+        let (model, section) = encode_fast_literal_section(&literals).unwrap();
+        assert_eq!(model, 1);
+        assert!(section.len() < literals.len() / 4);
+        let raw = literals.clone();
+        let body = encode_fast(&raw).unwrap();
+        assert_eq!(fast_decode(&body, raw.len()), raw);
+    }
+
+    #[test]
+    fn fast_encoder_rejects_empty_and_oversized_and_accepts_four_mib() {
+        assert_eq!(encode_fast(&[]).unwrap_err().code, ErrorCode::Frame);
+        let oversized = vec![0u8; PAKTLZ_FAST_MAX_FRAME_RAW + 1];
+        assert_eq!(encode_fast(&oversized).unwrap_err().code, ErrorCode::Frame);
+        let boundary = vec![0u8; PAKTLZ_FAST_MAX_FRAME_RAW];
+        let body = encode_fast(&boundary).unwrap();
+        assert_eq!(fast_decode(&body, boundary.len()), boundary);
     }
 
     #[test]
@@ -1383,9 +2090,9 @@ mod tests {
             .unwrap();
             let mut dist_freqs = [0u16; 256];
             dist_freqs[usize::from(dist_symbol)] = PAKTLZ_ORDER0_TOTAL as u16;
-            let dist_table = FreqTable::from_freqs(dist_freqs, PAKTLZ_ORDER0_SCALE_BITS).unwrap();
             let dist_freqs_per = [PAKTLZ_ORDER0_TOTAL as u16];
-            let dist_starts = [dist_table.start[usize::from(dist_symbol)]];
+            let dist_starts_all = build_starts(&dist_freqs);
+            let dist_starts = [dist_starts_all[usize::from(dist_symbol)]];
             write_order0_table(&mut body, &dist_freqs);
             write_rans_stream(
                 &mut body,

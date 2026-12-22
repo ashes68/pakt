@@ -5,13 +5,14 @@ use crate::error::CliError;
 
 pub const USAGE: &str = "\
 usage:
-  pakt pack    -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--loose-names] [--codec <store|zstd|xz>] INPUT...
+  pakt pack    -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--loose-names] [--codec <store|paktlz|zstd|xz>] INPUT...
   pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F | --identity KEYFILE)
   pakt inspect ARCHIVE [--all-fields]
   pakt verify  ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--expect-root HEX]
   pakt list    ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE)
   pakt keygen  --secret-out FILE [--public-out FILE]
   pakt bench   kdf [--tier <min|android|desktop|paranoid>]... [--runs N] [--json]
+  pakt bench   codec --input FILE --codec paktlz [--runs N] [--json]
   pakt --help | --version
 
 Password may also be supplied via PAKT_PASSWORD when no secret flag is given.";
@@ -38,8 +39,9 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         "keygen" => cmd::keygen::run(rest),
         "bench" => match rest.first().map(String::as_str) {
             Some("kdf") => cmd::bench::run(&rest[1..]),
+            Some("codec") => cmd::bench::run_codec(&rest[1..]),
             _ => Err(CliError::arg(format!(
-                "bench requires a subcommand: kdf\n{USAGE}"
+                "bench requires a subcommand: kdf or codec\n{USAGE}"
             ))),
         },
         other => Err(CliError::arg(format!("unknown command: {other}\n{USAGE}"))),
