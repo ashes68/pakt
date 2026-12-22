@@ -27,7 +27,7 @@ use pakt_spec::error::{ErrorCode, PaktError};
 use pakt_spec::frame::FrameHeader;
 use pakt_spec::keyslot::KeySlot;
 use pakt_spec::manifest::{decode_manifest, encode_manifest_min, Extent, FileEntry, Meta};
-use pakt_spec::name_policy::{validate_path_list, NAME_POLICY_PORTABLE};
+use pakt_spec::name_policy::{validate_tree_paths, NAME_POLICY_PORTABLE};
 use pakt_spec::superblock::{
     select_from_tail, Superblock, SB_FLAG_FEC, SB_FLAG_PLAINTEXT, SB_FLAG_SIGNED,
 };
@@ -83,6 +83,7 @@ pub struct VerifiedArchive {
     pub file_size: u64,
     pub file_mode: u16,
     pub file_mtime_ns: i64,
+    pub name_policy: u8,
     pub merkle_root: [u8; 32],
     pub used_mirror: bool,
     pub superblock: Superblock,
@@ -116,22 +117,8 @@ struct ManifestFile {
 
 fn validate_manifest_paths(files: &[ManifestFile], name_policy: u8) -> Result<(), PaktError> {
     let paths: Vec<&[u8]> = files.iter().map(|entry| entry.path.as_bytes()).collect();
-    validate_path_list(&paths, name_policy)?;
-    for (i, file) in files.iter().enumerate() {
-        if file.kind != 1 {
-            continue;
-        }
-        let prefix = format!("{}/", file.path);
-        for other in &files[i + 1..] {
-            if other.path.starts_with(&prefix) {
-                return Err(path_err("file entry path is an ancestor of another entry"));
-            }
-            if other.path.as_bytes() > prefix.as_bytes() {
-                break;
-            }
-        }
-    }
-    Ok(())
+    let kinds: Vec<u8> = files.iter().map(|entry| entry.kind).collect();
+    validate_tree_paths(&paths, &kinds, name_policy)
 }
 
 #[derive(Debug, Clone)]
@@ -474,6 +461,7 @@ pub struct M1PackOptions {
     pub pad_unit: u32,
     pub max_frame_raw: u32,
     pub max_decoder_mem_kib: u32,
+    pub name_policy: u8,
 }
 
 impl Default for M1PackOptions {
@@ -482,6 +470,7 @@ impl Default for M1PackOptions {
             pad_unit: M1_PAD_UNIT,
             max_frame_raw: M1_MAX_FRAME_RAW,
             max_decoder_mem_kib: M1_MAX_DECODER_MEM_KIB,
+            name_policy: NAME_POLICY_PORTABLE,
         }
     }
 }
@@ -548,6 +537,9 @@ pub fn build_m1_archive_with_options(
     if options.max_decoder_mem_kib == 0 || options.max_decoder_mem_kib > M1_MAX_DECODER_MEM_KIB {
         return Err(format_err("max_decoder_mem_kib out of builder range"));
     }
+    if options.name_policy > NAME_POLICY_PORTABLE {
+        return Err(format_err("name_policy must be 0 or 1"));
+    }
     let pad = usize::try_from(options.pad_unit).map_err(|_| format_err("pad_unit overflow"))?;
     let max_raw =
         usize::try_from(options.max_frame_raw).map_err(|_| format_err("max_frame_raw overflow"))?;
@@ -556,12 +548,8 @@ pub fn build_m1_archive_with_options(
     let mut ordered: Vec<&M1PackEntry<'_>> = input.entries.iter().collect();
     ordered.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
     let paths: Vec<&[u8]> = ordered.iter().map(|entry| entry.path.as_bytes()).collect();
-    validate_path_list(&paths, NAME_POLICY_PORTABLE)?;
-    for pair in ordered.windows(2) {
-        if pair[0].path.as_bytes() == pair[1].path.as_bytes() {
-            return Err(path_err("duplicate archive path"));
-        }
-    }
+    let kinds: Vec<u8> = ordered.iter().map(|entry| entry.kind).collect();
+    validate_tree_paths(&paths, &kinds, options.name_policy)?;
 
     let mut total_input = 0usize;
     for entry in &ordered {
@@ -583,20 +571,6 @@ pub fn build_m1_archive_with_options(
             ErrorCode::Quota,
             "input exceeds M1-S2 32 MiB total limit",
         ));
-    }
-    for (i, entry) in ordered.iter().enumerate() {
-        if entry.kind != 1 {
-            continue;
-        }
-        let prefix = format!("{}/", entry.path);
-        for other in &ordered[i + 1..] {
-            if other.path.starts_with(&prefix) {
-                return Err(path_err("file path is an ancestor of another entry"));
-            }
-            if other.path.as_bytes() > prefix.as_bytes() {
-                break;
-            }
-        }
     }
 
     let mut file_entries: Vec<FileEntry<'_>> = Vec::with_capacity(ordered.len());
@@ -696,7 +670,7 @@ pub fn build_m1_archive_with_options(
         max_decoder_mem_kib: options.max_decoder_mem_kib,
         cover_ratio_bp: 0,
         dedupe_id: 0,
-        name_policy: NAME_POLICY_PORTABLE,
+        name_policy: options.name_policy,
     };
     let path_total: usize = ordered
         .iter()
@@ -977,8 +951,8 @@ pub fn verify_and_open_source<S: BrickSource + ?Sized>(
     {
         return Err(format_err("manifest META fields disagree with superblock"));
     }
-    if view.meta.name_policy != NAME_POLICY_PORTABLE {
-        return Err(format_err("CLI requires name_policy=1"));
+    if view.meta.name_policy > NAME_POLICY_PORTABLE {
+        return Err(format_err("name_policy must be 0 or 1"));
     }
 
     let mut files_meta: Vec<ManifestFile> = Vec::new();
@@ -1155,6 +1129,7 @@ pub fn verify_and_open_source<S: BrickSource + ?Sized>(
         file_size,
         file_mode,
         file_mtime_ns,
+        name_policy: view.meta.name_policy,
         merkle_root: root,
         used_mirror,
         superblock: sb,
@@ -1796,6 +1771,7 @@ mod tests {
             pad_unit: M1_PAD_UNIT,
             max_frame_raw,
             max_decoder_mem_kib: M1_MAX_DECODER_MEM_KIB,
+            name_policy: NAME_POLICY_PORTABLE,
         }
     }
 
@@ -2245,6 +2221,109 @@ mod tests {
         let verified = verify_custom_with_extents(&files, &extents, &bricks)
             .expect("valid extents across two frames in one brick");
         assert_eq!(verified.entries[0].data, b"abcdefgh");
+    }
+
+    #[test]
+    fn m1_builder_loose_policy_and_portable_safety_checks() {
+        let x = b"x";
+        let collide = [m1_entry("A.txt", 1, x, TS), m1_entry("a.txt", 1, x, TS)];
+        assert_eq!(
+            build_m1_archive(&m1_input(&collide, Secret::Plaintext))
+                .unwrap_err()
+                .code,
+            ErrorCode::Path
+        );
+        let mut opts = m1_options(M1_MAX_FRAME_RAW);
+        opts.name_policy = pakt_spec::name_policy::NAME_POLICY_LOOSE;
+        let archive = build_m1_archive_with_options(&m1_input(&collide, Secret::Plaintext), &opts)
+            .expect("loose policy allows case collision");
+        let verified = verify_and_open(&archive, Secret::Plaintext, None).expect("verify loose");
+        assert_eq!(
+            verified.name_policy,
+            pakt_spec::name_policy::NAME_POLICY_LOOSE
+        );
+        assert_eq!(verified.entries.len(), 2);
+
+        let nfd = [m1_entry("cafe\u{301}.txt", 1, x, TS)];
+        assert_eq!(
+            build_m1_archive(&m1_input(&nfd, Secret::Plaintext))
+                .unwrap_err()
+                .code,
+            ErrorCode::Path
+        );
+        let archive = build_m1_archive_with_options(&m1_input(&nfd, Secret::Plaintext), &opts)
+            .expect("loose policy keeps non-NFC name");
+        let verified = verify_and_open(&archive, Secret::Plaintext, None).expect("verify nfd");
+        assert_eq!(verified.entries[0].path, "cafe\u{301}.txt");
+
+        opts.name_policy = 2;
+        assert_eq!(
+            build_m1_archive_with_options(&m1_input(&collide, Secret::Plaintext), &opts)
+                .unwrap_err()
+                .code,
+            ErrorCode::Format
+        );
+    }
+
+    #[test]
+    fn m1_verify_rejects_forged_portable_paths_and_unsupported_kinds() {
+        for bad in [
+            "../x",
+            "C:x",
+            "a:b",
+            "a\\b",
+            "a.",
+            "a ",
+            "a\u{1}b",
+            "CON.txt",
+            "COM\u{b9}",
+            "cafe\u{301}.txt",
+            ".",
+            "a//b",
+        ] {
+            let files = [custom_file(bad, 1, 0)];
+            let mut meta = custom_meta(M1_PAD_UNIT);
+            meta.name_policy = NAME_POLICY_PORTABLE;
+            let result = build_custom_m1_archive(&meta, &files, &[], &[], 512, M1_PAD_UNIT)
+                .and_then(|archive| verify_and_open(&archive, Secret::Plaintext, None));
+            assert_eq!(
+                result.unwrap_err().code,
+                ErrorCode::Path,
+                "bad path {bad:?}"
+            );
+        }
+
+        for pair in [("A.txt", "a.txt"), ("A", "a/b"), ("STRASSE", "stra\u{df}e")] {
+            let files = [custom_file(pair.0, 1, 0), custom_file(pair.1, 2, 0)];
+            let mut meta = custom_meta(M1_PAD_UNIT);
+            meta.name_policy = NAME_POLICY_PORTABLE;
+            let result = build_custom_m1_archive(&meta, &files, &[], &[], 512, M1_PAD_UNIT)
+                .and_then(|archive| verify_and_open(&archive, Secret::Plaintext, None));
+            assert_eq!(
+                result.unwrap_err().code,
+                ErrorCode::Path,
+                "collision pair {pair:?}"
+            );
+        }
+
+        // The same case-collision archive is structurally valid under policy 0.
+        let files = [custom_file("A.txt", 1, 0), custom_file("a.txt", 1, 0)];
+        let mut meta = custom_meta(M1_PAD_UNIT);
+        meta.name_policy = pakt_spec::name_policy::NAME_POLICY_LOOSE;
+        let archive = build_custom_m1_archive(&meta, &files, &[], &[], 512, M1_PAD_UNIT)
+            .expect("build loose custom archive");
+        let verified = verify_and_open(&archive, Secret::Plaintext, None).expect("verify loose");
+        assert_eq!(
+            verified.name_policy,
+            pakt_spec::name_policy::NAME_POLICY_LOOSE
+        );
+
+        let bad_kind = [custom_file("link", 3, 0)];
+        let mut meta = custom_meta(M1_PAD_UNIT);
+        meta.name_policy = NAME_POLICY_PORTABLE;
+        let result = build_custom_m1_archive(&meta, &bad_kind, &[], &[], 512, M1_PAD_UNIT)
+            .and_then(|archive| verify_and_open(&archive, Secret::Plaintext, None));
+        assert_eq!(result.unwrap_err().code, ErrorCode::Format);
     }
 
     #[test]

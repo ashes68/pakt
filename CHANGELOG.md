@@ -4,6 +4,23 @@
 
 ## M1（2026-12-22 ~ ）— 可用归档 MVP
 
+### M1-S3 完整路径安全、`--loose-names` 与落盘元数据（2026-12-22）
+
+- 依赖：`pakt-spec` 精确 pin `unicode-normalization = "=0.1.26"`（`(MIT OR Apache-2.0) AND Unicode-3.0`）与 `caseless = "=0.2.2"`（MIT）；`deny.toml` 白名单加入 `Unicode-3.0`；`pakt-spec` 增加 `extern crate alloc` 并使用迭代器形式避免多余分配；`Cargo.lock` 新增 `caseless`、`unicode-normalization`、`tinyvec`。
+- `pakt-spec::name_policy`：按勘误 E06 完整实现：
+  - 所有策略继续强制 UTF-8、路径/组件长度与深度、`.`/`..`/空段、尾随空格/点、非法字符与控制字符（U+0000–U+001F、U+007F）、Windows 保留设备名（含扩展名、`CONIN$`/`CONOUT$`、`COM¹²³`/`LPT¹²³`）；`policy=0` 仍拒绝完全相同的重复路径；
+  - `policy=1` 要求每个组件已 NFC（`is_nfc_component`），以 `K(c)=NFC(default_case_fold(NFC(c)))` 计算组件键与整条路径键（`path_key`，完整折叠覆盖 `ß→ss`、连字 `ﬃ→ffi`、希腊 sigma 等）；路径键碰撞（含文件/目录）`E_PATH`；
+  - 新增 `validate_tree_paths`：在路径策略校验后检查“文件条目为另一条目祖先”的冲突（`policy=1` 用折叠键组件，`policy=0` 用原始组件）；新增 `normalize_component_nfc` / `normalize_path_nfc` 供打包端归一化。
+- `pakt-cli` 归档层：`M1PackOptions` 新增 `name_policy`（默认 1，仅接受 0/1）；builder 改用 `validate_tree_paths` 并写入 `META.name_policy`；`verify_and_open` 接受 policy 0/1（移除仅接受 policy=1 的限制）并在 `VerifiedArchive` 暴露 `name_policy`；清单路径校验统一走 `validate_tree_paths`。负向测试覆盖伪造的 `../x`、盘符/ADS/反斜杠/尾点/控制字符/保留名/非 NFC 路径、折叠碰撞、文件祖先冲突与非 1/2 条目类型。
+- `pack` CLI：新增 `--loose-names`（帮助文案标注“不承诺跨平台、Windows 默认拒绝解压”），产出 `name_policy=0`；默认 policy1 在收集阶段逐组件 NFC 归一化后再写入（NFD 源名存为 NFC，NFC/NFD 源名碰撞拒绝 `E_PATH`）；目录递归深度上限对齐规范 256。
+- `extract` / `fsutil`：
+  - Windows 上 policy0 归档在创建输出目录/写任何文件前做路径键相等与文件祖先键碰撞预检，命中返回 `E_PATH`；Linux 允许大小写/NFC 并存名落盘；
+  - 目标根目录经 `canonicalize` 得到绝对路径（Windows 为 `\\?\` verbatim），通过路径策略校验后支持 >260 字符长路径落盘（T19）；
+  - 文件使用同目录 `.pakt-tmp-*` 临时文件两阶段写入，`sync_all` 前恢复文件 mtime 再原子改名（目标已存在拒绝不覆盖，失败由 `TempGuard` 清理）；目录条目在全部落盘后按深度降序（后序）恢复 mtime；mtime 设置失败仅打印非致命告警。
+- 测试补充（+9）：`pakt-spec` 新增 NFC/完整折叠/路径键/文件祖先/重复路径单测；`pakt-cli` 新增 builder policy0/portable 与伪造归档负向单测，CLI 集成新增 policy0 大小写/NFC 碰撞与 Windows 预检拒绝、policy1 NFC 归一化、文件与目录后序 mtime、>260 字符长路径（Windows 实测）、Unix 保留名/冒号/反斜杠与符号链接拒绝（`#[cfg(unix)]`，由 ubuntu CI 执行）。
+- 本地门禁（Windows，rustc 1.100.1 / MSVC）：`cargo fmt --check`、clippy `-D warnings`、`cargo test --workspace --locked` **135 passed, 0 failed**（`pakt-cli` 单测 34 + CLI 集成 11 + `pakt-conformance` 10 + `pakt-crypto` 24 + `pakt-spec` 52 + 属性 4）、`pakt-vectors check vectors/v0` 13/13、`vectors/v1` 1/1、release CLI 构建、`cargo deny check`（四种检查 ok，既有 `cpufeatures` 双版本 warning）、`cargo audit --deny warnings`（46 包 0 漏洞）全部通过。
+- 兼容与边界：`docs/spec-pakt-1.md`、`vectors/v0/` 与 M0 黄金向量逐字节不变；未新增 `vectors/v1` 条目；本轮未推送，Linux 侧新增断言（目录 mtime / policy0 并存落盘 / 保留名）待 GitHub Actions 验证；zstd/XZ 透传、`--codec` 与 10 GiB 基准留 M1-S4/S5。
+
 ### M1-S2 多帧砖、多文件闭环与 EXTENTS 排序修正（2026-12-22）
 
 - `pakt-spec`：新增 `FrameHeader::decode_m1`（强制 `frame_flags=0`/`filter_count=0`/STORE `param_count=0`、`raw_len ∈ [1,max_frame_raw]`、STORE `body_len==raw_len`；0x10/0x11 留 S4）；EXTENTS 规范排序键修正为 `(entry_index, brick_index, raw_offset)` 严格升序（跨砖时 `raw_offset` 可回退），并更新勘误 E03 说明与单测。

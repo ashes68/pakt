@@ -4,7 +4,7 @@
 
 Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：目标是把压缩、认证加密、收件人加密、签名、可验证完整性与自愈条带放进同一个离线容器，后缀 `.pakt`。
 
-**当前状态：M0 完成；M1-S0 完成（范围冻结 + 双平台 CI）；M1-S1 完成（多砖清单、位置读、世代链只读、`vectors/v1` 起步；推送 `9d65211` 后用户确认 GitHub Actions 全绿）；M1-S2 本地门禁完成（多帧砖、多文件 FILES/EXTENTS、0 字节/空目录边界、`pack/extract/list/verify` 多文件闭环，待推送 CI 闭合）**——PAKT-1 最小规格已冻结；M1 继续推进完整路径安全与 zstd/XZ 透传（见 `docs/M1范围冻结-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`）。
+**当前状态：M0 完成；M1-S0 完成（范围冻结 + 双平台 CI）；M1-S1 完成（多砖清单、位置读、世代链只读、`vectors/v1` 起步；推送 `9d65211` 后用户确认 GitHub Actions 全绿）；M1-S2 推送 `f080c15` 后用户确认 GitHub Actions 全绿（多帧砖、多文件 FILES/EXTENTS、`pack/extract/list/verify` 多文件闭环）；M1-S3 本地门禁完成（完整路径安全、`--loose-names`、两阶段落盘与 mtime、T1/T2/T16/T19，待推送 CI 闭合）**——PAKT-1 最小规格已冻结；M1 下一步推进 zstd/XZ 透传与 CLI 完善（见 `docs/M1范围冻结-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`）。
 
 ## M0 已实现
 
@@ -17,8 +17,9 @@ Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：
 ## M1 进展
 
 - **M1-S1（完成，CI 全绿）**：`decode_manifest` 通用清单节解析（严格升序 + 未知节跳过）；`BrickSource` 位置读（`MemorySource`/`FileSource`）；目录静态校验、三步 O(1) 读砖、世代链只读校验、多砖清单拼接；`verify_and_open_source` 按超块 `manifest_brick` 定位并校验多砖清单，兼容 M0/v0 冻结字节；`vectors/v1/` V1.00 向量（281 B 清单跨两砖、3 砖、13,519 B 归档）。
-- **M1-S2（本地门禁完成，待推送）**：`parse_brick_frames` 支持 STORE 多帧砖与零填充边界；`verify_and_open` 校验多文件 FILES/EXTENTS（跨帧、重叠、长度、目录 extent 负向表全拒）；确定性 `build_m1_archive` 支持多文件、共享砖、跨帧/跨砖、空文件/空目录；CLI `pack` 支持多输入与目录递归、`list` 新增、`extract` 落盘目录/空目录、`verify` 逐条输出；修正 EXTENTS 规范排序键为 `(entry_index, brick_index, raw_offset)`（见勘误 E03）。
-- 当前 workspace 共 **126 个 Rust 测试**通过（fmt/clippy/vectors v0+v1/release CLI/cargo-deny/cargo-audit/actionlint 本地通过）；完整 NFC/折叠/保留名、`--loose-names`、zstd/XZ 透传与按需随机提取端到端验收留 M1-S3 以后。
+- **M1-S2（已推送，CI 全绿）**：`parse_brick_frames` 支持 STORE 多帧砖与零填充边界；`verify_and_open` 校验多文件 FILES/EXTENTS（跨帧、重叠、长度、目录 extent 负向表全拒）；确定性 `build_m1_archive` 支持多文件、共享砖、跨帧/跨砖、空文件/空目录；CLI `pack` 支持多输入与目录递归、`list` 新增、`extract` 落盘目录/空目录、`verify` 逐条输出；修正 EXTENTS 规范排序键为 `(entry_index, brick_index, raw_offset)`（见勘误 E03）。
+- **M1-S3（本地门禁完成，待推送）**：`pakt-spec::name_policy` 完整实现 NFC 组件归一化、`K(c)=NFC(default_case_fold(NFC(c)))` 路径键、完整大小写折叠/NFC 碰撞与文件祖先键冲突检测（`validate_tree_paths`）；所有策略继续强制平台安全规则与 Windows 保留名（含 `COM¹` 等上标变体）；`pakt-spec` 精确 pin `unicode-normalization =0.1.26` + `caseless =0.2.2`，`deny.toml` 加入 `Unicode-3.0`。CLI `pack --loose-names` 产出 `name_policy=0`（打包端 policy1 先归一化再写入）；`verify`/`list`/`extract` 接受 policy 0/1；Windows 解码 policy0 遇路径键碰撞在落盘前返回 `E_PATH`（Linux 允许落盘）；文件经同目录 `.pakt-tmp-*` 两阶段落盘并恢复 mtime，目录后序恢复 mtime；Windows 长路径经规范化校验后以 verbatim 路径落盘（T19）。
+- 当前 workspace 共 **135 个 Rust 测试**通过（fmt/clippy/vectors v0+v1/release CLI/cargo-deny/cargo-audit 本地通过）；zstd/XZ 透传、`--codec` 与 10 GiB 语料基准留 M1-S4/S5。
 
 ## 快速使用
 
@@ -28,8 +29,11 @@ cargo build --release --locked -p pakt-cli
 
 # 明文归档
 target\release\pakt.exe pack -o hello.pakt --plaintext hello.txt
+# 宽松名称档（name_policy=0；不承诺跨平台，Windows 默认拒绝解压有碰撞归档）
+target\release\pakt.exe pack -o loose.pakt --plaintext --loose-names hello.txt
 target\release\pakt.exe inspect hello.pakt --all-fields
 target\release\pakt.exe verify hello.pakt --plaintext
+target\release\pakt.exe list hello.pakt --plaintext
 target\release\pakt.exe extract hello.pakt -C out --plaintext
 
 # 口令归档（口令也可来自 PAKT_PASSWORD 或 --password-file）
@@ -61,7 +65,7 @@ cargo-audit audit --deny warnings
 
 ## 目录
 
-- `crates/pakt-spec/`：PAKT-1 字节规范层（`no_std`）
+- `crates/pakt-spec/`：PAKT-1 字节规范层（`#![no_std]` + `alloc`；路径折叠依赖 `caseless`/`unicode-normalization`）
 - `crates/pakt-crypto/`：密码原语与协议层封装
 - `crates/pakt-conformance/`：黄金向量生成/校验（`pakt-vectors`）
 - `crates/pakt-cli/`：命令行 `pakt`

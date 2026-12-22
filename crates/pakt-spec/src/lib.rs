@@ -7,6 +7,8 @@
 //! and minimal frame/brick/directory/manifest byte codecs.
 //! Cryptographic primitives live in `pakt-crypto` and are not pulled in here.
 
+extern crate alloc;
+
 #[cfg(test)]
 extern crate std;
 

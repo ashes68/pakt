@@ -5,7 +5,7 @@ use pakt_spec::error::{ErrorCode, PaktError};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// M0 CLI reads the whole archive into memory; cap it well above the largest
 /// two-brick M0 archive (~16.4 MiB) to reject hostile sizes early.
@@ -28,6 +28,14 @@ pub fn system_time_to_ns(time: SystemTime) -> i64 {
 
 pub fn now_ns() -> i64 {
     system_time_to_ns(SystemTime::now())
+}
+
+pub fn ns_to_system_time(ns: i64) -> Option<SystemTime> {
+    if ns >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_nanos(ns as u64))
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_nanos(ns.unsigned_abs()))
+    }
 }
 
 pub fn random_bytes<const N: usize>() -> Result<[u8; N], CliError> {
@@ -72,6 +80,16 @@ impl Drop for TempGuard {
 /// in the same directory, write/sync it, then rename into place. Existing
 /// destinations are refused (no silent overwrite).
 pub fn write_new_atomic(dest: &Path, data: &[u8]) -> Result<(), CliError> {
+    write_new_atomic_with_mtime(dest, data, None)
+}
+
+/// Two-phase write with best-effort mtime restoration on the temp file before
+/// the atomic rename. A timestamp failure is a non-fatal warning.
+pub fn write_new_atomic_with_mtime(
+    dest: &Path,
+    data: &[u8],
+    mtime_ns: Option<i64>,
+) -> Result<(), CliError> {
     match fs::symlink_metadata(dest) {
         Ok(_) => {
             return Err(CliError::from(PaktError::new(
@@ -116,6 +134,16 @@ pub fn write_new_atomic(dest: &Path, data: &[u8]) -> Result<(), CliError> {
         .ok_or_else(|| CliError::message(2, "could not allocate a unique temporary file"))?;
     file.write_all(data)
         .map_err(|e| CliError::io("write temporary file", e))?;
+    if let Some(ns) = mtime_ns {
+        match ns_to_system_time(ns) {
+            Some(time) => {
+                if let Err(err) = file.set_modified(time) {
+                    eprintln!("warning: failed to restore file mtime: {err}");
+                }
+            }
+            None => eprintln!("warning: archive mtime is out of range"),
+        }
+    }
     file.sync_all()
         .map_err(|e| CliError::io("sync temporary file", e))?;
     drop(file);

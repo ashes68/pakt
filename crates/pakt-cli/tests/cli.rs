@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn pakt_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pakt")
@@ -66,6 +66,49 @@ fn assert_no_temp_files(dir: &Path) {
             "temporary file left behind: {name}"
         );
     }
+}
+
+fn verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_str().expect("UTF-8 temp path");
+        PathBuf::from(format!(r"\\?\{}", text))
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+fn set_path_mtime(path: &Path, time: SystemTime) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = if path.is_dir() {
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(0x0200_0000)
+                .open(verbatim(path))
+                .unwrap()
+        } else {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(verbatim(path))
+                .unwrap()
+        };
+        file.set_modified(time).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let file = fs::File::open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+}
+
+fn modified_ns(path: &Path) -> i128 {
+    let meta = fs::metadata(path).unwrap();
+    let time = meta.modified().unwrap();
+    time.duration_since(UNIX_EPOCH).unwrap().as_nanos() as i128
 }
 
 #[test]
@@ -474,4 +517,412 @@ fn cli_large_file_splits_into_multiple_frames_and_roundtrips() {
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(fs::read(out_dir.join("big.bin")).unwrap(), data);
     assert_no_temp_files(&out_dir);
+}
+
+#[test]
+fn cli_loose_names_case_collision_policy_and_windows_refusal() {
+    let dir = TestDir::new("loose-case");
+    let upper_dir = dir.path().join("upper");
+    let lower_dir = dir.path().join("lower");
+    fs::create_dir_all(&upper_dir).unwrap();
+    fs::create_dir_all(&lower_dir).unwrap();
+    let upper = upper_dir.join("A.txt");
+    let lower = lower_dir.join("a.txt");
+    fs::write(&upper, b"UPPER").unwrap();
+    fs::write(&lower, b"lower").unwrap();
+    let archive = dir.path().join("loose.pakt");
+    let archive_s = archive.to_str().unwrap();
+
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive_s,
+            "--plaintext",
+            upper.to_str().unwrap(),
+            lower.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(19), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("E_PATH"), "{}", stderr(&out));
+    assert!(!archive.exists());
+
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive_s,
+            "--plaintext",
+            "--loose-names",
+            upper.to_str().unwrap(),
+            lower.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let out = run(&["verify", archive_s, "--plaintext"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let verify = stdout(&out);
+    assert!(verify.contains("file: A.txt (5 bytes)\n"), "{verify}");
+    assert!(verify.contains("file: a.txt (5 bytes)\n"), "{verify}");
+
+    let out = run(&["list", archive_s, "--plaintext"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "f 5 A.txt\nf 5 a.txt\n");
+
+    let help = run(&["pack", "--help"], &[]);
+    assert!(help.status.success());
+    let help_text = stdout(&help);
+    assert!(help_text.contains("--loose-names"), "{help_text}");
+    assert!(help_text.contains("不承诺跨平台"), "{help_text}");
+
+    let single_archive = dir.path().join("loose-single.pakt");
+    let single_s = single_archive.to_str().unwrap();
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            single_s,
+            "--plaintext",
+            "--loose-names",
+            upper.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = run(&["verify", single_s, "--plaintext"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let single_out = dir.path().join("loose-single-out");
+    let out = run(
+        &[
+            "extract",
+            single_s,
+            "-C",
+            single_out.to_str().unwrap(),
+            "--plaintext",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(fs::read(single_out.join("A.txt")).unwrap(), b"UPPER");
+    assert_no_temp_files(&single_out);
+
+    let out_dir = dir.path().join("out");
+    let out = run(
+        &[
+            "extract",
+            archive_s,
+            "-C",
+            out_dir.to_str().unwrap(),
+            "--plaintext",
+        ],
+        &[],
+    );
+    if cfg!(windows) {
+        assert_eq!(out.status.code(), Some(19), "stderr: {}", stderr(&out));
+        assert!(stderr(&out).contains("E_PATH"), "{}", stderr(&out));
+        assert!(
+            fs::symlink_metadata(&out_dir).is_err(),
+            "loose collision must fail before writing any output"
+        );
+    } else {
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+        assert_eq!(fs::read(out_dir.join("A.txt")).unwrap(), b"UPPER");
+        assert_eq!(fs::read(out_dir.join("a.txt")).unwrap(), b"lower");
+        assert_no_temp_files(&out_dir);
+    }
+}
+
+#[test]
+fn cli_nfc_normalization_and_nfc_collision() {
+    let dir = TestDir::new("nfc");
+    let nfc_name = "caf\u{e9}.txt";
+    let nfd_name = "cafe\u{301}.txt";
+    let nfd_dir = dir.path().join("nfd-only");
+    fs::create_dir_all(&nfd_dir).unwrap();
+    let nfd_file = nfd_dir.join(nfd_name);
+    if fs::write(&nfd_file, b"DATA").is_err() {
+        return;
+    }
+
+    let archive = dir.path().join("nfd.pakt");
+    let archive_s = archive.to_str().unwrap();
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive_s,
+            "--plaintext",
+            nfd_file.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = run(&["list", archive_s, "--plaintext"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), format!("f 4 {nfc_name}\n"));
+
+    let nfd_out = dir.path().join("nfd-out");
+    let out = run(
+        &[
+            "extract",
+            archive_s,
+            "-C",
+            nfd_out.to_str().unwrap(),
+            "--plaintext",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(fs::read(nfd_out.join(nfc_name)).unwrap(), b"DATA");
+
+    let nfc_dir = dir.path().join("nfc-src");
+    let nfd_dir2 = dir.path().join("nfd-src");
+    fs::create_dir_all(&nfc_dir).unwrap();
+    fs::create_dir_all(&nfd_dir2).unwrap();
+    let nfc_file = nfc_dir.join(nfc_name);
+    let nfd_file2 = nfd_dir2.join(nfd_name);
+    fs::write(&nfc_file, b"NFC!").unwrap();
+    if fs::write(&nfd_file2, b"NFD!").is_err() {
+        return;
+    }
+
+    let collide = dir.path().join("collide.pakt");
+    let collide_s = collide.to_str().unwrap();
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            collide_s,
+            "--plaintext",
+            nfc_file.to_str().unwrap(),
+            nfd_file2.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(19), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("E_PATH"), "{}", stderr(&out));
+    assert!(!collide.exists());
+
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            collide_s,
+            "--plaintext",
+            "--loose-names",
+            nfc_file.to_str().unwrap(),
+            nfd_file2.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = run(&["list", collide_s, "--plaintext"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let listed = stdout(&out);
+    assert!(listed.contains(&format!("f 4 {nfc_name}\n")), "{listed}");
+    assert!(listed.contains(&format!("f 4 {nfd_name}\n")), "{listed}");
+
+    let collide_out = dir.path().join("collide-out");
+    let out = run(
+        &[
+            "extract",
+            collide_s,
+            "-C",
+            collide_out.to_str().unwrap(),
+            "--plaintext",
+        ],
+        &[],
+    );
+    if cfg!(windows) {
+        assert_eq!(out.status.code(), Some(19), "stderr: {}", stderr(&out));
+        assert!(stderr(&out).contains("E_PATH"), "{}", stderr(&out));
+        assert!(fs::symlink_metadata(&collide_out).is_err());
+    } else {
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+        assert_eq!(fs::read(collide_out.join(nfc_name)).unwrap(), b"NFC!");
+        assert_eq!(fs::read(collide_out.join(nfd_name)).unwrap(), b"NFD!");
+    }
+}
+
+#[test]
+fn cli_extract_restores_file_and_postorder_directory_mtime() {
+    let dir = TestDir::new("mtime");
+    let tree = dir.path().join("tree");
+    let sub = tree.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let a_file = tree.join("a.txt");
+    let b_file = sub.join("b.txt");
+    fs::write(&a_file, b"alpha").unwrap();
+    fs::write(&b_file, b"beta").unwrap();
+
+    let file_time = UNIX_EPOCH + Duration::from_secs(1_650_000_000);
+    let sub_time = UNIX_EPOCH + Duration::from_secs(1_640_000_000);
+    let tree_time = UNIX_EPOCH + Duration::from_secs(1_630_000_000);
+    set_path_mtime(&a_file, file_time);
+    set_path_mtime(&sub, sub_time);
+    set_path_mtime(&tree, tree_time);
+
+    let archive = dir.path().join("mtime.pakt");
+    let archive_s = archive.to_str().unwrap();
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive_s,
+            "--plaintext",
+            tree.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let out_dir = dir.path().join("out");
+    let out = run(
+        &[
+            "extract",
+            archive_s,
+            "-C",
+            out_dir.to_str().unwrap(),
+            "--plaintext",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let tolerance_ns = 20_000_000i128;
+    let file_ns = (1_650_000_000u128 * 1_000_000_000) as i128;
+    let sub_ns = (1_640_000_000u128 * 1_000_000_000) as i128;
+    let tree_ns = (1_630_000_000u128 * 1_000_000_000) as i128;
+    assert!((modified_ns(&out_dir.join("tree").join("a.txt")) - file_ns).abs() <= tolerance_ns);
+    assert!((modified_ns(&out_dir.join("tree").join("sub")) - sub_ns).abs() <= tolerance_ns);
+    assert!((modified_ns(&out_dir.join("tree")) - tree_ns).abs() <= tolerance_ns);
+    assert_no_temp_files(&out_dir);
+    assert_no_temp_files(&out_dir.join("tree"));
+    assert_no_temp_files(&out_dir.join("tree").join("sub"));
+}
+
+#[test]
+fn cli_extract_long_path_over_260_chars() {
+    let dir = TestDir::new("longpath");
+    let root_name = "longroot".to_string();
+    let mut rel = PathBuf::from(&root_name);
+    fs::create_dir_all(verbatim(&dir.path().join(&rel))).unwrap();
+    for index in 0..5 {
+        let component = format!("level{index}_{}", "x".repeat(43));
+        rel.push(component);
+        fs::create_dir_all(verbatim(&dir.path().join(&rel))).unwrap();
+    }
+    let file_name = format!("{}.txt", "f".repeat(46));
+    let file_rel = rel.join(&file_name);
+    fs::write(verbatim(&dir.path().join(&file_rel)), b"long path ok").unwrap();
+
+    let archive = dir.path().join("long.pakt");
+    let archive_s = archive.to_str().unwrap();
+    let root_arg = verbatim(&dir.path().join(&root_name));
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive_s,
+            "--plaintext",
+            root_arg.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let out_dir = dir.path().join("out");
+    let out = run(
+        &[
+            "extract",
+            archive_s,
+            "-C",
+            out_dir.to_str().unwrap(),
+            "--plaintext",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let dest = out_dir.join(&file_rel);
+    #[cfg(windows)]
+    assert!(
+        dest.to_string_lossy().len() > 260,
+        "expected >260 char target, got {}",
+        dest.display()
+    );
+    assert_eq!(fs::read(verbatim(&dest)).unwrap(), b"long path ok");
+    let parent = dest.parent().unwrap();
+    assert_no_temp_files_verbatim(parent);
+    assert_no_temp_files(&out_dir);
+}
+
+fn assert_no_temp_files_verbatim(dir: &Path) {
+    for entry in fs::read_dir(verbatim(dir)).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".pakt-tmp-"),
+            "temporary file left behind: {name}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_unix_rejects_nonportable_names_under_both_policies_and_symlinks() {
+    let dir = TestDir::new("unix-names");
+    for (index, name) in [
+        "CON",
+        "COM\u{b9}",
+        "trail.",
+        "trail ",
+        "ads:name",
+        "back\\slash",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let input_dir = dir.path().join(format!("in{index}"));
+        fs::create_dir_all(&input_dir).unwrap();
+        let input = input_dir.join(name);
+        fs::write(&input, b"x").unwrap();
+        for loose in [false, true] {
+            let archive = dir.path().join(format!("name{index}-{loose}.pakt"));
+            let mut args = vec!["pack", "-o", archive.to_str().unwrap(), "--plaintext"];
+            if loose {
+                args.push("--loose-names");
+            }
+            args.push(input.to_str().unwrap());
+            let out = run(&args, &[]);
+            assert_eq!(
+                out.status.code(),
+                Some(19),
+                "name={name:?} loose={loose} stderr={}",
+                stderr(&out)
+            );
+            assert!(stderr(&out).contains("E_PATH"), "{}", stderr(&out));
+            assert!(!archive.exists());
+        }
+    }
+
+    let tree = dir.path().join("symlink-tree");
+    fs::create_dir_all(&tree).unwrap();
+    let target = tree.join("target.txt");
+    fs::write(&target, b"target").unwrap();
+    std::os::unix::fs::symlink(&target, tree.join("link.txt")).unwrap();
+    let archive = dir.path().join("symlink.pakt");
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive.to_str().unwrap(),
+            "--plaintext",
+            tree.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(19), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("E_PATH"), "{}", stderr(&out));
+    assert!(!archive.exists());
 }

@@ -7,3 +7,5 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+unicode-normalization = "=0.1.26"
+caseless = "=0.2.2"

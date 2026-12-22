@@ -1,21 +1,21 @@
 //! `pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F) INPUT...`
 
 use crate::archive::{
-    build_m1_archive, M1PackEntry, M1PackInput, Secret, M1_DIR_MODE, M1_FILE_MODE,
-    M1_MAX_INPUT_TOTAL,
+    build_m1_archive_with_options, M1PackEntry, M1PackInput, M1PackOptions, Secret, M1_DIR_MODE,
+    M1_FILE_MODE, M1_MAX_INPUT_TOTAL,
 };
 use crate::cmd::{resolve_secret, set_once};
 use crate::error::CliError;
 use crate::fsutil::{now_ns, random_bytes, system_time_to_ns, write_new_atomic};
 use pakt_spec::error::{ErrorCode, PaktError};
+use pakt_spec::name_policy::{normalize_component_nfc, NAME_POLICY_LOOSE, NAME_POLICY_PORTABLE};
 use std::fs;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-const USAGE: &str =
-    "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F) INPUT...";
+const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F) [--loose-names] INPUT...\nnote: --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压)";
 const MAX_ARCHIVE_PATH_LEN: usize = 4096;
-const MAX_WALK_DEPTH: usize = 64;
+const MAX_WALK_DEPTH: usize = 256;
 
 struct OwnedEntry {
     path: String,
@@ -28,6 +28,7 @@ struct OwnedEntry {
 pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut output: Option<String> = None;
     let mut plaintext = false;
+    let mut loose_names = false;
     let mut password: Option<String> = None;
     let mut password_file: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
@@ -50,6 +51,12 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     return Err(CliError::arg("duplicate option --plaintext"));
                 }
                 plaintext = true;
+            }
+            "--loose-names" => {
+                if loose_names {
+                    return Err(CliError::arg("duplicate option --loose-names"));
+                }
+                loose_names = true;
             }
             "-p" | "--password" => {
                 i += 1;
@@ -77,11 +84,16 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     }
     let output = output.ok_or_else(|| CliError::arg("missing -o/--output"))?;
     let secret = resolve_secret(plaintext, password, password_file)?;
+    let name_policy = if loose_names {
+        NAME_POLICY_LOOSE
+    } else {
+        NAME_POLICY_PORTABLE
+    };
 
     let mut owned: Vec<OwnedEntry> = Vec::new();
     let mut total_input = 0usize;
     for input in &positionals {
-        collect_input(Path::new(input), &mut owned, &mut total_input)?;
+        collect_input(Path::new(input), &mut owned, &mut total_input, name_policy)?;
     }
     let entries: Vec<M1PackEntry<'_>> = owned
         .iter()
@@ -101,14 +113,21 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         Secret::Plaintext => Zeroizing::new([0u8; 32]),
         Secret::Password(_) => Zeroizing::new(random_bytes::<32>()?),
     };
-    let archive = build_m1_archive(&M1PackInput {
-        entries: &entries,
-        created_ns,
-        uuid,
-        salt,
-        dek: &dek,
-        secret: secret.as_secret(),
-    })?;
+    let options = M1PackOptions {
+        name_policy,
+        ..M1PackOptions::default()
+    };
+    let archive = build_m1_archive_with_options(
+        &M1PackInput {
+            entries: &entries,
+            created_ns,
+            uuid,
+            salt,
+            dek: &dek,
+            secret: secret.as_secret(),
+        },
+        &options,
+    )?;
     let out_path = Path::new(&output);
     write_new_atomic(out_path, &archive)?;
     println!(
@@ -128,26 +147,36 @@ fn metadata_ns(meta: &fs::Metadata) -> i64 {
     meta.modified().map(system_time_to_ns).unwrap_or(0)
 }
 
+fn archive_component(name: &str, name_policy: u8) -> String {
+    if name_policy == NAME_POLICY_PORTABLE {
+        normalize_component_nfc(name)
+    } else {
+        name.to_string()
+    }
+}
+
 fn collect_input(
     input: &Path,
     owned: &mut Vec<OwnedEntry>,
     total_input: &mut usize,
+    name_policy: u8,
 ) -> Result<(), CliError> {
     let meta = fs::symlink_metadata(input).map_err(|e| CliError::io("stat input", e))?;
     if meta.file_type().is_symlink() {
         return Err(path_err("input path must not be a symlink"));
     }
-    let name = input
+    let raw_name = input
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| path_err("input name is not valid UTF-8"))?;
-    if name.is_empty() {
+    if raw_name.is_empty() {
         return Err(path_err("input name is empty"));
     }
+    let name = archive_component(raw_name, name_policy);
     if meta.is_file() {
-        collect_file(input, &meta, name, owned, total_input)
+        collect_file(input, &meta, &name, owned, total_input)
     } else if meta.is_dir() {
-        collect_dir(input, name, 0, owned, total_input)
+        collect_dir(input, &name, 1, owned, total_input, name_policy)
     } else {
         Err(path_err("input path is not a regular file or directory"))
     }
@@ -159,9 +188,10 @@ fn collect_dir(
     depth: usize,
     owned: &mut Vec<OwnedEntry>,
     total_input: &mut usize,
+    name_policy: u8,
 ) -> Result<(), CliError> {
     if depth > MAX_WALK_DEPTH {
-        return Err(path_err("input directory tree is too deep"));
+        return Err(path_err("path depth exceeds 256"));
     }
     if archive_path.len() > MAX_ARCHIVE_PATH_LEN {
         return Err(path_err("archive path exceeds 4096 bytes"));
@@ -189,7 +219,8 @@ fn collect_dir(
         children.push((name, entry.path()));
     }
     children.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    for (name, child_path) in children {
+    for (raw_name, child_path) in children {
+        let name = archive_component(&raw_name, name_policy);
         let child_archive = format!("{archive_path}/{name}");
         if child_archive.len() > MAX_ARCHIVE_PATH_LEN {
             return Err(path_err("archive path exceeds 4096 bytes"));
@@ -200,7 +231,14 @@ fn collect_dir(
             return Err(path_err("input tree must not contain symlinks"));
         }
         if child_meta.is_dir() {
-            collect_dir(&child_path, &child_archive, depth + 1, owned, total_input)?;
+            collect_dir(
+                &child_path,
+                &child_archive,
+                depth + 1,
+                owned,
+                total_input,
+                name_policy,
+            )?;
         } else if child_meta.is_file() {
             collect_file(&child_path, &child_meta, &child_archive, owned, total_input)?;
         } else {
