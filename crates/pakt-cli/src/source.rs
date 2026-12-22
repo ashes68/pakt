@@ -18,6 +18,12 @@ pub trait BrickSource: Sync {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), PaktError>;
 }
 
+impl<T: BrickSource + ?Sized> BrickSource for &T {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), PaktError> {
+        (**self).read_at(offset, buf)
+    }
+}
+
 /// In-memory source used for byte-slice APIs and deterministic tests.
 pub struct MemorySource<'a> {
     bytes: &'a [u8],

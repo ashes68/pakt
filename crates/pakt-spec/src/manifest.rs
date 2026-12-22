@@ -1,5 +1,7 @@
 //! Manifest minimal sections (M0 v0.4 §2.6): META, FILES, EXTENTS.
 
+use alloc::vec::Vec;
+
 use crate::consts::{SectionId, PAD_UNITS};
 use crate::error::{ErrorCode, PaktError};
 use crate::varint;
@@ -548,13 +550,184 @@ pub fn decode_extents(input: &[u8]) -> Result<(ExtentsView<'_>, usize), PaktErro
     Ok((view, r.pos))
 }
 
+// ---- SOLID ----
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolidGroup {
+    pub members: Vec<u64>,
+    pub first_brick: u64,
+    pub brick_count: u64,
+}
+
+fn validate_solid_group_shape(group: &SolidGroup) -> Result<(), PaktError> {
+    if group.members.is_empty() {
+        return Err(format_err("SOLID member_count must be at least 1"));
+    }
+    if group.brick_count == 0 {
+        return Err(format_err("SOLID brick_count must be at least 1"));
+    }
+    let mut prev: Option<u64> = None;
+    for &member in &group.members {
+        if let Some(p) = prev {
+            if p >= member {
+                return Err(canon_err("SOLID members must be strictly ascending"));
+            }
+        }
+        prev = Some(member);
+    }
+    Ok(())
+}
+
+fn solid_body_len(groups: &[SolidGroup]) -> Result<usize, PaktError> {
+    let mut len = varint::encoded_len(groups.len() as u64);
+    for group in groups {
+        validate_solid_group_shape(group)?;
+        len += varint::encoded_len(group.members.len() as u64);
+        for &member in &group.members {
+            len += varint::encoded_len(member);
+        }
+        len += varint::encoded_len(group.first_brick) + varint::encoded_len(group.brick_count);
+    }
+    Ok(len)
+}
+
+pub fn encode_solid(groups: &[SolidGroup], out: &mut [u8]) -> Result<usize, PaktError> {
+    let needed = solid_body_len(groups)?;
+    if out.len() < needed {
+        return Err(arg_err("solid output buffer too small"));
+    }
+    let mut pos = 0;
+    put_varint(out, &mut pos, groups.len() as u64)?;
+    for group in groups {
+        put_varint(out, &mut pos, group.members.len() as u64)?;
+        for &member in &group.members {
+            put_varint(out, &mut pos, member)?;
+        }
+        put_varint(out, &mut pos, group.first_brick)?;
+        put_varint(out, &mut pos, group.brick_count)?;
+    }
+    Ok(pos)
+}
+
+pub fn decode_solid(input: &[u8]) -> Result<(Vec<SolidGroup>, usize), PaktError> {
+    let mut r = Reader::new(input);
+    let count = r.varint()?;
+    let mut groups = Vec::new();
+    let mut prev_first_brick: Option<u64> = None;
+    for _ in 0..count {
+        let member_count =
+            usize::try_from(r.varint()?).map_err(|_| format_err("SOLID member_count overflow"))?;
+        if member_count == 0 {
+            return Err(format_err("SOLID member_count must be at least 1"));
+        }
+        let mut members = Vec::new();
+        let mut prev: Option<u64> = None;
+        for _ in 0..member_count {
+            let member = r.varint()?;
+            if let Some(p) = prev {
+                if p >= member {
+                    return Err(canon_err("SOLID members must be strictly ascending"));
+                }
+            }
+            prev = Some(member);
+            members.push(member);
+        }
+        let first_brick = r.varint()?;
+        let brick_count = r.varint()?;
+        if brick_count == 0 {
+            return Err(format_err("SOLID brick_count must be at least 1"));
+        }
+        if let Some(prev) = prev_first_brick {
+            if prev >= first_brick {
+                return Err(canon_err(
+                    "SOLID groups must be strictly sorted by first_brick",
+                ));
+            }
+        }
+        prev_first_brick = Some(first_brick);
+        groups.push(SolidGroup {
+            members,
+            first_brick,
+            brick_count,
+        });
+    }
+    Ok((groups, r.pos))
+}
+
+// ---- DICTS ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DictEntry {
+    pub codec_id: u8,
+    pub brick_index: u64,
+}
+
+fn validate_dict_entry_shape(entry: &DictEntry) -> Result<(), PaktError> {
+    if !matches!(entry.codec_id, 0x01 | 0x02 | 0x10) {
+        return Err(format_err("DICTS codec_id must be 0x01, 0x02 or 0x10"));
+    }
+    Ok(())
+}
+
+fn dicts_body_len(entries: &[DictEntry]) -> Result<usize, PaktError> {
+    let mut len = varint::encoded_len(entries.len() as u64);
+    for (i, entry) in entries.iter().enumerate() {
+        validate_dict_entry_shape(entry)?;
+        if entries[..i]
+            .iter()
+            .any(|e| e.brick_index == entry.brick_index)
+        {
+            return Err(format_err("DICTS brick_index must be distinct"));
+        }
+        len += 1 + varint::encoded_len(entry.brick_index);
+    }
+    Ok(len)
+}
+
+pub fn encode_dicts(entries: &[DictEntry], out: &mut [u8]) -> Result<usize, PaktError> {
+    let needed = dicts_body_len(entries)?;
+    if out.len() < needed {
+        return Err(arg_err("dicts output buffer too small"));
+    }
+    let mut pos = 0;
+    put_varint(out, &mut pos, entries.len() as u64)?;
+    for entry in entries {
+        out[pos] = entry.codec_id;
+        pos += 1;
+        put_varint(out, &mut pos, entry.brick_index)?;
+    }
+    Ok(pos)
+}
+
+pub fn decode_dicts(input: &[u8]) -> Result<(Vec<DictEntry>, usize), PaktError> {
+    let mut r = Reader::new(input);
+    let count = r.varint()?;
+    let mut entries: Vec<DictEntry> = Vec::new();
+    for _ in 0..count {
+        let codec_id = r.u8()?;
+        let brick_index = r.varint()?;
+        let entry = DictEntry {
+            codec_id,
+            brick_index,
+        };
+        validate_dict_entry_shape(&entry)?;
+        if entries.iter().any(|e| e.brick_index == brick_index) {
+            return Err(format_err("DICTS brick_index must be distinct"));
+        }
+        entries.push(entry);
+    }
+    Ok((entries, r.pos))
+}
+
 // ---- Minimal manifest (META + FILES + EXTENTS) ----
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ManifestView<'a> {
     pub meta: Meta<'a>,
     pub files: FilesView<'a>,
     pub extents: ExtentsView<'a>,
+    pub solid_groups: Vec<SolidGroup>,
+    pub dicts: Vec<DictEntry>,
 }
 
 fn section_overhead(body_len: usize) -> usize {
@@ -595,6 +768,69 @@ pub fn encode_manifest_min(
     put_varint(out, &mut pos, extents_len as u64)?;
     let n = encode_extents(extents, &mut out[pos..])?;
     pos += n;
+    Ok(pos)
+}
+
+/// Encode an M1/M2 manifest with optional SOLID (0x04) and DICTS (0x06)
+/// sections in ascending section-ID order. Empty extension slices are omitted,
+/// so no-extension archives remain byte-identical to `encode_manifest_min`.
+pub fn encode_manifest_with_extensions(
+    meta: &Meta<'_>,
+    files: &[FileEntry<'_>],
+    extents: &[Extent],
+    solid_groups: &[SolidGroup],
+    dicts: &[DictEntry],
+    out: &mut [u8],
+) -> Result<usize, PaktError> {
+    if solid_groups.is_empty() && dicts.is_empty() {
+        return encode_manifest_min(meta, files, extents, out);
+    }
+    meta.validate()?;
+    let meta_len = meta.encoded_body_len();
+    let files_len = files_body_len(files)?;
+    let extents_len = extents_body_len(extents)?;
+    let solid_len = solid_body_len(solid_groups)?;
+    let dicts_len = dicts_body_len(dicts)?;
+    let mut total =
+        section_overhead(meta_len) + section_overhead(files_len) + section_overhead(extents_len);
+    if !solid_groups.is_empty() {
+        total += section_overhead(solid_len);
+    }
+    if !dicts.is_empty() {
+        total += section_overhead(dicts_len);
+    }
+    if out.len() < total {
+        return Err(arg_err("manifest output buffer too small"));
+    }
+    let mut pos = 0;
+    for (id, body_len) in [
+        (SectionId::Meta, meta_len),
+        (SectionId::Files, files_len),
+        (SectionId::Extents, extents_len),
+    ] {
+        out[pos] = id as u8;
+        pos += 1;
+        put_varint(out, &mut pos, body_len as u64)?;
+        let n = match id {
+            SectionId::Meta => encode_meta(meta, &mut out[pos..])?,
+            SectionId::Files => encode_files(files, &mut out[pos..])?,
+            SectionId::Extents => encode_extents(extents, &mut out[pos..])?,
+            _ => unreachable!(),
+        };
+        pos += n;
+    }
+    if !solid_groups.is_empty() {
+        out[pos] = SectionId::Solid as u8;
+        pos += 1;
+        put_varint(out, &mut pos, solid_len as u64)?;
+        pos += encode_solid(solid_groups, &mut out[pos..])?;
+    }
+    if !dicts.is_empty() {
+        out[pos] = SectionId::Dicts as u8;
+        pos += 1;
+        put_varint(out, &mut pos, dicts_len as u64)?;
+        pos += encode_dicts(dicts, &mut out[pos..])?;
+    }
     Ok(pos)
 }
 
@@ -639,6 +875,8 @@ pub fn decode_manifest_min(input: &[u8]) -> Result<ManifestView<'_>, PaktError> 
         meta,
         files,
         extents,
+        solid_groups: Vec::new(),
+        dicts: Vec::new(),
     })
 }
 
@@ -651,6 +889,8 @@ pub fn decode_manifest(input: &[u8]) -> Result<ManifestView<'_>, PaktError> {
     let mut meta: Option<Meta<'_>> = None;
     let mut files: Option<FilesView<'_>> = None;
     let mut extents: Option<ExtentsView<'_>> = None;
+    let mut solid_groups: Vec<SolidGroup> = Vec::new();
+    let mut dicts: Vec<DictEntry> = Vec::new();
     while r.pos < input.len() {
         let id = r.u8()?;
         if let Some(prev) = prev_id {
@@ -681,8 +921,20 @@ pub fn decode_manifest(input: &[u8]) -> Result<ManifestView<'_>, PaktError> {
                 return Err(format_err("EXTENTS section has trailing bytes"));
             }
             extents = Some(parsed);
+        } else if id == SectionId::Solid as u8 {
+            let (parsed, used) = decode_solid(body)?;
+            if used != body.len() {
+                return Err(format_err("SOLID section has trailing bytes"));
+            }
+            solid_groups = parsed;
+        } else if id == SectionId::Dicts as u8 {
+            let (parsed, used) = decode_dicts(body)?;
+            if used != body.len() {
+                return Err(format_err("DICTS section has trailing bytes"));
+            }
+            dicts = parsed;
         }
-        // Unknown sections (including 0x04..=0x07 and future IDs) are skipped.
+        // Unknown sections (including 0x05/0x07 and future IDs) are skipped.
     }
     let meta = meta.ok_or_else(|| format_err("manifest META section missing"))?;
     let files = files.ok_or_else(|| format_err("manifest FILES section missing"))?;
@@ -691,12 +943,15 @@ pub fn decode_manifest(input: &[u8]) -> Result<ManifestView<'_>, PaktError> {
         meta,
         files,
         extents,
+        solid_groups,
+        dicts,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     const UUID: [u8; 16] = [
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
@@ -959,9 +1214,9 @@ mod tests {
             encode_manifest_min(&m0_meta(), &m0_files(), &m0_extents(), &mut manifest).unwrap();
         let original = manifest[..len].to_vec();
 
-        // Append an unknown section 0x04 (SOLID) with a small opaque body.
+        // Append an unknown section 0x05 (CHUNKS placeholder) with a small opaque body.
         let mut extended = original.clone();
-        extended.extend_from_slice(&[0x04, 0x03, 0xaa, 0xbb, 0xcc]);
+        extended.extend_from_slice(&[0x05, 0x03, 0xaa, 0xbb, 0xcc]);
         let view = decode_manifest(&extended).expect("unknown section must be skipped");
         assert_eq!(view.meta, m0_meta());
         assert_eq!(view.files.count, 1);
@@ -1016,9 +1271,148 @@ mod tests {
 
         // Duplicate unknown section ID -> E_CANON as well.
         let mut dup_unknown = manifest[..len].to_vec();
-        dup_unknown.extend_from_slice(&[0x04, 0x00, 0x04, 0x00]);
+        dup_unknown.extend_from_slice(&[0x05, 0x00, 0x05, 0x00]);
         assert_eq!(
             decode_manifest(&dup_unknown).unwrap_err().code,
+            ErrorCode::Canon
+        );
+    }
+
+    #[test]
+    fn solid_and_dicts_extensions_roundtrip_and_reject_bad_shapes() {
+        let solid = vec![SolidGroup {
+            members: vec![0],
+            first_brick: 3,
+            brick_count: 1,
+        }];
+        let dicts = vec![DictEntry {
+            codec_id: 0x01,
+            brick_index: 0,
+        }];
+        let mut manifest = [0u8; 256];
+        let len = encode_manifest_with_extensions(
+            &m0_meta(),
+            &m0_files(),
+            &m0_extents(),
+            &solid,
+            &dicts,
+            &mut manifest,
+        )
+        .unwrap();
+        let view = decode_manifest(&manifest[..len]).unwrap();
+        assert_eq!(view.solid_groups, solid);
+        assert_eq!(view.dicts, dicts);
+        // Section order emitted: META(1), FILES(2), EXTENTS(3), SOLID(4), DICTS(6).
+        let ids: Vec<u8> = {
+            let mut pos = 0usize;
+            let mut ids = Vec::new();
+            while pos < len {
+                ids.push(manifest[pos]);
+                pos += 1;
+                let (body_len, used) = varint::decode(&manifest[pos..]).unwrap();
+                pos += used + body_len as usize;
+            }
+            ids
+        };
+        assert_eq!(ids, vec![1, 2, 3, 4, 6]);
+        // No extensions keeps the exact minimal manifest bytes.
+        let mut plain = [0u8; 128];
+        let plain_len =
+            encode_manifest_min(&m0_meta(), &m0_files(), &m0_extents(), &mut plain).unwrap();
+        let mut ext_plain = [0u8; 128];
+        let ext_len = encode_manifest_with_extensions(
+            &m0_meta(),
+            &m0_files(),
+            &m0_extents(),
+            &[],
+            &[],
+            &mut ext_plain,
+        )
+        .unwrap();
+        assert_eq!(&plain[..plain_len], &ext_plain[..ext_len]);
+
+        // Unsorted SOLID members -> E_CANON; duplicate DICTS brick -> E_FORMAT;
+        // bad DICTS codec -> E_FORMAT; zero member_count/brick_count -> E_FORMAT.
+        let mut buf = [0u8; 32];
+        let bad_members = [SolidGroup {
+            members: vec![1, 1],
+            first_brick: 0,
+            brick_count: 1,
+        }];
+        assert_eq!(
+            encode_solid(&bad_members, &mut buf).unwrap_err().code,
+            ErrorCode::Canon
+        );
+        let zero_members = [SolidGroup {
+            members: vec![],
+            first_brick: 0,
+            brick_count: 1,
+        }];
+        assert_eq!(
+            encode_solid(&zero_members, &mut buf).unwrap_err().code,
+            ErrorCode::Format
+        );
+        let zero_bricks = [SolidGroup {
+            members: vec![0],
+            first_brick: 0,
+            brick_count: 0,
+        }];
+        assert_eq!(
+            encode_solid(&zero_bricks, &mut buf).unwrap_err().code,
+            ErrorCode::Format
+        );
+        let bad_codec = [DictEntry {
+            codec_id: 0x11,
+            brick_index: 0,
+        }];
+        assert_eq!(
+            encode_dicts(&bad_codec, &mut buf).unwrap_err().code,
+            ErrorCode::Format
+        );
+        let dup_bricks = [
+            DictEntry {
+                codec_id: 0x01,
+                brick_index: 0,
+            },
+            DictEntry {
+                codec_id: 0x10,
+                brick_index: 0,
+            },
+        ];
+        assert_eq!(
+            encode_dicts(&dup_bricks, &mut buf[..16]).unwrap_err().code,
+            ErrorCode::Format
+        );
+        // decode_solid rejects unsorted groups (first_brick not strictly ascending).
+        let mut body = [0u8; 32];
+        let groups = [
+            SolidGroup {
+                members: vec![0],
+                first_brick: 2,
+                brick_count: 1,
+            },
+            SolidGroup {
+                members: vec![1],
+                first_brick: 1,
+                brick_count: 1,
+            },
+        ];
+        // Bypass encoder validation by writing the two groups manually.
+        let mut pos = 0usize;
+        body[pos] = 2;
+        pos += 1;
+        for g in &groups {
+            body[pos] = 1;
+            pos += 1;
+            body[pos] = g.members[0] as u8;
+            pos += 1;
+            body[pos] = g.first_brick as u8;
+            pos += 1;
+            body[pos] = g.brick_count as u8;
+            pos += 1;
+        }
+        assert_eq!(
+            decode_solid(&body[..pos]).unwrap_err().code,
             ErrorCode::Canon
         );
     }

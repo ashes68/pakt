@@ -8,19 +8,22 @@
 //! (M1-E10 in `docs/Pakt-M1-勘误-v0.1.md`).
 
 use crate::archive::{
-    build_m1_brick_plaintext, encode_m1_frame, padded_len, secret_material, unlock_slots,
-    InspectInfo, M1PackOptions, Secret, SecretMaterial, M1_GENERATOR, M1_MAX_DECODER_MEM_KIB,
+    build_m1_brick_plaintext, encode_m1_frame, encode_m1_frame_with_dict, padded_len,
+    secret_material, unlock_slots, InspectInfo, M1PackOptions, Secret, SecretMaterial,
+    M1_GENERATOR, M1_MAX_DECODER_MEM_KIB,
 };
 use crate::codec::M1Codec;
 use crate::layout::{
-    decode_single_frame_raw, parse_brick_frames, read_brick, read_manifest_bytes,
-    validate_generation_chain, validate_static_directory, FrameSpan, ParsedBrick,
+    decode_dictionary_frame, decode_single_frame_raw, parse_brick_frames_with_dicts, read_brick,
+    read_manifest_bytes, validate_generation_chain, validate_static_directory, FrameSpan,
+    ParsedBrick,
 };
 use crate::source::{BrickSource, FileSource};
 use pakt_crypto::brick::{open_brick, seal_brick};
 use pakt_crypto::derive;
 use pakt_crypto::hash::{blake3_hash, sb_mac, KeyedHasher};
 use pakt_crypto::merkle::{leaf_hash, merkle_root};
+use pakt_spec::brick::BRICK_FLAG_PARITY;
 use pakt_spec::consts::{
     BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, FORMAT_VERSION, KEYSLOT_FIXED_LEN, MAX_BRICK_STORED,
     SUITE_ID_XCHACHA20_POLY1305, SUPERBLOCK_LEN, SUPERBLOCK_TAIL_LEN,
@@ -28,7 +31,10 @@ use pakt_spec::consts::{
 use pakt_spec::directory::DirectoryEntry;
 use pakt_spec::error::{ErrorCode, PaktError};
 use pakt_spec::frame::FilterChain;
-use pakt_spec::manifest::{decode_manifest, encode_manifest_min, Extent, FileEntry, Meta};
+use pakt_spec::manifest::{
+    decode_manifest, encode_manifest_with_extensions, DictEntry, Extent, FileEntry, Meta,
+    SolidGroup,
+};
 use pakt_spec::name_policy::{validate_tree_paths, NAME_POLICY_PORTABLE};
 use pakt_spec::superblock::{
     select_from_tail, Superblock, SB_FLAG_FEC, SB_FLAG_PLAINTEXT, SB_FLAG_SIGNED,
@@ -121,6 +127,105 @@ pub struct M1StreamSummary {
     pub merkle_root: [u8; 32],
 }
 
+/// Optional DICTS/SOLID plan for the streaming writer (M2-S5). `dictionary`
+/// becomes one STORE dictionary brick at brick 0 (`dict_ref = 1`) and is
+/// referenced by all data frames; `solid_members` (strictly ascending regular
+/// file entry indices, each non-empty and <= max_frame_raw) are packed into
+/// one SOLID group with one frame per brick, in path order.
+#[derive(Debug, Clone, Default)]
+pub struct M1ArchivePlan {
+    pub dictionary: Option<Vec<u8>>,
+    pub solid_members: Vec<usize>,
+}
+
+pub const DICT_AUTO_MIN_FILES: usize = 64;
+pub const DICT_AUTO_MAX_SMALL_FILE: u64 = 1024 * 1024;
+pub const DICT_AUTO_MIN_TOTAL: u64 = 1024 * 1024;
+pub const DICT_AUTO_MIN_RATIO_PERCENT: usize = 30;
+pub const DICT_TRAIN_TARGET_BYTES: usize = 128 * 1024;
+pub const DICT_TRAIN_CORPUS_CAP: usize = 8 * 1024 * 1024;
+
+/// Result of the `--dict auto` threshold decision (pure, testable without I/O).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DictAutoDecision {
+    Trigger(Vec<usize>),
+    Fallback(&'static str),
+}
+
+/// Apply the frozen §6.4 / E-M2-12 threshold rule. Returns `None` when the
+/// option is disabled; otherwise either the eligible sorted member indices or
+/// a one-line fallback reason (no error, no dictionary/solid group).
+pub fn decide_dict_auto(
+    entries: &[M1StreamEntry],
+    enabled: bool,
+    seekable: bool,
+    isolate: bool,
+    codec: M1Codec,
+) -> Option<DictAutoDecision> {
+    if !enabled {
+        return None;
+    }
+    if isolate {
+        return Some(DictAutoDecision::Fallback(
+            "--isolate disables shared dictionary and solid groups",
+        ));
+    }
+    if !codec.supports_dictionary() {
+        return Some(DictAutoDecision::Fallback(
+            "--dict auto requires --codec paktlz or --codec zstd",
+        ));
+    }
+    if !seekable {
+        return Some(DictAutoDecision::Fallback(
+            "input is not seekable (pipe/stream)",
+        ));
+    }
+    let mut members = Vec::new();
+    let mut total = 0u64;
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.kind == 1 && entry.size >= 1 && entry.size <= DICT_AUTO_MAX_SMALL_FILE {
+            members.push(index);
+            total = total.saturating_add(entry.size);
+        }
+    }
+    if members.len() < DICT_AUTO_MIN_FILES {
+        return Some(DictAutoDecision::Fallback(
+            "fewer than 64 eligible small files",
+        ));
+    }
+    if total < DICT_AUTO_MIN_TOTAL {
+        return Some(DictAutoDecision::Fallback(
+            "eligible small-file total below 1 MiB",
+        ));
+    }
+    if members.len() * 100 < entries.len() * DICT_AUTO_MIN_RATIO_PERCENT {
+        return Some(DictAutoDecision::Fallback(
+            "eligible small files below 30% of manifest entries",
+        ));
+    }
+    Some(DictAutoDecision::Trigger(members))
+}
+
+/// Train a <=128 KiB raw-content dictionary using structured-zstd's
+/// deterministic FastCOVER builder. Caller bounds `corpus` by
+/// `DICT_TRAIN_CORPUS_CAP` in path order.
+pub fn train_shared_dictionary(corpus: &[u8]) -> Result<Vec<u8>, PaktError> {
+    if corpus.is_empty() {
+        return Err(format_err("dictionary training corpus is empty"));
+    }
+    let mut dict = Vec::new();
+    structured_zstd::dictionary::create_raw_dict_from_slice(
+        corpus,
+        &mut dict,
+        DICT_TRAIN_TARGET_BYTES,
+    )
+    .map_err(|_| format_err("dictionary training failed"))?;
+    if dict.is_empty() || dict.len() > DICT_TRAIN_TARGET_BYTES {
+        return Err(format_err("trained dictionary size out of range"));
+    }
+    Ok(dict)
+}
+
 /// Bounded-memory streaming archive writer. Only the current brick's encoded
 /// frames, the current file's pending frame buffer, brick directory entries
 /// and Merkle leaves are retained in memory.
@@ -146,9 +251,20 @@ pub struct M1StreamingArchive<W: Write> {
     leaves: Vec<[u8; 32]>,
     next_offset: u64,
     active: Option<(usize, u64)>,
-    last_finished_entry: Option<usize>,
+    finished: Vec<bool>,
     pending: Vec<u8>,
     logical_input_bytes: u64,
+    dict_bytes: Option<Vec<u8>>,
+    dict_brick_index: Option<u64>,
+    dict_ref: u64,
+    solid_members: Vec<usize>,
+    solid_frame_raw: Vec<u8>,
+    solid_frame_members: Vec<(usize, u64, u64)>,
+    solid_finished: usize,
+    solid_first_brick: Option<u64>,
+    solid_brick_count: u64,
+    solid_groups: Vec<SolidGroup>,
+    non_solid_started: bool,
 }
 
 impl<W: Write> M1StreamingArchive<W> {
@@ -157,6 +273,16 @@ impl<W: Write> M1StreamingArchive<W> {
         entries: &[M1StreamEntry],
         options: &M1PackOptions,
         meta: M1StreamMeta<'_>,
+    ) -> Result<Self, PaktError> {
+        Self::new_with_plan(writer, entries, options, meta, M1ArchivePlan::default())
+    }
+
+    pub fn new_with_plan(
+        writer: W,
+        entries: &[M1StreamEntry],
+        options: &M1PackOptions,
+        meta: M1StreamMeta<'_>,
+        plan: M1ArchivePlan,
     ) -> Result<Self, PaktError> {
         if !pakt_spec::consts::PAD_UNITS.contains(&options.pad_unit) {
             return Err(format_err("pad_unit is not an allowed power of two"));
@@ -195,6 +321,36 @@ impl<W: Write> M1StreamingArchive<W> {
             .map_err(|_| format_err("max_frame_raw overflow"))?;
         let max_brick_plain = usize::try_from(MAX_BRICK_STORED - 16)
             .map_err(|_| format_err("brick size cap overflow"))?;
+        if let Some(dict) = &plan.dictionary {
+            if dict.is_empty() || dict.len() > max_raw {
+                return Err(format_err(
+                    "dictionary must be non-empty and fit max_frame_raw",
+                ));
+            }
+            if !options.codec.supports_dictionary() {
+                return Err(format_err("codec does not accept a dictionary"));
+            }
+        }
+        if !plan.solid_members.is_empty() && plan.dictionary.is_none() {
+            return Err(format_err("solid group requires a shared dictionary"));
+        }
+        let mut prev_member: Option<usize> = None;
+        for &member in &plan.solid_members {
+            if let Some(prev) = prev_member {
+                if prev >= member {
+                    return Err(format_err("solid_members must be strictly ascending"));
+                }
+            }
+            prev_member = Some(member);
+            let entry = entries
+                .get(member)
+                .ok_or_else(|| format_err("solid member index out of range"))?;
+            if entry.kind != 1 || entry.size == 0 || entry.size > u64::from(options.max_frame_raw) {
+                return Err(format_err(
+                    "solid member must be a non-empty regular file fitting one frame",
+                ));
+            }
+        }
         let zero_dek = Zeroizing::new([0u8; 32]);
         let SecretMaterial {
             dek: dek_ref,
@@ -202,7 +358,7 @@ impl<W: Write> M1StreamingArchive<W> {
             slots,
             key_slot_count,
         } = secret_material(&meta.secret, meta.dek, &meta.salt, &zero_dek)?;
-        Ok(Self {
+        let archive = Self {
             writer,
             options: *options,
             entries: entries.to_vec(),
@@ -224,16 +380,54 @@ impl<W: Write> M1StreamingArchive<W> {
             leaves: Vec::new(),
             next_offset: 0,
             active: None,
-            last_finished_entry: None,
+            finished: vec![false; entries.len()],
             pending: Vec::new(),
             logical_input_bytes: 0,
-        })
+            dict_bytes: plan.dictionary.clone(),
+            dict_brick_index: None,
+            dict_ref: 0,
+            solid_members: plan.solid_members,
+            solid_frame_raw: Vec::new(),
+            solid_frame_members: Vec::new(),
+            solid_finished: 0,
+            solid_first_brick: None,
+            solid_brick_count: 0,
+            solid_groups: Vec::new(),
+            non_solid_started: false,
+        };
+        Ok(archive)
+    }
+
+    fn ensure_dictionary_emitted(&mut self) -> Result<(), StreamError> {
+        if self.dict_brick_index.is_some() {
+            return Ok(());
+        }
+        let Some(dict) = self.dict_bytes.clone() else {
+            return Ok(());
+        };
+        let frame = encode_m1_frame_with_dict(
+            M1Codec::Store,
+            &dict,
+            self.options.max_frame_raw,
+            FilterChain::empty(),
+            None,
+            0,
+        )?;
+        let dict_index = self.emit_brick(vec![frame])?;
+        self.dict_brick_index = Some(dict_index);
+        self.dict_ref = 1;
+        Ok(())
+    }
+
+    fn is_solid_member(&self, entry_index: usize) -> bool {
+        self.solid_members.binary_search(&entry_index).is_ok()
     }
 
     pub fn begin_file(&mut self, entry_index: usize) -> Result<(), StreamError> {
         if self.active.is_some() {
             return Err(format_err("previous file has not been ended").into());
         }
+        self.ensure_dictionary_emitted()?;
         let entry = self
             .entries
             .get(entry_index)
@@ -241,12 +435,32 @@ impl<W: Write> M1StreamingArchive<W> {
         if entry.kind != 1 {
             return Err(format_err("cannot stream data for a directory entry").into());
         }
-        if let Some(last) = self.last_finished_entry {
-            if entry_index <= last {
-                return Err(format_err("files must be streamed in canonical entry order").into());
-            }
+        if self.finished[entry_index] {
+            return Err(format_err("file entry has already been streamed").into());
         }
-        self.pending.clear();
+        if self.is_solid_member(entry_index) {
+            if self.non_solid_started {
+                return Err(
+                    format_err("solid members must be streamed before non-solid files").into(),
+                );
+            }
+            if !self.solid_frame_raw.is_empty()
+                && self.solid_frame_raw.len() + entry.size as usize > self.max_raw
+            {
+                self.seal_solid_frame()?;
+            }
+            let offset = self.solid_frame_raw.len() as u64;
+            self.solid_frame_members.push((entry_index, offset, 0));
+        } else {
+            if self.solid_members.len() > self.solid_finished {
+                return Err(format_err(
+                    "all solid members must be streamed before non-solid files",
+                )
+                .into());
+            }
+            self.non_solid_started = true;
+            self.pending.clear();
+        }
         self.active = Some((entry_index, 0));
         Ok(())
     }
@@ -265,16 +479,33 @@ impl<W: Write> M1StreamingArchive<W> {
         if new_received > entry.size {
             return Err(format_err("file data exceeds declared entry size").into());
         }
-        let mut rest = chunk;
-        while !rest.is_empty() {
-            let space = self.max_raw - self.pending.len();
-            let take = space.min(rest.len());
-            let (head, tail) = rest.split_at(take);
-            self.pending.extend_from_slice(head);
-            rest = tail;
-            if self.pending.len() == self.max_raw {
-                let frame_raw = std::mem::take(&mut self.pending);
-                self.finalize_frame(entry_index, &frame_raw)?;
+        if self.is_solid_member(entry_index) {
+            if self.solid_frame_raw.len() + chunk.len() > self.max_raw {
+                return Err(format_err("solid frame exceeds max_frame_raw").into());
+            }
+            self.solid_frame_raw.extend_from_slice(chunk);
+            let Some(last) = self.solid_frame_members.last_mut() else {
+                return Err(format_err("solid member frame is missing").into());
+            };
+            if last.0 != entry_index {
+                return Err(format_err("solid member frame tracking mismatch").into());
+            }
+            last.2 = last
+                .2
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| format_err("solid member length overflow"))?;
+        } else {
+            let mut rest = chunk;
+            while !rest.is_empty() {
+                let space = self.max_raw - self.pending.len();
+                let take = space.min(rest.len());
+                let (head, tail) = rest.split_at(take);
+                self.pending.extend_from_slice(head);
+                rest = tail;
+                if self.pending.len() == self.max_raw {
+                    let frame_raw = std::mem::take(&mut self.pending);
+                    self.finalize_frame(entry_index, &frame_raw)?;
+                }
             }
         }
         received = new_received;
@@ -294,19 +525,79 @@ impl<W: Write> M1StreamingArchive<W> {
             .get(entry_index)
             .ok_or_else(|| format_err("active entry index out of range"))?
             .size;
-        if !self.pending.is_empty() {
-            let frame_raw = std::mem::take(&mut self.pending);
-            self.finalize_frame(entry_index, &frame_raw)?;
-        }
         if received != declared_size {
             return Err(format_err("streamed file length differs from declared size").into());
         }
-        self.active = None;
-        self.last_finished_entry = Some(entry_index);
+        if self.is_solid_member(entry_index) {
+            let Some(last) = self.solid_frame_members.last() else {
+                return Err(format_err("solid member frame is missing").into());
+            };
+            if last.0 != entry_index || last.2 != received {
+                return Err(format_err("solid member length tracking mismatch").into());
+            }
+            self.active = None;
+            self.finished[entry_index] = true;
+            self.solid_finished += 1;
+            if self.solid_finished == self.solid_members.len() {
+                self.seal_solid_frame()?;
+                let first_brick = self
+                    .solid_first_brick
+                    .ok_or_else(|| format_err("solid group emitted no bricks"))?;
+                self.solid_groups.push(SolidGroup {
+                    members: self.solid_members.iter().map(|&m| m as u64).collect(),
+                    first_brick,
+                    brick_count: self.solid_brick_count,
+                });
+            }
+        } else {
+            if !self.pending.is_empty() {
+                let frame_raw = std::mem::take(&mut self.pending);
+                self.finalize_frame(entry_index, &frame_raw)?;
+            }
+            self.active = None;
+            self.finished[entry_index] = true;
+        }
         self.logical_input_bytes = self
             .logical_input_bytes
             .checked_add(received)
             .ok_or_else(|| format_err("logical input size overflow"))?;
+        Ok(())
+    }
+
+    fn seal_solid_frame(&mut self) -> Result<(), StreamError> {
+        if self.solid_frame_raw.is_empty() {
+            return Ok(());
+        }
+        if !self.current_frames.is_empty() {
+            return Err(format_err("solid frame cannot mix with normal brick frames").into());
+        }
+        let raw = std::mem::take(&mut self.solid_frame_raw);
+        let members = std::mem::take(&mut self.solid_frame_members);
+        let frame = encode_m1_frame_with_dict(
+            self.options.codec,
+            &raw,
+            self.options.max_frame_raw,
+            self.options.filters,
+            self.dict_bytes.as_deref(),
+            self.dict_ref,
+        )?;
+        let brick_index = self.emit_brick(vec![frame])?;
+        if self.solid_first_brick.is_none() {
+            self.solid_first_brick = Some(brick_index);
+        }
+        self.solid_brick_count = self
+            .solid_brick_count
+            .checked_add(1)
+            .ok_or_else(|| format_err("solid brick count overflow"))?;
+        for (entry_index, raw_offset, length) in members {
+            self.extents.push(Extent {
+                entry_index: u64::try_from(entry_index)
+                    .map_err(|_| format_err("entry index overflow"))?,
+                brick_index,
+                raw_offset,
+                length,
+            });
+        }
         Ok(())
     }
 
@@ -316,11 +607,13 @@ impl<W: Write> M1StreamingArchive<W> {
         if chunk_len == 0 || chunk_len > self.max_raw_u64 {
             return Err(format_err("frame raw length out of range").into());
         }
-        let encoded_frame = encode_m1_frame(
+        let encoded_frame = encode_m1_frame_with_dict(
             self.options.codec,
             raw,
             self.options.max_frame_raw,
             self.options.filters,
+            self.dict_bytes.as_deref(),
+            self.dict_ref,
         )?;
         let frame_plain = encoded_frame.len();
         let candidate_raw = self
@@ -368,7 +661,7 @@ impl<W: Write> M1StreamingArchive<W> {
         Ok(())
     }
 
-    fn emit_brick(&mut self, frames: Vec<Vec<u8>>) -> Result<(), StreamError> {
+    fn emit_brick(&mut self, frames: Vec<Vec<u8>>) -> Result<u64, StreamError> {
         let plaintext = build_m1_brick_plaintext(&frames, self.pad)?;
         let index =
             u64::try_from(self.sealed_dir.len()).map_err(|_| format_err("brick index overflow"))?;
@@ -392,7 +685,7 @@ impl<W: Write> M1StreamingArchive<W> {
             .checked_add(BRICK_HEADER_LEN as u64)
             .and_then(|v| v.checked_add(sealed.payload.len() as u64))
             .ok_or_else(|| format_err("brick offset overflow"))?;
-        Ok(())
+        Ok(index)
     }
 
     fn flush_brick(&mut self) -> Result<(), StreamError> {
@@ -402,7 +695,8 @@ impl<W: Write> M1StreamingArchive<W> {
         let frames = std::mem::take(&mut self.current_frames);
         self.current_raw = 0;
         self.current_plain = 0;
-        self.emit_brick(frames)
+        self.emit_brick(frames)?;
+        Ok(())
     }
 
     pub fn finish(mut self) -> Result<(W, M1StreamSummary), StreamError> {
@@ -410,7 +704,13 @@ impl<W: Write> M1StreamingArchive<W> {
             let _ = entry_index;
             return Err(format_err("active file has not been ended").into());
         }
+        if self.solid_members.len() != self.solid_finished {
+            return Err(format_err("not all planned solid members were streamed").into());
+        }
+        self.ensure_dictionary_emitted()?;
         self.flush_brick()?;
+        self.extents
+            .sort_unstable_by_key(|e| (e.entry_index, e.brick_index, e.raw_offset));
         let data_bricks = self.sealed_dir.len() as u64;
 
         let mut sums: Vec<u64> = vec![0u64; self.entries.len()];
@@ -458,12 +758,31 @@ impl<W: Write> M1StreamingArchive<W> {
             .iter()
             .try_fold(0usize, |acc, entry| acc.checked_add(entry.path.len()))
             .ok_or_else(|| err(ErrorCode::Quota, "manifest path total overflow"))?;
+        let dicts: Vec<DictEntry> = self
+            .dict_brick_index
+            .map(|brick_index| DictEntry {
+                codec_id: self.options.codec.codec_id(),
+                brick_index,
+            })
+            .into_iter()
+            .collect();
+        let solid_member_count: usize = self.solid_groups.iter().map(|g| g.members.len()).sum();
         let cap = 2048usize
             .saturating_add(path_total)
             .saturating_add(self.entries.len().saturating_mul(64))
-            .saturating_add(self.extents.len().saturating_mul(48));
+            .saturating_add(self.extents.len().saturating_mul(48))
+            .saturating_add(solid_member_count.saturating_mul(12))
+            .saturating_add(self.solid_groups.len().saturating_mul(24))
+            .saturating_add(dicts.len().saturating_mul(12));
         let mut manifest = vec![0u8; cap];
-        let written = encode_manifest_min(&meta, &file_entries, &self.extents, &mut manifest)?;
+        let written = encode_manifest_with_extensions(
+            &meta,
+            &file_entries,
+            &self.extents,
+            &self.solid_groups,
+            &dicts,
+            &mut manifest,
+        )?;
         manifest.truncate(written);
 
         let manifest_brick = data_bricks;
@@ -687,6 +1006,17 @@ pub struct OwnedManifest {
     pub files: Vec<ManifestFileMeta>,
     pub extents: Vec<Extent>,
     pub extents_by_file: Vec<Vec<Extent>>,
+    pub solid_groups: Vec<SolidGroup>,
+    pub dicts: Vec<DictEntry>,
+}
+
+/// Validate M2-S5 DICTS/SOLID cross-table rules against superblock brick
+/// ranges and FILES/EXTENTS. Exposed for golden-vector and conformance checks.
+pub fn validate_manifest_against_superblock(
+    manifest_raw: &[u8],
+    sb: &Superblock,
+) -> Result<(), PaktError> {
+    parse_owned_manifest(manifest_raw, sb).map(|_| ())
 }
 
 fn parse_owned_manifest(manifest_raw: &[u8], sb: &Superblock) -> Result<OwnedManifest, PaktError> {
@@ -781,12 +1111,149 @@ fn parse_owned_manifest(manifest_raw: &[u8], sb: &Superblock) -> Result<OwnedMan
             return Err(format_err("zero-byte file must have zero extents"));
         }
     }
+    // DICTS/SOLID cross-table validation (E-M2-12).
+    let mut dict_bricks: Vec<u64> = Vec::new();
+    for entry in &view.dicts {
+        if entry.brick_index >= sb.total_bricks
+            || (entry.brick_index >= sb.manifest_brick && entry.brick_index < manifest_end)
+        {
+            return Err(format_err(
+                "DICTS brick_index must reference a non-manifest data brick",
+            ));
+        }
+        if dict_bricks.contains(&entry.brick_index) {
+            return Err(format_err("DICTS brick_index must be distinct"));
+        }
+        dict_bricks.push(entry.brick_index);
+    }
+    if !dict_bricks.is_empty() {
+        for extent in &extents {
+            if dict_bricks.contains(&extent.brick_index) {
+                return Err(format_err("EXTENTS must not reference a DICTS brick"));
+            }
+        }
+    }
+    let mut file_group: Vec<Option<usize>> = vec![None; files.len()];
+    let mut prev_group_end: Option<u64> = None;
+    for (group_index, group) in view.solid_groups.iter().enumerate() {
+        let group_end = group
+            .first_brick
+            .checked_add(group.brick_count)
+            .ok_or_else(|| format_err("SOLID brick range overflow"))?;
+        if group.brick_count == 0
+            || group.first_brick >= sb.total_bricks
+            || group_end > sb.total_bricks
+        {
+            return Err(format_err("SOLID brick range out of range"));
+        }
+        if group.first_brick < manifest_end && group_end > sb.manifest_brick {
+            return Err(format_err(
+                "SOLID brick range must not cover manifest bricks",
+            ));
+        }
+        for &dict_brick in &dict_bricks {
+            if dict_brick >= group.first_brick && dict_brick < group_end {
+                return Err(format_err("SOLID brick range must not cover a DICTS brick"));
+            }
+        }
+        if let Some(prev_end) = prev_group_end {
+            if group.first_brick < prev_end {
+                return Err(format_err("SOLID brick ranges overlap"));
+            }
+        }
+        prev_group_end = Some(group_end);
+        for &member in &group.members {
+            let member_index = to_usize(member, "SOLID member index overflow")?;
+            let Some(file) = files.get(member_index) else {
+                return Err(format_err("SOLID member index out of range"));
+            };
+            if file.kind != 1 || file.size == 0 {
+                return Err(format_err("SOLID members must be non-empty regular files"));
+            }
+            if file_group[member_index].replace(group_index).is_some() {
+                return Err(format_err("file appears in more than one SOLID group"));
+            }
+            let member_extents = &extents_by_file[member_index];
+            if member_extents.is_empty() {
+                return Err(format_err("SOLID member must have at least one extent"));
+            }
+            let mut member_brick: Option<u64> = None;
+            for extent in member_extents {
+                if extent.brick_index < group.first_brick || extent.brick_index >= group_end {
+                    return Err(format_err(
+                        "SOLID member extent lies outside its group brick range",
+                    ));
+                }
+                match member_brick {
+                    None => member_brick = Some(extent.brick_index),
+                    Some(brick) if brick != extent.brick_index => {
+                        return Err(format_err(
+                            "SOLID member extents must stay within one brick/frame",
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        // Non-member extents must not occupy the group's brick range.
+        for (entry_index, file_extents) in extents_by_file.iter().enumerate() {
+            if file_group[entry_index].is_some() {
+                continue;
+            }
+            for extent in file_extents {
+                if extent.brick_index >= group.first_brick && extent.brick_index < group_end {
+                    return Err(format_err("SOLID brick range is used by a non-member file"));
+                }
+            }
+        }
+    }
     Ok(OwnedManifest {
         name_policy: view.meta.name_policy,
         files,
         extents,
         extents_by_file,
+        solid_groups: view.solid_groups,
+        dicts: view.dicts,
     })
+}
+
+fn brick_opened_exact_len(
+    handle_header_len: u32,
+    opened: &[u8],
+    pad_unit: usize,
+) -> Result<(), PaktError> {
+    let expected_len = handle_header_len
+        .checked_sub(16)
+        .ok_or_else(|| format_err("brick stored_len underflow"))?;
+    if opened.len() != to_usize(u64::from(expected_len), "brick plaintext overflow")?
+        || !opened.len().is_multiple_of(pad_unit)
+    {
+        return Err(err(ErrorCode::RawLen, "brick plaintext length mismatch"));
+    }
+    Ok(())
+}
+
+fn load_dictionary_table<S: BrickSource + ?Sized>(
+    source: &S,
+    sb: &Superblock,
+    dek: &[u8; 32],
+    dicts: &[DictEntry],
+) -> Result<Vec<(u8, Vec<u8>)>, PaktError> {
+    let mut table = Vec::with_capacity(dicts.len());
+    let pad_unit = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
+    for entry in dicts {
+        let (handle, payload) = read_brick(source, sb, entry.brick_index)?;
+        if handle.header.flags & BRICK_FLAG_PARITY != 0 {
+            return Err(format_err(
+                "dictionary brick must be an ordinary data brick",
+            ));
+        }
+        let opened = open_brick(dek, &handle.header, &payload)?;
+        brick_opened_exact_len(handle.header.stored_len, &opened, pad_unit)?;
+        let bytes = decode_dictionary_frame(&opened, sb)?;
+        table.push((entry.codec_id, bytes));
+    }
+    Ok(table)
 }
 
 // ---- Streaming full verification ----
@@ -827,6 +1294,7 @@ pub fn verify_archive_source_full<S: BrickSource + ?Sized>(
     let dek = unlocked.dek;
     let manifest_raw = read_manifest_bytes(source, &sb, &dek)?;
     let manifest = parse_owned_manifest(&manifest_raw, &sb)?;
+    let dicts = load_dictionary_table(source, &sb, &dek, &manifest.dicts)?;
 
     let brick_count = to_usize(sb.total_bricks, "total_bricks overflow")?;
     let pad_unit = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
@@ -846,7 +1314,7 @@ pub fn verify_archive_source_full<S: BrickSource + ?Sized>(
             .checked_sub(16)
             .ok_or_else(|| format_err("brick stored_len underflow"))?;
         if opened.len() != to_usize(u64::from(expected_len), "brick plaintext overflow")?
-            || opened.len() % pad_unit != 0
+            || !opened.len().is_multiple_of(pad_unit)
         {
             return Err(err(ErrorCode::RawLen, "brick plaintext length mismatch"));
         }
@@ -863,7 +1331,7 @@ pub fn verify_archive_source_full<S: BrickSource + ?Sized>(
                 }],
             });
         } else {
-            let parsed = parse_brick_frames(&opened, &sb)?;
+            let parsed = parse_brick_frames_with_dicts(&opened, &sb, &dicts)?;
             shapes.push(BrickShape {
                 logical_len: parsed.logical.len() as u64,
                 frames: parsed.frames,
@@ -897,6 +1365,60 @@ pub fn verify_archive_source_full<S: BrickSource + ?Sized>(
         });
         if !inside_one_frame {
             return Err(format_err("extent must lie entirely within one frame"));
+        }
+    }
+    // SOLID: each member's extents must lie within one frame of its single brick.
+    for group in &manifest.solid_groups {
+        for &member in &group.members {
+            let member_index = to_usize(member, "SOLID member index overflow")?;
+            let member_extents = &manifest.extents_by_file[member_index];
+            let brick_index = to_usize(
+                member_extents
+                    .first()
+                    .ok_or_else(|| format_err("SOLID member has no extents"))?
+                    .brick_index,
+                "extent brick index overflow",
+            )?;
+            let shape = shapes
+                .get(brick_index)
+                .ok_or_else(|| format_err("SOLID member brick missing"))?;
+            let Some(first) = member_extents.first() else {
+                return Err(format_err("SOLID member has no extents"));
+            };
+            let first_end = first
+                .raw_offset
+                .checked_add(first.length)
+                .ok_or_else(|| format_err("extent range overflow"))?;
+            let frame_index = shape
+                .frames
+                .iter()
+                .position(|frame| {
+                    let Some(frame_end) = frame.raw_start.checked_add(frame.raw_len) else {
+                        return false;
+                    };
+                    first.raw_offset >= frame.raw_start
+                        && first.raw_offset < frame_end
+                        && first_end <= frame_end
+                })
+                .ok_or_else(|| format_err("SOLID member extent not in one frame"))?;
+            for extent in member_extents {
+                let end = extent
+                    .raw_offset
+                    .checked_add(extent.length)
+                    .ok_or_else(|| format_err("extent range overflow"))?;
+                let frame = &shape.frames[frame_index];
+                let frame_end = frame
+                    .raw_start
+                    .checked_add(frame.raw_len)
+                    .ok_or_else(|| format_err("frame range overflow"))?;
+                if extent.brick_index != first.brick_index
+                    || extent.raw_offset < frame.raw_start
+                    || extent.raw_offset >= frame_end
+                    || end > frame_end
+                {
+                    return Err(format_err("SOLID member must occupy at most one frame"));
+                }
+            }
         }
     }
     let mut ranges: Vec<(u64, u64, u64)> = manifest
@@ -933,6 +1455,7 @@ pub fn verify_archive_source_full<S: BrickSource + ?Sized>(
                 source,
                 &sb,
                 &dek,
+                &dicts,
                 &manifest.extents_by_file[entry_index],
                 &mut cache,
                 |bytes| {
@@ -1003,6 +1526,7 @@ pub struct ArchiveReader<S: BrickSource> {
     dek: Zeroizing<[u8; 32]>,
     directory: Vec<DirectoryEntry>,
     manifest: OwnedManifest,
+    dicts: Vec<(u8, Vec<u8>)>,
 }
 
 impl<S: BrickSource> ArchiveReader<S> {
@@ -1010,6 +1534,7 @@ impl<S: BrickSource> ArchiveReader<S> {
         let unlocked = unlock_source(&source, file_len, secret)?;
         let manifest_raw = read_manifest_bytes(&source, &unlocked.sb, &unlocked.dek)?;
         let manifest = parse_owned_manifest(&manifest_raw, &unlocked.sb)?;
+        let dicts = load_dictionary_table(&source, &unlocked.sb, &unlocked.dek, &manifest.dicts)?;
         Ok(Self {
             source,
             sb: unlocked.sb,
@@ -1017,6 +1542,7 @@ impl<S: BrickSource> ArchiveReader<S> {
             dek: unlocked.dek,
             directory: unlocked.directory,
             manifest,
+            dicts,
         })
     }
 
@@ -1072,6 +1598,7 @@ impl<S: BrickSource> ArchiveReader<S> {
             &self.source,
             &self.sb,
             &self.dek,
+            &self.dicts,
             &self.manifest.extents_by_file[entry_index],
             &mut cache,
             |bytes| {
@@ -1102,6 +1629,7 @@ fn visit_extents<S: BrickSource + ?Sized, F, E>(
     source: &S,
     sb: &Superblock,
     dek: &[u8; 32],
+    dicts: &[(u8, Vec<u8>)],
     extents: &[Extent],
     cache: &mut Option<(u64, ParsedBrick)>,
     mut visit: F,
@@ -1129,7 +1657,7 @@ where
             {
                 return Err(err(ErrorCode::RawLen, "brick plaintext length mismatch").into());
             }
-            let parsed = parse_brick_frames(&opened, sb)?;
+            let parsed = parse_brick_frames_with_dicts(&opened, sb, dicts)?;
             *cache = Some((extent.brick_index, parsed));
         }
         let (_, parsed) = cache
@@ -1539,5 +2067,175 @@ mod tests {
             None,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn streaming_dict_solid_plan_roundtrips_and_verifies_random_access() {
+        let shared =
+            b"2026-12-22T00:00:00Z INFO worker=1 service=index status=done bytes=8192\n".to_vec();
+        let payloads: Vec<Vec<u8>> = vec![
+            b"s1: 2026-12-22T00:00:00Z INFO worker=1 service=index status=done bytes=8192\nAAA"
+                .to_vec(),
+            b"s2: 2026-12-22T00:00:00Z INFO worker=1 service=index status=done bytes=8192\nBBB"
+                .to_vec(),
+            b"s3: 2026-12-22T00:00:00Z INFO worker=1 service=index status=done bytes=8192\nCCC"
+                .to_vec(),
+            b"other: unique payload that is not a solid member".to_vec(),
+        ];
+        let paths = ["s1.log", "s2.log", "s3.log", "z-other.bin"];
+        let entries: Vec<M1StreamEntry> = paths
+            .iter()
+            .zip(payloads.iter())
+            .map(|(path, data)| M1StreamEntry {
+                path: (*path).to_string(),
+                kind: 1,
+                size: data.len() as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            })
+            .collect();
+        let options = M1PackOptions {
+            codec: M1Codec::PaktLz,
+            max_frame_raw: 180,
+            ..M1PackOptions::default()
+        };
+        let plan = M1ArchivePlan {
+            dictionary: Some(shared.clone()),
+            solid_members: vec![0, 1, 2],
+        };
+        let mut archive = M1StreamingArchive::new_with_plan(
+            Vec::new(),
+            &entries,
+            &options,
+            M1StreamMeta {
+                created_ns: TS,
+                uuid: UUID,
+                salt: SALT,
+                dek: &DEK,
+                secret: Secret::Plaintext,
+            },
+            plan,
+        )
+        .unwrap();
+        // Solid members must be streamed first (CLI feeds them in this order).
+        for idx in [0usize, 1, 2, 3] {
+            archive.begin_file(idx).unwrap();
+            archive.push_file_chunk(&payloads[idx]).unwrap();
+            archive.end_file().unwrap();
+        }
+        let (bytes, summary) = archive.finish().unwrap();
+        assert_eq!(
+            summary.logical_input_bytes,
+            payloads.iter().map(|p| p.len() as u64).sum::<u64>()
+        );
+        let source = MemorySource::new(&bytes);
+        let verified =
+            verify_archive_source_full(&source, bytes.len() as u64, Secret::Plaintext, None)
+                .unwrap();
+        assert_eq!(verified.entries.len(), 4);
+        let reader = ArchiveReader::open(&source, bytes.len() as u64, Secret::Plaintext).unwrap();
+        for (idx, payload) in payloads.iter().enumerate() {
+            let mut out = Vec::new();
+            reader.stream_file(idx, &mut out).unwrap();
+            assert_eq!(&out, payload);
+        }
+        // Manifest carries one dictionary entry (brick 0) and one solid group.
+        let unlocked = unlock_source(&source, bytes.len() as u64, Secret::Plaintext).unwrap();
+        let manifest_raw =
+            crate::layout::read_manifest_bytes(&source, &unlocked.sb, &unlocked.dek).unwrap();
+        let view = pakt_spec::manifest::decode_manifest(&manifest_raw).unwrap();
+        assert_eq!(view.dicts.len(), 1);
+        assert_eq!(view.dicts[0].codec_id, M1Codec::PaktLz.codec_id());
+        assert_eq!(view.dicts[0].brick_index, 0);
+        assert_eq!(view.solid_groups.len(), 1);
+        assert_eq!(view.solid_groups[0].members, vec![0, 1, 2]);
+        assert_eq!(view.solid_groups[0].first_brick, 1);
+        assert_eq!(view.solid_groups[0].brick_count, 2);
+        // Single-file extraction in a solid group decodes one frame per member;
+        // each member has exactly one extent and every solid member extent is
+        // within the group brick range.
+        let extents: Vec<_> = view.extents.iter().map(|e| e.unwrap()).collect();
+        for member in 0..3u64 {
+            let member_extents: Vec<_> =
+                extents.iter().filter(|e| e.entry_index == member).collect();
+            assert_eq!(member_extents.len(), 1, "member {member}");
+            assert_eq!(
+                member_extents[0].brick_index,
+                if member < 2 { 1 } else { 2 }
+            );
+        }
+        let full = crate::archive::verify_and_open(&bytes, Secret::Plaintext, None).unwrap();
+        assert_eq!(full.entries.len(), 4);
+        for idx in 0..4 {
+            assert_eq!(full.entries[idx].data, payloads[idx]);
+        }
+    }
+
+    #[test]
+    fn dict_auto_decisions_cover_thresholds_and_isolation() {
+        let file_entry = |i: usize, size: u64| M1StreamEntry {
+            path: format!("f{i:03}"),
+            kind: 1,
+            size,
+            mode: M1_FILE_MODE,
+            mtime_ns: TS,
+        };
+        let entries64: Vec<_> = (0..64).map(|i| file_entry(i, 16 * 1024)).collect();
+        assert_eq!(
+            decide_dict_auto(&entries64, false, true, false, M1Codec::PaktLz),
+            None
+        );
+        assert_eq!(
+            decide_dict_auto(&entries64, true, true, true, M1Codec::PaktLz),
+            Some(DictAutoDecision::Fallback(
+                "--isolate disables shared dictionary and solid groups"
+            ))
+        );
+        assert_eq!(
+            decide_dict_auto(&entries64, true, true, false, M1Codec::Store),
+            Some(DictAutoDecision::Fallback(
+                "--dict auto requires --codec paktlz or --codec zstd"
+            ))
+        );
+        assert_eq!(
+            decide_dict_auto(&entries64, true, false, false, M1Codec::PaktLz),
+            Some(DictAutoDecision::Fallback(
+                "input is not seekable (pipe/stream)"
+            ))
+        );
+        assert_eq!(
+            decide_dict_auto(&entries64[..63], true, true, false, M1Codec::PaktLz),
+            Some(DictAutoDecision::Fallback(
+                "fewer than 64 eligible small files"
+            ))
+        );
+        let entries_tiny: Vec<_> = (0..64).map(|i| file_entry(i, 1024)).collect();
+        assert_eq!(
+            decide_dict_auto(&entries_tiny, true, true, false, M1Codec::Zstd),
+            Some(DictAutoDecision::Fallback(
+                "eligible small-file total below 1 MiB"
+            ))
+        );
+        let mut mixed = entries64.clone();
+        for i in 0..150 {
+            mixed.push(M1StreamEntry {
+                path: format!("d{i:03}"),
+                kind: 2,
+                size: 0,
+                mode: M1_DIR_MODE,
+                mtime_ns: TS,
+            });
+        }
+        mixed.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        assert_eq!(
+            decide_dict_auto(&mixed, true, true, false, M1Codec::Zstd),
+            Some(DictAutoDecision::Fallback(
+                "eligible small files below 30% of manifest entries"
+            ))
+        );
+        assert_eq!(
+            decide_dict_auto(&entries64, true, true, false, M1Codec::Zstd),
+            Some(DictAutoDecision::Trigger((0..64).collect()))
+        );
     }
 }

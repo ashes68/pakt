@@ -1726,16 +1726,41 @@ fn encode_fast_flush_block(
     Ok(())
 }
 
-/// Encode one FAST PaktLZ (`0x01`) frame body with the deterministic M2-S4
-/// encoder. Input must be 1..=4 MiB (E-M2-11); output is a single PZL1 stream.
+/// Encode one FAST PaktLZ (`0x01`) frame body without a dictionary.
 pub fn encode_fast(raw: &[u8]) -> Result<Vec<u8>, PaktError> {
+    encode_fast_with_dict(raw, &[])
+}
+
+/// Encode one FAST PaktLZ (`0x01`) frame body with optional raw-content
+/// dictionary history (M2-S5). With an empty dictionary the output is
+/// byte-identical to `encode_fast(raw)`. History positions are available for
+/// normal matches and rep offsets, with combined distance semantics
+/// `dist = dict.len() + raw_pos - source_combined`.
+pub fn encode_fast_with_dict(raw: &[u8], dict: &[u8]) -> Result<Vec<u8>, PaktError> {
     if raw.is_empty() || raw.len() > PAKTLZ_FAST_MAX_FRAME_RAW {
         return Err(frame_err("paktlz fast frame raw length out of range"));
     }
+    if dict.len() > (1usize << PAKTLZ_FAST_WINDOW_LOG) {
+        return Err(codec_err("paktlz dictionary exceeds window"));
+    }
+    let base = dict.len();
+    let combined_storage;
+    let combined: &[u8] = if base == 0 {
+        raw
+    } else {
+        let mut buf = Vec::with_capacity(base + raw.len());
+        buf.extend_from_slice(dict);
+        buf.extend_from_slice(raw);
+        combined_storage = buf;
+        &combined_storage
+    };
     let window_size = 1usize << PAKTLZ_FAST_WINDOW_LOG;
     let hash_bits = fast_hash_bits(raw.len());
     let mut head = vec![u32::MAX; 1usize << hash_bits];
-    let mut prev = vec![u32::MAX; raw.len()];
+    let mut prev = vec![u32::MAX; combined.len()];
+    for history_pos in 0..base {
+        fast_hash_insert(combined, history_pos, hash_bits, &mut head, &mut prev);
+    }
     let mut rep = [0usize; 4];
     let mut blocks: Vec<Vec<u8>> = Vec::new();
     let mut literals = Vec::new();
@@ -1744,19 +1769,21 @@ pub fn encode_fast(raw: &[u8]) -> Result<Vec<u8>, PaktError> {
     let mut distances = Vec::new();
     let mut bits = BitWriter::new();
     let mut block_raw_len = 0usize;
-    let mut pos = 0usize;
-    let mut lit_start = 0usize;
+    let mut pos = base;
+    let mut lit_start = base;
 
-    while pos < raw.len() {
-        let Some(matched) = fast_find_match(raw, pos, window_size, &rep, &head, &prev, hash_bits)
+    while pos < combined.len() {
+        let Some(matched) =
+            fast_find_match(combined, pos, window_size, &rep, &head, &prev, hash_bits)
         else {
-            fast_hash_insert(raw, pos, hash_bits, &mut head, &mut prev);
+            fast_hash_insert(combined, pos, hash_bits, &mut head, &mut prev);
             pos += 1;
             let pending_literals = pos - lit_start;
-            if pos < raw.len() && block_raw_len + pending_literals >= PAKTLZ_FAST_BLOCK_TARGET {
+            if pos < combined.len() && block_raw_len + pending_literals >= PAKTLZ_FAST_BLOCK_TARGET
+            {
                 let lit_len_u32 = u32::try_from(pending_literals)
                     .map_err(|_| codec_err("paktlz fast literal run exceeds u32"))?;
-                literals.extend_from_slice(&raw[lit_start..pos]);
+                literals.extend_from_slice(&combined[lit_start..pos]);
                 push_length_symbol(&mut lit_lens, &mut bits, lit_len_u32)?;
                 lit_start = pos;
                 encode_fast_flush_block(
@@ -1772,12 +1799,18 @@ pub fn encode_fast(raw: &[u8]) -> Result<Vec<u8>, PaktError> {
             continue;
         };
         let mut pos_inserted = false;
-        if matched.len < PAKTLZ_FAST_LAZY_MAX && pos + 1 < raw.len() {
-            fast_hash_insert(raw, pos, hash_bits, &mut head, &mut prev);
+        if matched.len < PAKTLZ_FAST_LAZY_MAX && pos + 1 < combined.len() {
+            fast_hash_insert(combined, pos, hash_bits, &mut head, &mut prev);
             pos_inserted = true;
-            if let Some(next) =
-                fast_find_match(raw, pos + 1, window_size, &rep, &head, &prev, hash_bits)
-            {
+            if let Some(next) = fast_find_match(
+                combined,
+                pos + 1,
+                window_size,
+                &rep,
+                &head,
+                &prev,
+                hash_bits,
+            ) {
                 if next.len >= matched.len + 2 {
                     pos += 1;
                     continue;
@@ -1787,7 +1820,7 @@ pub fn encode_fast(raw: &[u8]) -> Result<Vec<u8>, PaktError> {
         let lit_len = pos - lit_start;
         let lit_len_u32 =
             u32::try_from(lit_len).map_err(|_| codec_err("paktlz fast literal run exceeds u32"))?;
-        literals.extend_from_slice(&raw[lit_start..pos]);
+        literals.extend_from_slice(&combined[lit_start..pos]);
         push_length_symbol(&mut lit_lens, &mut bits, lit_len_u32)?;
 
         let match_len = matched.len;
@@ -1818,11 +1851,11 @@ pub fn encode_fast(raw: &[u8]) -> Result<Vec<u8>, PaktError> {
 
         let insert_from = if pos_inserted { pos + 1 } else { pos };
         for insert_pos in insert_from..pos + match_len {
-            fast_hash_insert(raw, insert_pos, hash_bits, &mut head, &mut prev);
+            fast_hash_insert(combined, insert_pos, hash_bits, &mut head, &mut prev);
         }
         pos += match_len;
         lit_start = pos;
-        if pos < raw.len() && block_raw_len >= PAKTLZ_FAST_BLOCK_TARGET {
+        if pos < combined.len() && block_raw_len >= PAKTLZ_FAST_BLOCK_TARGET {
             push_length_symbol(&mut lit_lens, &mut bits, 0)?;
             encode_fast_flush_block(
                 &mut blocks,
@@ -1835,10 +1868,10 @@ pub fn encode_fast(raw: &[u8]) -> Result<Vec<u8>, PaktError> {
             )?;
         }
     }
-    let trailing = raw.len() - lit_start;
+    let trailing = combined.len() - lit_start;
     let trailing_u32 = u32::try_from(trailing)
         .map_err(|_| codec_err("paktlz fast trailing literal run exceeds u32"))?;
-    literals.extend_from_slice(&raw[lit_start..]);
+    literals.extend_from_slice(&combined[lit_start..]);
     push_length_symbol(&mut lit_lens, &mut bits, trailing_u32)?;
     block_raw_len += trailing;
     if block_raw_len == 0 {
@@ -2331,5 +2364,44 @@ mod tests {
         );
         let decoded = decode(&body, raw.len() as u64, Some(&dict), 2048).unwrap();
         assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn fast_dict_encoder_empty_dict_is_identical_and_rejects_oversize_dict() {
+        let raw = b"2026-12-22 INFO worker=7 status=ok frame=123456\n".repeat(40);
+        let plain = encode_fast(&raw).expect("encode");
+        assert_eq!(
+            encode_fast_with_dict(&raw, &[]).expect("encode dict"),
+            plain
+        );
+        assert_eq!(
+            encode_fast_with_dict(&raw, &vec![0u8; (1usize << PAKTLZ_FAST_WINDOW_LOG) + 1])
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+    }
+
+    #[test]
+    fn fast_dict_encoder_references_shared_dictionary_and_roundtrips() {
+        let shared = {
+            let mut v =
+                b"2026-12-22 INFO worker=7 service=indexer status=finished payload=".to_vec();
+            v.extend_from_slice(&[b'Q'; 400]);
+            v.push(b'\n');
+            v
+        };
+        let raw = shared.clone();
+        let with_dict = encode_fast_with_dict(&raw, &shared).expect("encode with dict");
+        let without = encode_fast(&raw).expect("encode without dict");
+        assert!(
+            with_dict.len() < without.len(),
+            "dictionary should reduce body size"
+        );
+        assert_eq!(
+            decode(&with_dict, raw.len() as u64, Some(&shared), 24_576).expect("dict decode"),
+            raw
+        );
+        assert!(decode(&with_dict, raw.len() as u64, None, 24_576).is_err());
     }
 }

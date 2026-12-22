@@ -52,11 +52,12 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --locked
 
-      - name: Golden vectors (Rust, v0 + v1 + v2 + v4 + v5)
+      - name: Golden vectors (Rust, v0 + v1 + v2 + v3 + v4 + v5)
         run: |
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v0
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v1
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v2
+          cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v3
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v4
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v5
 
@@ -101,6 +102,7 @@ jobs:
           "$PY" tools/verify_vectors.py
           "$PY" tools/verify_vectors_v1.py
           "$PY" tools/verify_vectors_v2.py
+          "$PY" tools/verify_vectors_v3.py vectors/v3
           "$PY" tools/verify_vectors_v4.py
           "$PY" tools/verify_vectors_v5.py
 

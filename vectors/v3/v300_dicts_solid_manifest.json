@@ -1,0 +1,57 @@
+{
+  "vector_set": "v3",
+  "id": "V3.00",
+  "description": "DICTS (0x06) and SOLID (0x04) manifest sections exact bytes plus section and cross-table negatives (M2-S5)",
+  "meta": {
+    "archive_uuid_hex": "00112233445566778899aabbccddeeff",
+    "created_ns": 1700000000000000000,
+    "generator": "pakt-m2-vector",
+    "tier_id": 0,
+    "pad_unit": 4096,
+    "max_decoder_mem_kib": 24576,
+    "cover_ratio_bp": 0,
+    "dedupe_id": 0,
+    "name_policy": 1
+  },
+  "files": [
+    {"kind": 1, "path": "a.log", "mode": 420, "mtime_ns": 1700000000000000000, "size": 4, "flags": 0},
+    {"kind": 1, "path": "b.log", "mode": 420, "mtime_ns": 1700000000000000000, "size": 4, "flags": 0}
+  ],
+  "extents": [
+    {"entry_index": 0, "brick_index": 1, "raw_offset": 0, "length": 4},
+    {"entry_index": 1, "brick_index": 1, "raw_offset": 4, "length": 4}
+  ],
+  "solid_groups": [
+    {"members": [0,1], "first_brick": 1, "brick_count": 1}
+  ],
+  "dicts": [
+    {"codec_id": 1, "brick_index": 0}
+  ],
+  "section_order": [1, 2, 3, 4, 6],
+  "solid_section_hex": "010200010101",
+  "dicts_section_hex": "010100",
+  "manifest_hex": "013500112233445566778899aabbccddeeff00002a36fe9c97170e70616b742d6d322d766563746f7200000010000000600000000000010235020105612e6c6f67a40100002a36fe9c97170400000000000000000105622e6c6f67a40100002a36fe9c9717040000000000000000030902000100040101040404060102000101010603010100",
+  "manifest_len": 134,
+  "manifest_sha256": "4b150380c4c3c0b08742c3811ad3e083fe22a8520cf88ccac79de095ae670050",
+  "cross_table": {"total_bricks": 3, "manifest_brick": 2, "manifest_brick_count": 1},
+  "negative_sections": [
+    {"label": "solid_members_unsorted", "kind": "solid", "body_hex": "010201000101", "expected_error": "E_CANON"},
+    {"label": "solid_members_duplicate", "kind": "solid", "body_hex": "010200000101", "expected_error": "E_CANON"},
+    {"label": "solid_member_count_zero", "kind": "solid", "body_hex": "01000101", "expected_error": "E_FORMAT"},
+    {"label": "solid_brick_count_zero", "kind": "solid", "body_hex": "0101000100", "expected_error": "E_FORMAT"},
+    {"label": "solid_groups_unsorted", "kind": "solid", "body_hex": "020100020101010101", "expected_error": "E_CANON"},
+    {"label": "dicts_bad_codec", "kind": "dicts", "body_hex": "011100", "expected_error": "E_FORMAT"},
+    {"label": "dicts_duplicate_brick", "kind": "dicts", "body_hex": "0201000100", "expected_error": "E_FORMAT"}
+  ],
+  "negative_manifests": [
+    {"label": "dict_brick_out_of_range", "manifest_hex": "013500112233445566778899aabbccddeeff00002a36fe9c97170e70616b742d6d322d766563746f7200000010000000600000000000010235020105612e6c6f67a40100002a36fe9c97170400000000000000000105622e6c6f67a40100002a36fe9c9717040000000000000000030902000100040101040404060102000101010603010103", "total_bricks": 3, "manifest_brick": 2, "manifest_brick_count": 1, "expected_error": "E_FORMAT"},
+    {"label": "dict_brick_is_manifest", "manifest_hex": "013500112233445566778899aabbccddeeff00002a36fe9c97170e70616b742d6d322d766563746f7200000010000000600000000000010235020105612e6c6f67a40100002a36fe9c97170400000000000000000105622e6c6f67a40100002a36fe9c9717040000000000000000030902000100040101040404060102000101010603010102", "total_bricks": 3, "manifest_brick": 2, "manifest_brick_count": 1, "expected_error": "E_FORMAT"},
+    {"label": "solid_member_out_of_range", "manifest_hex": "013500112233445566778899aabbccddeeff00002a36fe9c97170e70616b742d6d322d766563746f7200000010000000600000000000010235020105612e6c6f67a40100002a36fe9c97170400000000000000000105622e6c6f67a40100002a36fe9c9717040000000000000000030902000100040101040404060102000501010603010100", "total_bricks": 3, "manifest_brick": 2, "manifest_brick_count": 1, "expected_error": "E_FORMAT"},
+    {"label": "solid_range_out_of_range", "manifest_hex": "013500112233445566778899aabbccddeeff00002a36fe9c97170e70616b742d6d322d766563746f7200000010000000600000000000010235020105612e6c6f67a40100002a36fe9c97170400000000000000000105622e6c6f67a40100002a36fe9c9717040000000000000000030902000100040101040404060102000101030603010100", "total_bricks": 3, "manifest_brick": 2, "manifest_brick_count": 1, "expected_error": "E_FORMAT"},
+    {"label": "solid_covers_manifest", "manifest_hex": "013500112233445566778899aabbccddeeff00002a36fe9c97170e70616b742d6d322d766563746f7200000010000000600000000000010235020105612e6c6f67a40100002a36fe9c97170400000000000000000105622e6c6f67a40100002a36fe9c9717040000000000000000030902000100040101040404060102000102020603010100", "total_bricks": 4, "manifest_brick": 3, "manifest_brick_count": 1, "expected_error": "E_FORMAT"},
+    {"label": "extent_uses_dict_brick", "manifest_hex": "013500112233445566778899aabbccddeeff00002a36fe9c97170e70616b742d6d322d766563746f7200000010000000600000000000010235020105612e6c6f67a40100002a36fe9c97170400000000000000000105622e6c6f67a40100002a36fe9c9717040000000000000000030902000000040100040404060102000101010603010100", "total_bricks": 3, "manifest_brick": 2, "manifest_brick_count": 1, "expected_error": "E_FORMAT"},
+    {"label": "solid_extent_outside_group", "manifest_hex": "013500112233445566778899aabbccddeeff00002a36fe9c97170e70616b742d6d322d766563746f7200000010000000600000000000010235020105612e6c6f67a40100002a36fe9c97170400000000000000000105622e6c6f67a40100002a36fe9c9717040000000000000000030902000200040102040404060102000101010603010100", "total_bricks": 4, "manifest_brick": 3, "manifest_brick_count": 1, "expected_error": "E_FORMAT"},
+    {"label": "solid_member_spans_bricks", "manifest_hex": "013500112233445566778899aabbccddeeff00002a36fe9c97170e70616b742d6d322d766563746f7200000010000000600000000000010235020105612e6c6f67a40100002a36fe9c97170400000000000000000105622e6c6f67a40100002a36fe9c9717040000000000000000030d0300010002000200020101040404060102000101020603010100", "total_bricks": 4, "manifest_brick": 3, "manifest_brick_count": 1, "expected_error": "E_FORMAT"},
+    {"label": "solid_member_directory", "manifest_hex": "013500112233445566778899aabbccddeeff00002a36fe9c97170e70616b742d6d322d766563746f7200000010000000600000000000010233020105612e6c6f67a40100002a36fe9c97170400000000000000000203646972ed0100002a36fe9c97170000000000000000000305010001000404060102000101010603010100", "total_bricks": 3, "manifest_brick": 2, "manifest_brick_count": 1, "expected_error": "E_FORMAT"}
+  ]
+}

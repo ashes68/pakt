@@ -1,7 +1,7 @@
 //! M1 brick-directory static validation, O(1) brick reads, multi-brick
 //! manifest assembly and read-only generation-chain checks (M1-E01/E02/E07).
 
-use crate::codec::decode_frame_body;
+use crate::codec::{decode_frame_body_with_dict, M1Codec};
 use crate::source::BrickSource;
 use pakt_crypto::brick::open_brick;
 use pakt_filters::invert_chain;
@@ -285,7 +285,12 @@ pub fn decode_single_frame_raw(opened: &[u8], sb: &Superblock) -> Result<Vec<u8>
             "brick plaintext length is not pad_unit aligned",
         ));
     }
-    let (frame, used) = FrameHeader::decode_m1(opened, u64::from(MAX_FRAME_RAW))?;
+    let (frame, used) = FrameHeader::decode_m1_with_dict(opened, u64::from(MAX_FRAME_RAW))?;
+    if frame.dict_ref != 0 {
+        return Err(format_err(
+            "single-frame path must not reference a dictionary",
+        ));
+    }
     let body_len = to_usize(frame.body_len, "frame body_len overflow")?;
     let raw_len = to_usize(frame.raw_len, "frame raw_len overflow")?;
     let end = used
@@ -307,13 +312,66 @@ pub fn decode_single_frame_raw(opened: &[u8], sb: &Superblock) -> Result<Vec<u8>
     let body = opened
         .get(used..end)
         .ok_or_else(|| err(ErrorCode::RawLen, "frame body out of range"))?;
-    let mut decoded =
-        decode_frame_body(frame.codec_id, frame.raw_len, body, sb.max_decoder_mem_kib)?;
+    let mut decoded = decode_frame_body_with_dict(
+        frame.codec_id,
+        frame.raw_len,
+        body,
+        None,
+        sb.max_decoder_mem_kib,
+    )?;
     invert_chain(&frame.filters, &mut decoded)?;
     if decoded.len() != raw_len {
         return Err(err(ErrorCode::RawLen, "decoded frame length mismatch"));
     }
     Ok(decoded)
+}
+
+/// Decode a DICTS dictionary brick: it must be exactly one STORE frame with an
+/// empty filter chain and no dictionary reference; the decoded raw bytes are
+/// the shared dictionary content (E-M2-12).
+pub fn decode_dictionary_frame(opened: &[u8], sb: &Superblock) -> Result<Vec<u8>, PaktError> {
+    let pad = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
+    if pad == 0 || !opened.len().is_multiple_of(pad) {
+        return Err(err(
+            ErrorCode::RawLen,
+            "brick plaintext length is not pad_unit aligned",
+        ));
+    }
+    let (frame, used) = FrameHeader::decode_m1_with_dict(opened, u64::from(sb.max_frame_raw))?;
+    if frame.codec_id != M1Codec::Store.codec_id()
+        || !frame.filters.is_empty()
+        || frame.dict_ref != 0
+    {
+        return Err(format_err(
+            "dictionary brick must be a single unfiltered STORE frame",
+        ));
+    }
+    let body_len = to_usize(frame.body_len, "frame body_len overflow")?;
+    let raw_len = to_usize(frame.raw_len, "frame raw_len overflow")?;
+    let end = used
+        .checked_add(body_len)
+        .ok_or_else(|| err(ErrorCode::RawLen, "frame body end overflow"))?;
+    if end > opened.len() {
+        return Err(err(ErrorCode::RawLen, "frame body truncated"));
+    }
+    let padding = &opened[end..];
+    if padding.len() >= pad {
+        return Err(err(
+            ErrorCode::RawLen,
+            "single-frame padding must be shorter than pad_unit",
+        ));
+    }
+    if padding.iter().any(|&b| b != 0) {
+        return Err(err(ErrorCode::RawLen, "frame padding must be zero"));
+    }
+    let raw = opened
+        .get(used..end)
+        .ok_or_else(|| err(ErrorCode::RawLen, "frame body out of range"))?
+        .to_vec();
+    if raw.is_empty() || raw.len() != raw_len {
+        return Err(format_err("dictionary bytes must be non-empty STORE raw"));
+    }
+    Ok(raw)
 }
 
 /// Frame interval in a brick's logical byte stream (M1-E03 §4).
@@ -330,11 +388,22 @@ pub struct ParsedBrick {
     pub frames: Vec<FrameSpan>,
 }
 
-/// Parse a multi-frame brick plaintext (M1-E03 §2–§4; STORE/ZSTD/XZ frames).
+/// Parse a multi-frame brick plaintext without DICTS (all frames must carry
+/// `dict_ref == 0`; a non-zero reference is `E_FORMAT`).
+pub fn parse_brick_frames(opened: &[u8], sb: &Superblock) -> Result<ParsedBrick, PaktError> {
+    parse_brick_frames_with_dicts(opened, sb, &[])
+}
+
+/// Parse a multi-frame brick plaintext with the manifest DICTS table.
 ///
+/// `dicts[i]` is `(codec_id, raw_dictionary_bytes)` for `dict_ref = i + 1`.
 /// The logical byte stream is the concatenation of decoded frame outputs;
 /// padding is zero and shorter than `pad_unit`; at least one frame is required.
-pub fn parse_brick_frames(opened: &[u8], sb: &Superblock) -> Result<ParsedBrick, PaktError> {
+pub fn parse_brick_frames_with_dicts(
+    opened: &[u8],
+    sb: &Superblock,
+    dicts: &[(u8, Vec<u8>)],
+) -> Result<ParsedBrick, PaktError> {
     let pad = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
     if pad == 0 || !opened.len().is_multiple_of(pad) {
         return Err(err(
@@ -363,7 +432,8 @@ pub fn parse_brick_frames(opened: &[u8], sb: &Superblock) -> Result<ParsedBrick,
                 "frame padding must be shorter than pad_unit",
             ));
         }
-        let (header, header_len) = match FrameHeader::decode_m1(remaining, max_frame_raw) {
+        let (header, header_len) = match FrameHeader::decode_m1_with_dict(remaining, max_frame_raw)
+        {
             Ok(parsed) => parsed,
             Err(err) => {
                 // A single flipped byte inside trailing zero padding must map
@@ -397,10 +467,27 @@ pub fn parse_brick_frames(opened: &[u8], sb: &Superblock) -> Result<ParsedBrick,
         let body = opened
             .get(body_start..body_end)
             .ok_or_else(|| PaktError::new(ErrorCode::RawLen, "frame body out of range"))?;
-        let mut decoded = decode_frame_body(
+        let dict = if header.dict_ref == 0 {
+            None
+        } else {
+            let index = usize::try_from(header.dict_ref - 1)
+                .map_err(|_| format_err("dict_ref out of range"))?;
+            let Some((dict_codec, bytes)) = dicts.get(index) else {
+                return Err(format_err("dict_ref out of range or DICTS section absent"));
+            };
+            if *dict_codec != header.codec_id {
+                return Err(err(
+                    ErrorCode::Codec,
+                    "dict_ref codec_id does not match frame codec_id",
+                ));
+            }
+            Some(bytes.as_slice())
+        };
+        let mut decoded = decode_frame_body_with_dict(
             header.codec_id,
             header.raw_len,
             body,
+            dict,
             sb.max_decoder_mem_kib,
         )?;
         invert_chain(&header.filters, &mut decoded)?;
@@ -888,6 +975,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dict_ref_rejects_missing_out_of_range_and_codec_mismatch() {
+        let sb = build_m1_fixture(false).expect("fixture").superblock;
+        let build = |dict_ref: u64| {
+            let header = FrameHeader {
+                codec_id: 0x01,
+                filters: FilterChain::empty(),
+                dict_ref,
+                raw_len: 1,
+                body_len: 1,
+            };
+            let mut hdr = [0u8; 16];
+            let n = header.encode_m1(&mut hdr).expect("encode header");
+            let mut pt = Vec::new();
+            pt.extend_from_slice(&hdr[..n]);
+            pt.push(0);
+            let pad = sb.pad_unit as usize;
+            pt.resize(pt.len().div_ceil(pad) * pad, 0);
+            pt
+        };
+        let no_dicts: &[(u8, Vec<u8>)] = &[];
+        assert_eq!(
+            parse_brick_frames_with_dicts(&build(1), &sb, no_dicts)
+                .unwrap_err()
+                .code,
+            ErrorCode::Format
+        );
+        let wrong_codec = [(0x10u8, vec![7u8])];
+        assert_eq!(
+            parse_brick_frames_with_dicts(&build(1), &sb, &wrong_codec)
+                .unwrap_err()
+                .code,
+            ErrorCode::Codec
+        );
+        let one_dict = [(0x01u8, vec![7u8])];
+        assert_eq!(
+            parse_brick_frames_with_dicts(&build(2), &sb, &one_dict)
+                .unwrap_err()
+                .code,
+            ErrorCode::Format
+        );
+    }
+
     fn multi_frame_plaintext(frames: &[&[u8]]) -> Vec<u8> {
         let mut raw = Vec::new();
         for frame in frames {
@@ -909,6 +1039,7 @@ mod tests {
         let header = FrameHeader {
             codec_id: 0x00,
             filters,
+            dict_ref: 0,
             raw_len: raw.len() as u64,
             body_len: filtered.len() as u64,
         };
@@ -1136,6 +1267,7 @@ mod tests {
             let header = FrameHeader {
                 codec_id: codec.codec_id(),
                 filters: FilterChain::empty(),
+                dict_ref: 0,
                 raw_len: raw.len() as u64,
                 body_len: body.len() as u64,
             };
@@ -1161,6 +1293,7 @@ mod tests {
             let bad_header = FrameHeader {
                 codec_id: codec.codec_id(),
                 filters: FilterChain::empty(),
+                dict_ref: 0,
                 raw_len: raw.len() as u64 + 1,
                 body_len: body.len() as u64,
             };
@@ -1233,6 +1366,7 @@ mod tests {
             let header = FrameHeader {
                 codec_id,
                 filters: FilterChain::empty(),
+                dict_ref: 0,
                 raw_len: raw.len() as u64,
                 body_len: body.len() as u64,
             };

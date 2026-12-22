@@ -25,6 +25,10 @@ pub const SEED_DIRECTORY_TWO: &[u8] = include_bytes!("../seeds/directory_two.bin
 pub const SEED_FRAME_HELLO: &[u8] = include_bytes!("../seeds/frame_hello.bin");
 pub const SEED_FRAME_MANIFEST: &[u8] = include_bytes!("../seeds/frame_manifest.bin");
 pub const SEED_ARCHIVE_V100: &[u8] = include_bytes!("../seeds/archive_v100.bin");
+pub const SEED_ARCHIVE_V302: &[u8] = include_bytes!("../seeds/archive_v302.bin");
+pub const SEED_SUPERBLOCK_V302: &[u8] = include_bytes!("../seeds/superblock_v302.bin");
+pub const SEED_MANIFEST_V300: &[u8] = include_bytes!("../seeds/manifest_v300.bin");
+pub const SEED_FRAME_DICT_REF_V301: &[u8] = include_bytes!("../seeds/frame_dict_ref_v301.bin");
 
 /// SplitMix64 PRNG: tiny, no dependency, fully reproducible across platforms.
 pub struct Rng {

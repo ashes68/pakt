@@ -4,7 +4,7 @@
 
 Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：目标是把压缩、认证加密、收件人加密、签名、可验证完整性与自愈条带放进同一个离线容器，后缀 `.pakt`。
 
-**当前状态：M0 完成；M1 已关闭（`33102e3` 已推送，2026-12-22 用户确认 GitHub Actions 双平台 + supply-chain 全绿，未记录 run ID）；M2-S0 范围冻结、M2-S1 PaktLZ PZL1 解码与 `vectors/v2`、M2-S2 `pakt keygen`/收件人槽与 `vectors/v4`、M2-S3 五个必选过滤器与帧头过滤链/`vectors/v5`、M2-S4 PaktLZ 0x01 FAST 编码器/CLI 与 G1 基准（`docs/bench-results/m2/`）均已本地完成（全门禁通过，待推送 CI 闭合）**——M1 交付多文件/目录、多砖清单、单砖多帧、O(1) 位置读、完整路径安全、zstd/XZ 透传、只读世代链与流式大归档；M1 签核见 `docs/M1签核记录-v1.md`，M2 范围见 `docs/M2范围冻结-v1.md` 与 `docs/Pakt-M2-勘误-v0.2.md`。下一步：本地按 M2 计划进入 M2-S5（DICTS/SOLID/`--dict auto`/`--isolate` + `vectors/v3`）；推送待用户确认后再做。
+**当前状态：M0 完成；M1 已关闭（`33102e3` 已推送，2026-12-22 用户确认 GitHub Actions 双平台 + supply-chain 全绿，未记录 run ID）；M2-S0 范围冻结、M2-S1 PaktLZ PZL1 解码与 `vectors/v2`、M2-S2 `pakt keygen`/收件人槽与 `vectors/v4`、M2-S3 五个必选过滤器与帧头过滤链/`vectors/v5`、M2-S4 PaktLZ 0x01 FAST 编码器/CLI 与 G1 基准（`docs/bench-results/m2/`）、M2-S5 DICTS/SOLID/`--dict auto`/`--isolate` 与 `vectors/v3` 均已本地完成（全门禁通过，待推送 CI 闭合）**——M1 交付多文件/目录、多砖清单、单砖多帧、O(1) 位置读、完整路径安全、zstd/XZ 透传、只读世代链与流式大归档；M1 签核见 `docs/M1签核记录-v1.md`，M2 范围见 `docs/M2范围冻结-v1.md` 与 `docs/Pakt-M2-勘误-v0.2.md`。下一步：本地按 M2 计划进入 M2-S6（帧级竞争编码 + BALANCED/XZ 32MiB 字典实测 + KDF/content_hash/预算决策收口）；推送待用户确认后再做。
 
 ## M0 已实现
 
@@ -32,7 +32,8 @@ Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：
 - **M2-S2（本地完成，全门禁通过；待推送 CI 闭合）**：新增 `pakt keygen --secret-out FILE [--public-out FILE]` 产出 2448 B `PAKTKEY1` 私钥（X25519+ML-KEM-768 完整展开私钥；`create_new` 不覆盖、拒符号链接，POSIX 0600）与 1957 字符标准 bech32 小写 `pakt1…` 公钥（1216 B = X25519 pk 32 B ‖ ML-KEM-768 ek 1184 B）；`pack --recipient` 可重复并生成多个 `slot_kind=4` 槽（`wrap_id=3`、payload 1168 B），`verify|list|extract --identity FILE` 顺序尝试解封，错误私钥/篡改槽统一 `E_UNLOCK_FAILED`、坏 bech32/低阶 X25519 公钥 `E_ARG`；`PAKTKEY1` 结构错误按 magic/version/format 映射。依赖精确 pin `ml-kem=0.3.8`、`x25519-dalek=3.0.0`、`bech32=0.9.1`、`getrandom=0.2.17`，workspace `rust-version=1.89`。新增 `vectors/v4/` 2 条向量（V4.00 身份/bech32 负向、V4.01 kind4 槽确定封装/错误身份/篡改/低阶公钥负向）、独立 `tools/verify_vectors_v4.py` 与 `fuzz-recipient`（`10^6` 次 0 panic）；当前 workspace **180 个 Rust 测试**通过。
 - **M2-S3（本地完成，全门禁通过；待推送 CI 闭合）**：先在 `docs/Pakt-M2-勘误-v0.2.md` E-M2-03 冻结必选过滤器（NONE/DELTA/SHUFFLE/BCJ-X86/BCJ-ARM64）伪代码、帧头过滤链顺序/错误映射、负向表与 `vector_set=v5` 决定；新增 `crates/pakt-filters`（`#![forbid(unsafe_code)]`，仅依赖 `pakt-spec`，无新增第三方依赖），`apply/invert/apply_chain/invert_chain` 全部长度保持且不 panic；`pakt-spec::frame` 新增 `FilterSpec`/`FilterChain` 与 `FrameHeader.filters`，`encode_m1/decode_m1` 按冻结字段顺序编解码并校验（非法 ID/参数/链长 >8/`frame_flags` → `E_FRAME`，过滤项截断 → `E_TRUNCATED`），M0 帧字节不变；`pack --filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64>` 可重复 ≤8，数据帧先过滤再编码、清单帧固定空链，解码逆序还原。新增 `vectors/v5/` 3 条向量（V5.00 过滤算法 26 例、V5.01 帧头链 5 例、V5.02 头部负向 19 例）、独立 `tools/verify_vectors_v5.py` 与 `fuzz-filters`（`10^6` 次 0 panic）；`v0/v1/v2/v4` 原样不变；当前 workspace **195 个 Rust 测试**通过。边界：BCJ 为精简实现（X86 仅 E8/E9、ARM64 仅字对齐 BL/B），`BCJ-RISCV 0x12` 预留拒绝，过滤器临时工作内存尚未并入 `max_decoder_mem_kib` 预检口径。
 - **M2-S4（本地完成，全门禁通过；待推送 CI 闭合）**：按 E-M2-11 实现 PaktLZ 0x01 FAST 确定性编码器 `paktlz::encode_fast`（1..=4 MiB 单帧、8 MiB 窗口、4 字节哈希链深 64、rep0..rep3、最小匹配 4/rep 3、一步懒惰、逐块 order0/order1 选小；哈希表上限 22 bits；纯字面量/无匹配长流在达到 512 KiB 目标时按 token 边界切块），CLI `pack --codec paktlz` 映射 0x01/`tier_id=1`/4 MiB 帧/`max_decoder_mem_kib=24,576`，新增 `pakt bench codec --input FILE --codec paktlz [--runs N] [--json]`；未改 E-M2-02 冻结 PZL1 位流与既有向量/依赖。固定语料 `m2-codec-v1`（55 文件、13,652,786 B、聚合 SHA-256 `3fa471ab…76b1`）与 7z 26.06 `-mx9` 基线（5,279,118 B）落盘 `docs/bench-results/m2/`；**热路径优化复测后 G1 PASS**：解码 5 次中位 **583.480 MB/s**（样本 583.480/573.847/575.106/584.920/584.777；较首轮 515.902 +13.1%，目标 500–1000）、PaktLZ 压缩体 5,662,132 B = **1.072553×7z**（≤1.30 达标且 <1.15 优于目标带）、CLI roundtrip 归档 5,674,287 B（开销 12,155 B）内容一致；单帧解码工作集探针中位/最大 **4,208 KiB**（≤24,576）。边界：0x02 HC 未实现；字面量 order1 先表大小预判再实际编码比较；G1 JSON `git.dirty=true` 为提交前事实；当前 workspace **202 个 Rust 测试**通过（新增纯字面量 512 KiB 分块测试；编码非门禁项中位 1569.623 ms/8.698 MB/s，共享机噪声下另次复测 1493.026 ms/9.144 MB/s，首轮为 1685.742 ms/8.099 MB/s）。
-- 下一步：本地按 M2 计划进入 M2-S5（DICTS/SOLID/`--dict auto`/`--isolate` + T27/T29 + `vectors/v3`）；推送 M2-S0..S4 待用户确认后由用户观察 CI。
+- **M2-S5（本地完成，全门禁通过；待推送 CI 闭合）**：按 E-M2-12 实现 DICTS/SOLID 清单节（严格排序/跨表校验：字典砖为单帧 STORE 且不被 EXTENTS 引用、固实组成员升序/同组同砖同帧、单文件至多一组）与帧 `codec_params[0]` → `dict_ref`；为不改冻结 `vectors/v5`，`FrameHeader::decode_m1` 保留旧严格语义，新增 `decode_m1_with_dict` 供归档/帧解析使用。PaktLZ（`encode_fast_with_dict`，空字典与 `encode_fast` 逐字节一致，超窗 `E_CODEC`）与 ZSTD 原始内容字典接通，字典长度计入解码预算；流式打包新增 `M1ArchivePlan`、`decide_dict_auto` 阈值/回退（≥64 个 1 B..1 MiB 小文件、总字节 ≥1 MiB、占清单 ≥30%；按路径最多读 8 MiB 训练 ≤128 KiB 字典）、字典砖 brick0 + `dict_ref=1`、固实组按成员边界切帧且每帧独占一砖；`verify_archive_source_full`/`ArchiveReader`/`verify_and_open` 支持带字典固实成员校验与随机提取（删除成员时先载字典砖、每成员至多解 1 帧）。`pack` 新增 `--dict auto`（其他值/重复 `E_ARG`）、`--isolate`、`--dedupe`：`--isolate` 禁用共享字典/固实组/去重，`--isolate --dedupe` 报 `E_ARG` exit 2，单独 `--dedupe` 在 M2 为 no-op（去重留 M3）；`--dict auto` 回退时打印 `--dict auto fallback: <reason>` 且字节与未加一致。新增 `vectors/v3/`（V3.00 清单精确字节 + 16 个负向、V3.01 帧字典头 5 正 5 负、V3.02 确定性带字典 3 成员固实归档）与独立 `tools/verify_vectors_v3.py`；新增 `fuzz-dict-solid`、扩展 `fuzz-paktlz`/`fuzz-manifest-multibrick`，三入口各 `10^6` 次 0 panic；当前 workspace **211 个 Rust 测试**通过。边界：`--dedupe` 暂不实现去重；`--isolate` 下 `--dict auto` 回退无字典；固实成员随机提取不重算整档 Merkle 根（M1 E10 延续）。
+- 下一步：本地按 M2 计划进入 M2-S6（帧级竞争编码 + BALANCED/XZ 32MiB 字典实测 + KDF/content_hash/预算决策收口）；推送 M2-S0..S5 待用户确认后由用户观察 CI。
 
 ## 快速使用
 
@@ -45,6 +46,10 @@ target\release\pakt.exe pack -o hello.pakt --plaintext hello.txt
 target\release\pakt.exe pack -o hello-paktlz.pakt --plaintext --codec paktlz hello.txt
 target\release\pakt.exe pack -o hello-zstd.pakt --plaintext --codec zstd hello.txt
 target\release\pakt.exe pack -o hello-filtered.pakt --plaintext --codec zstd --filter delta:1 --filter shuffle:2 hello.txt
+# 字典/固实组：--dict auto 按阈值（≥64 个符合小文件、总字节 ≥1 MiB、占清单 ≥30%）训练共享字典并固实打包，否则回退并打印原因
+target\release\pakt.exe pack -o auto-dict.pakt --plaintext --codec paktlz --dict auto dir\
+# --isolate 禁用共享字典/固实组/去重（与 --dedupe 冲突 E_ARG）；M2 单独 --dedupe 仅接受参数、暂不去重
+target\release\pakt.exe pack -o isolated.pakt --plaintext --codec paktlz --isolate --dict auto dir\
 # 过滤器语法：none、delta:0-3、shuffle:1-4、bcj-x86、bcj-arm64；解码自动逆序还原
 # 宽松名称档（name_policy=0；不承诺跨平台，Windows 默认拒绝解压有碰撞归档）
 target\release\pakt.exe pack -o loose.pakt --plaintext --loose-names hello.txt
@@ -82,6 +87,7 @@ cargo test --workspace --locked
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v0
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v1
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v2
+cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v3
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v4
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v5
 cargo build --release --locked -p pakt-cli
@@ -90,6 +96,7 @@ py -m venv .venv-verify; .venv-verify\Scripts\python.exe -m pip install -r tools
 .venv-verify\Scripts\python.exe tools\verify_vectors.py
 .venv-verify\Scripts\python.exe tools\verify_vectors_v1.py
 .venv-verify\Scripts\python.exe tools\verify_vectors_v2.py vectors\v2
+.venv-verify\Scripts\python.exe tools\verify_vectors_v3.py vectors\v3
 .venv-verify\Scripts\python.exe tools\verify_vectors_v4.py vectors\v4
 .venv-verify\Scripts\python.exe tools\verify_vectors_v5.py vectors\v5
 # 供应链

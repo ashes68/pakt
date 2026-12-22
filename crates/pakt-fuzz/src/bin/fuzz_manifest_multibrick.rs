@@ -1,9 +1,16 @@
 use pakt_cli::archive::{verify_and_open, Secret};
 use pakt_cli::source::MemorySource;
 use pakt_cli::stream::verify_archive_source_full;
-use pakt_fuzz::{arg_u64, run, SEED_ARCHIVE_V100, SEED_MANIFEST_LOOSE, SEED_MANIFEST_MIN};
+use pakt_fuzz::{
+    arg_u64, run, SEED_ARCHIVE_V100, SEED_ARCHIVE_V302, SEED_MANIFEST_LOOSE, SEED_MANIFEST_MIN,
+};
 
-const SEEDS: &[&[u8]] = &[SEED_ARCHIVE_V100, SEED_MANIFEST_LOOSE, SEED_MANIFEST_MIN];
+const SEEDS: &[&[u8]] = &[
+    SEED_ARCHIVE_V100,
+    SEED_ARCHIVE_V302,
+    SEED_MANIFEST_LOOSE,
+    SEED_MANIFEST_MIN,
+];
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

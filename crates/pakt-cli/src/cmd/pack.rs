@@ -9,7 +9,10 @@ use crate::cmd::{resolve_secret, set_once};
 use crate::codec::M1Codec;
 use crate::error::CliError;
 use crate::fsutil::{now_ns, random_bytes, system_time_to_ns, write_new_atomic_stream};
-use crate::stream::{M1StreamEntry, M1StreamMeta, M1StreamingArchive};
+use crate::stream::{
+    decide_dict_auto, train_shared_dictionary, DictAutoDecision, M1ArchivePlan, M1StreamEntry,
+    M1StreamMeta, M1StreamingArchive, DICT_TRAIN_CORPUS_CAP,
+};
 use pakt_spec::consts::{
     FILTER_ID_BCJ_ARM64, FILTER_ID_BCJ_X86, FILTER_ID_DELTA, FILTER_ID_NONE, FILTER_ID_SHUFFLE,
     MAX_FILTER_CHAIN,
@@ -22,7 +25,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--loose-names] [--codec <store|paktlz|zstd|xz>] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] INPUT...\nnote: --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --codec defaults to store; paktlz selects FAST (4 MiB frames, 8 MiB window); --filter may repeat up to 8 in frame-header order";
+const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--loose-names] [--codec <store|paktlz|zstd|xz>] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] [--dict auto] [--isolate] [--dedupe] INPUT...\nnote: --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --codec defaults to store; paktlz selects FAST (4 MiB frames, 8 MiB window); --filter may repeat up to 8 in frame-header order; --dict auto trains a shared dictionary and one solid group when >=64 small files, >=1 MiB eligible data and >=30% of manifest entries (paktlz/zstd only; otherwise one-line fallback); --isolate disables shared dictionary, solid groups and dedupe and conflicts with --dedupe; --dedupe is accepted as a no-op in M2";
 const MAX_ARCHIVE_PATH_LEN: usize = 4096;
 const MAX_WALK_DEPTH: usize = 256;
 const STREAM_READ_BUF: usize = 1024 * 1024;
@@ -45,6 +48,9 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut password_file: Option<String> = None;
     let mut recipients: Vec<String> = Vec::new();
     let mut filters: Vec<FilterSpec> = Vec::new();
+    let mut dict_auto = false;
+    let mut isolate = false;
+    let mut dedupe = false;
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
@@ -115,6 +121,31 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 }
                 filters.push(parse_filter_arg(value)?);
             }
+            "--dict" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --dict"))?;
+                if value != "auto" {
+                    return Err(CliError::arg("invalid --dict (expected auto)"));
+                }
+                if dict_auto {
+                    return Err(CliError::arg("duplicate option --dict"));
+                }
+                dict_auto = true;
+            }
+            "--isolate" => {
+                if isolate {
+                    return Err(CliError::arg("duplicate option --isolate"));
+                }
+                isolate = true;
+            }
+            "--dedupe" => {
+                if dedupe {
+                    return Err(CliError::arg("duplicate option --dedupe"));
+                }
+                dedupe = true;
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::arg(format!("unknown option {other}")));
             }
@@ -126,6 +157,9 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         return Err(CliError::arg(USAGE));
     }
     let output = output.ok_or_else(|| CliError::arg("missing -o/--output"))?;
+    if isolate && dedupe {
+        return Err(CliError::arg("--isolate conflicts with --dedupe"));
+    }
     let secret = resolve_secret(plaintext, password, password_file, None, &recipients)?;
     let name_policy = if loose_names {
         NAME_POLICY_LOOSE
@@ -148,6 +182,40 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             mtime_ns: entry.mtime_ns,
         })
         .collect();
+    let codec = codec.unwrap_or(M1Codec::Store);
+    let plan = match decide_dict_auto(&entries, dict_auto, true, isolate, codec) {
+        None => M1ArchivePlan::default(),
+        Some(DictAutoDecision::Fallback(reason)) => {
+            eprintln!("--dict auto fallback: {reason}");
+            M1ArchivePlan::default()
+        }
+        Some(DictAutoDecision::Trigger(members)) => {
+            let mut corpus = Vec::new();
+            let mut remaining = DICT_TRAIN_CORPUS_CAP;
+            for &idx in &members {
+                if remaining == 0 {
+                    break;
+                }
+                let source_path = owned[idx]
+                    .source_path
+                    .as_ref()
+                    .ok_or_else(|| CliError::arg("internal error: eligible entry has no source"))?;
+                let file = fs::File::open(source_path)
+                    .map_err(|e| CliError::io("open dictionary training input", e))?;
+                let mut chunk = Vec::new();
+                file.take(remaining as u64)
+                    .read_to_end(&mut chunk)
+                    .map_err(|e| CliError::io("read dictionary training input", e))?;
+                remaining = remaining.saturating_sub(chunk.len());
+                corpus.extend_from_slice(&chunk);
+            }
+            let dictionary = train_shared_dictionary(&corpus).map_err(CliError::pakt)?;
+            M1ArchivePlan {
+                dictionary: Some(dictionary),
+                solid_members: members,
+            }
+        }
+    };
 
     let created_ns = now_ns();
     let uuid = random_bytes::<16>()?;
@@ -163,7 +231,6 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             ));
         }
     };
-    let codec = codec.unwrap_or(M1Codec::Store);
     let mut options = M1PackOptions {
         name_policy,
         codec,
@@ -175,8 +242,12 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     }
     let entry_count = entries.len();
     let out_path = Path::new(&output);
+    let mut feed_order: Vec<usize> = plan.solid_members.clone();
+    feed_order.extend(
+        (0..owned.len()).filter(|&idx| owned[idx].kind == 1 && !plan.solid_members.contains(&idx)),
+    );
     let summary = write_new_atomic_stream(out_path, None, |file| {
-        let mut streaming = M1StreamingArchive::new(
+        let mut streaming = M1StreamingArchive::new_with_plan(
             file,
             &entries,
             &options,
@@ -187,12 +258,11 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 dek: &dek,
                 secret: secret.as_secret(),
             },
+            plan,
         )?;
         let mut buf = vec![0u8; STREAM_READ_BUF];
-        for (idx, entry) in owned.iter().enumerate() {
-            if entry.kind != 1 {
-                continue;
-            }
+        for idx in feed_order {
+            let entry = &owned[idx];
             let source_path = entry
                 .source_path
                 .as_ref()

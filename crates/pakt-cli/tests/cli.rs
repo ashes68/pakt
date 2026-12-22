@@ -1650,3 +1650,173 @@ fn cli_keygen_posix_permissions_and_symlink_refusal() {
     assert!(!pub_target.exists());
     assert!(!key2.exists());
 }
+
+#[test]
+fn cli_dict_auto_trigger_and_fallback_contracts() {
+    let dir = TestDir::new("dict-auto");
+    let inputs = dir.path().join("files");
+    fs::create_dir_all(&inputs).unwrap();
+    for i in 0..64u32 {
+        let mut data = Vec::with_capacity(16 * 1024);
+        while data.len() < 16 * 1024 {
+            data.extend_from_slice(
+                format!("2026-12-22 INFO worker={i} service=indexer status=done bytes=8192\n")
+                    .as_bytes(),
+            );
+        }
+        data.truncate(16 * 1024);
+        let path = inputs.join(format!("f{i:03}.log"));
+        fs::write(&path, &data).unwrap();
+    }
+    let archive = dir.path().join("auto.pakt");
+    let extract = dir.path().join("out");
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive.to_str().unwrap(),
+            "--plaintext",
+            "--codec",
+            "paktlz",
+            "--dict",
+            "auto",
+            inputs.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("--dict auto fallback:"),
+        "{}",
+        stderr(&out)
+    );
+    let out = run(&["verify", archive.to_str().unwrap(), "--plaintext"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = run(
+        &[
+            "extract",
+            archive.to_str().unwrap(),
+            "-C",
+            extract.to_str().unwrap(),
+            "--plaintext",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    for i in 0..64u32 {
+        let name = format!("f{i:03}.log");
+        assert_eq!(
+            fs::read(inputs.join(&name)).unwrap(),
+            fs::read(extract.join("files").join(&name)).unwrap()
+        );
+    }
+
+    // --isolate disables dictionary/solid and reports the one-line fallback.
+    let iso_archive = dir.path().join("iso.pakt");
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            iso_archive.to_str().unwrap(),
+            "--plaintext",
+            "--codec",
+            "paktlz",
+            "--dict",
+            "auto",
+            "--isolate",
+            inputs.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--dict auto fallback:"),
+        "{}",
+        stderr(&out)
+    );
+    let out = run(
+        &["verify", iso_archive.to_str().unwrap(), "--plaintext"],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    // --isolate --dedupe is an argument error (exit 2, E_ARG).
+    let conflict = dir.path().join("conflict.pakt");
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            conflict.to_str().unwrap(),
+            "--plaintext",
+            "--codec",
+            "paktlz",
+            "--isolate",
+            "--dedupe",
+            inputs.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("E_ARG"), "{}", stderr(&out));
+    assert!(!conflict.exists());
+    assert_no_temp_files(dir.path());
+
+    // --dedupe alone is accepted as an M2 no-op.
+    let dedupe = dir.path().join("dedupe.pakt");
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            dedupe.to_str().unwrap(),
+            "--plaintext",
+            "--codec",
+            "paktlz",
+            "--dedupe",
+            inputs.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = run(&["verify", dedupe.to_str().unwrap(), "--plaintext"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    // Store codec and too-small sets fall back without dictionary/solid.
+    let small = dir.path().join("small");
+    fs::create_dir_all(&small).unwrap();
+    fs::write(small.join("a.txt"), b"small a").unwrap();
+    let fallback = dir.path().join("fallback.pakt");
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            fallback.to_str().unwrap(),
+            "--plaintext",
+            "--codec",
+            "paktlz",
+            "--dict",
+            "auto",
+            small.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--dict auto fallback:"),
+        "{}",
+        stderr(&out)
+    );
+
+    let bad = run(
+        &[
+            "pack",
+            "-o",
+            dir.path().join("bad.pakt").to_str().unwrap(),
+            "--plaintext",
+            "--dict",
+            "manual",
+            small.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(bad.status.code(), Some(2));
+}

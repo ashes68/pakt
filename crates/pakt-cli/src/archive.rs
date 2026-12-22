@@ -5,10 +5,10 @@
 //! Empty files use the documented 1-brick layout (manifest brick only), see
 //! `docs/Pakt-M0-勘误-v0.4.2.md`.
 
-use crate::codec::{encode_frame_body, M1Codec};
+use crate::codec::{encode_frame_body_with_dict, M1Codec};
 use crate::layout::{
     assemble_manifest_slices, decode_single_frame_raw, parse_brick_frames, read_brick,
-    validate_generation_chain, validate_static_directory, FrameSpan,
+    read_manifest_bytes, validate_generation_chain, validate_static_directory, FrameSpan,
 };
 use crate::source::{BrickSource, MemorySource};
 use pakt_crypto::brick::{open_brick, seal_brick, SealedBrick};
@@ -48,7 +48,7 @@ const ARGON2_M_KIB: u32 = 65_536;
 const ARGON2_T: u32 = 2;
 const ARGON2_P: u8 = 1;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum Secret<'a> {
     Plaintext,
     Password(&'a str),
@@ -638,15 +638,27 @@ pub(crate) fn encode_m1_frame(
     max_frame_raw: u32,
     filters: FilterChain,
 ) -> Result<Vec<u8>, PaktError> {
+    encode_m1_frame_with_dict(codec, raw, max_frame_raw, filters, None, 0)
+}
+
+pub(crate) fn encode_m1_frame_with_dict(
+    codec: M1Codec,
+    raw: &[u8],
+    max_frame_raw: u32,
+    filters: FilterChain,
+    dict: Option<&[u8]>,
+    dict_ref: u64,
+) -> Result<Vec<u8>, PaktError> {
     let mut filtered = raw.to_vec();
     pakt_filters::apply_chain(&filters, &mut filtered)?;
-    let body = encode_frame_body(codec, &filtered, max_frame_raw)?;
+    let body = encode_frame_body_with_dict(codec, &filtered, max_frame_raw, dict)?;
     let raw_len = u64::try_from(raw.len()).map_err(|_| format_err("frame raw length overflow"))?;
     let body_len =
         u64::try_from(body.len()).map_err(|_| format_err("frame body length overflow"))?;
     let header = FrameHeader {
         codec_id: codec.codec_id(),
         filters,
+        dict_ref,
         raw_len,
         body_len,
     };
@@ -921,6 +933,52 @@ fn to_usize(value: u64, context: &'static str) -> Result<usize, PaktError> {
     usize::try_from(value).map_err(|_| format_err(context))
 }
 
+fn verify_and_open_dict_source<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+    expect_root: Option<[u8; 32]>,
+) -> Result<VerifiedArchive, PaktError> {
+    let summary = crate::stream::verify_archive_source_full(source, file_len, secret, expect_root)?;
+    let reader = crate::stream::ArchiveReader::open(source, file_len, secret)?;
+    let metas = reader.entries().to_vec();
+    let mut entries = Vec::with_capacity(metas.len());
+    for (idx, meta) in metas.iter().enumerate() {
+        let data = if meta.kind == 1 {
+            let mut bytes = Vec::new();
+            reader.stream_file(idx, &mut bytes).map_err(|e| match e {
+                crate::stream::StreamError::Pakt(err) => err,
+                crate::stream::StreamError::Io(_) => {
+                    err(ErrorCode::Format, "streaming extract I/O failed")
+                }
+            })?;
+            bytes
+        } else {
+            Vec::new()
+        };
+        entries.push(VerifiedEntry {
+            path: meta.path.clone(),
+            kind: meta.kind,
+            size: meta.size,
+            mode: meta.mode,
+            mtime_ns: meta.mtime_ns,
+            data,
+        });
+    }
+    let first_file = entries.iter().find(|entry| entry.kind == 1);
+    Ok(VerifiedArchive {
+        file_name: first_file.map(|e| e.path.clone()).unwrap_or_default(),
+        file_size: first_file.map(|e| e.size).unwrap_or(0),
+        file_mode: first_file.map(|e| e.mode).unwrap_or(0),
+        file_mtime_ns: first_file.map(|e| e.mtime_ns).unwrap_or(0),
+        entries,
+        name_policy: reader.name_policy(),
+        merkle_root: summary.merkle_root,
+        used_mirror: summary.used_mirror,
+        superblock: summary.superblock,
+    })
+}
+
 /// Verify an M0/M1 single-file archive completely, returning metadata and a
 /// verified plaintext view. With `expect_root`, the Merkle root is checked last.
 pub fn verify_and_open(
@@ -1042,6 +1100,16 @@ pub fn verify_and_open_source<S: BrickSource + ?Sized>(
         .manifest_brick
         .checked_add(u64::from(sb.manifest_brick_count))
         .ok_or_else(|| format_err("manifest brick range overflow"))?;
+    // M2-S5: archives with shared dictionaries or solid groups need their
+    // dictionary table before data bricks can be decoded. Delegate those to
+    // the streaming verifier (which loads DICTS first and checks SOLID
+    // cross-table invariants), keeping M0/M1 no-dict paths unchanged.
+    let probe_manifest_raw = read_manifest_bytes(source, &sb, &dek)?;
+    let probe_manifest = decode_manifest(&probe_manifest_raw)?;
+    if !probe_manifest.dicts.is_empty() || !probe_manifest.solid_groups.is_empty() {
+        return verify_and_open_dict_source(source, file_len, secret, expect_root);
+    }
+
     let mut bricks: Vec<OpenedBrick> = Vec::with_capacity(brick_count);
     let mut leaves = Vec::with_capacity(brick_count);
     for i in 0..sb.total_bricks {

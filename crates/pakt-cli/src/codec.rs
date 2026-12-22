@@ -78,6 +78,10 @@ impl M1Codec {
         }
     }
 
+    pub const fn supports_dictionary(self) -> bool {
+        matches!(self, Self::PaktLz | Self::Zstd)
+    }
+
     pub const fn from_codec_id(codec_id: u8) -> Option<Self> {
         match codec_id {
             CODEC_ID_STORE => Some(Self::Store),
@@ -97,18 +101,35 @@ fn raw_len_err(msg: &'static str) -> PaktError {
     PaktError::new(ErrorCode::RawLen, msg)
 }
 
-/// Encode one M1 frame body for `codec`. `raw` must be non-empty and no
-/// larger than `max_frame_raw` (and the format ceiling).
+/// Encode one M1 frame body for `codec` without a dictionary.
 pub fn encode_frame_body(
     codec: M1Codec,
     raw: &[u8],
     max_frame_raw: u32,
+) -> Result<Vec<u8>, PaktError> {
+    encode_frame_body_with_dict(codec, raw, max_frame_raw, None)
+}
+
+/// Encode one M1 frame body for `codec` with an optional raw-content
+/// dictionary (PaktLZ/ZSTD only). `raw` must be non-empty and no larger than
+/// `max_frame_raw` (and the format ceiling).
+pub fn encode_frame_body_with_dict(
+    codec: M1Codec,
+    raw: &[u8],
+    max_frame_raw: u32,
+    dict: Option<&[u8]>,
 ) -> Result<Vec<u8>, PaktError> {
     let limit = u64::from(max_frame_raw.min(MAX_FRAME_RAW));
     if raw.is_empty() || raw.len() as u64 > limit {
         return Err(PaktError::new(
             ErrorCode::Frame,
             "frame raw length exceeds limit",
+        ));
+    }
+    if dict.is_some_and(|d| !d.is_empty()) && !codec.supports_dictionary() {
+        return Err(PaktError::new(
+            ErrorCode::Frame,
+            "codec does not accept a dictionary",
         ));
     }
     match codec {
@@ -120,15 +141,20 @@ pub fn encode_frame_body(
                     "paktlz fast frame exceeds 4 MiB",
                 ));
             }
-            crate::paktlz::encode_fast(raw)
+            crate::paktlz::encode_fast_with_dict(raw, dict.unwrap_or(&[]))
         }
-        M1Codec::Zstd => encode_zstd(raw, max_frame_raw),
+        M1Codec::Zstd => encode_zstd(raw, max_frame_raw, dict),
         M1Codec::Xz => encode_xz(raw, max_frame_raw),
     }
 }
 
-fn encode_zstd(raw: &[u8], max_frame_raw: u32) -> Result<Vec<u8>, PaktError> {
+fn encode_zstd(raw: &[u8], max_frame_raw: u32, dict: Option<&[u8]>) -> Result<Vec<u8>, PaktError> {
     let mut compressor: FrameCompressor = FrameCompressor::new(CompressionLevel::Level(3));
+    if let Some(dict) = dict.filter(|d| !d.is_empty()) {
+        compressor
+            .set_dictionary_from_bytes(dict)
+            .map_err(|_| codec_err("zstd dictionary is invalid"))?;
+    }
     compressor.set_content_checksum(true);
     let encoded = compressor.compress_independent_frame(raw);
     let info = read_frame_header_info(&encoded, false)
@@ -214,7 +240,27 @@ pub fn decode_frame_body(
     body: &[u8],
     max_decoder_mem_kib: u32,
 ) -> Result<Vec<u8>, PaktError> {
+    decode_frame_body_with_dict(codec_id, raw_len, body, None, max_decoder_mem_kib)
+}
+
+/// Decode one M1 frame body with optional raw-content dictionary. The caller
+/// resolves `dict_ref` against DICTS; this layer enforces codec support,
+/// single-stream layout, raw length and decoder memory precheck (dictionary
+/// bytes included).
+pub fn decode_frame_body_with_dict(
+    codec_id: u8,
+    raw_len: u64,
+    body: &[u8],
+    dict: Option<&[u8]>,
+    max_decoder_mem_kib: u32,
+) -> Result<Vec<u8>, PaktError> {
     let is_paktlz = matches!(codec_id, CODEC_ID_PAKTLZ | CODEC_ID_PAKTLZ_HC);
+    if dict.is_some_and(|d| !d.is_empty()) && !is_paktlz && codec_id != CODEC_ID_ZSTD_PASSTHRU {
+        return Err(PaktError::new(
+            ErrorCode::Frame,
+            "codec does not accept a dictionary",
+        ));
+    }
     let codec = if is_paktlz {
         None
     } else {
@@ -239,7 +285,7 @@ pub fn decode_frame_body(
         ));
     }
     if is_paktlz {
-        return crate::paktlz::decode(body, raw_len, None, limit_kib);
+        return crate::paktlz::decode(body, raw_len, dict, limit_kib);
     }
     match codec.expect("non-paktlz codec") {
         M1Codec::Store => {
@@ -249,12 +295,17 @@ pub fn decode_frame_body(
             Ok(body.to_vec())
         }
         M1Codec::PaktLz => Err(codec_err("paktlz decode dispatch error")),
-        M1Codec::Zstd => decode_zstd(raw_len_usize, body, limit_kib),
+        M1Codec::Zstd => decode_zstd(raw_len_usize, body, limit_kib, dict),
         M1Codec::Xz => decode_xz(raw_len, raw_len_usize, body, limit_kib),
     }
 }
 
-fn decode_zstd(raw_len: usize, body: &[u8], limit_kib: u32) -> Result<Vec<u8>, PaktError> {
+fn decode_zstd(
+    raw_len: usize,
+    body: &[u8],
+    limit_kib: u32,
+    dict: Option<&[u8]>,
+) -> Result<Vec<u8>, PaktError> {
     if body.len() < 4 || body.get(..4) != Some(ZSTD_MAGIC.as_slice()) {
         return Err(codec_err("zstd body must start with a standard frame"));
     }
@@ -276,7 +327,9 @@ fn decode_zstd(raw_len: usize, body: &[u8], limit_kib: u32) -> Result<Vec<u8>, P
     if frame_size != body.len() {
         return Err(codec_err("zstd body must be exactly one frame"));
     }
-    let limit = precheck_mem(info.window_size, raw_len as u64, limit_kib)?;
+    let dict_len = dict.map_or(0usize, <[u8]>::len);
+    let working = info.window_size.saturating_add(dict_len as u64);
+    let limit = precheck_mem(working, raw_len as u64, limit_kib)?;
     let max_window = (u64::from(limit) * 1024).max(info.window_size).min(1 << 30);
     if max_window < info.window_size {
         return Err(PaktError::new(
@@ -290,7 +343,11 @@ fn decode_zstd(raw_len: usize, body: &[u8], limit_kib: u32) -> Result<Vec<u8>, P
         .map_err(|_| codec_err("zstd window limit invalid"))?;
     decoder.set_content_checksum(ContentChecksum::Verify);
     let mut out = vec![0u8; raw_len];
-    let written = match decoder.decode_all(body, &mut out) {
+    let decoded = match dict.filter(|d| !d.is_empty()) {
+        Some(dict) => decoder.decode_all_with_dict_bytes(body, &mut out, dict),
+        None => decoder.decode_all(body, &mut out),
+    };
+    let written = match decoded {
         Ok(n) => n,
         Err(FrameDecoderError::TargetTooSmall) => {
             return Err(raw_len_err("zstd decoded output exceeds raw_len"));

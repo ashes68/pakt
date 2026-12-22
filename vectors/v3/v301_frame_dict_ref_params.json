@@ -1,0 +1,20 @@
+{
+  "vector_set": "v3",
+  "id": "V3.01",
+  "description": "Frame codec_params[0] dict_ref encoding, legacy strict decode and negative parameter headers (M2-S5)",
+  "max_frame_raw": 8,
+  "positive": [
+    {"label": "paktlz_no_dict", "header_hex": "010000000509", "codec_id": 1, "filter_count": 0, "dict_ref": 0, "raw_len": 5, "body_len": 9},
+    {"label": "paktlz_dict_ref_1", "header_hex": "01000001010509", "codec_id": 1, "filter_count": 0, "dict_ref": 1, "raw_len": 5, "body_len": 9, "legacy_decode_m1_error": "E_CODEC"},
+    {"label": "paktlz_hc_dict_ref_300", "header_hex": "02000001ac020509", "codec_id": 2, "filter_count": 0, "dict_ref": 300, "raw_len": 5, "body_len": 9, "legacy_decode_m1_error": "E_CODEC"},
+    {"label": "zstd_no_dict", "header_hex": "100000000509", "codec_id": 16, "filter_count": 0, "dict_ref": 0, "raw_len": 5, "body_len": 9},
+    {"label": "zstd_dict_ref_1", "header_hex": "10000001010509", "codec_id": 16, "filter_count": 0, "dict_ref": 1, "raw_len": 5, "body_len": 9, "legacy_decode_m1_error": "E_CODEC"}
+  ],
+  "negative": [
+    {"label": "paktlz_param_count_2", "header_hex": "0100000201020509", "expected_error": "E_FRAME"},
+    {"label": "store_param_nonzero", "header_hex": "00000001010505", "expected_error": "E_FRAME"},
+    {"label": "xz_param_nonzero", "header_hex": "11000001010505", "expected_error": "E_FRAME"},
+    {"label": "paktlz_truncated_param", "header_hex": "0100000180", "expected_error": "E_TRUNCATED"},
+    {"label": "paktlz_missing_param", "header_hex": "01000001", "expected_error": "E_TRUNCATED"}
+  ]
+}

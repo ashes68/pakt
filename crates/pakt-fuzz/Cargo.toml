@@ -51,3 +51,7 @@ path = "src/bin/fuzz_recipient.rs"
 [[bin]]
 name = "fuzz-filters"
 path = "src/bin/fuzz_filters.rs"
+
+[[bin]]
+name = "fuzz-dict-solid"
+path = "src/bin/fuzz_dict_solid.rs"

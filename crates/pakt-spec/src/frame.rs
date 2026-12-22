@@ -116,6 +116,10 @@ impl Default for FilterChain {
 pub struct FrameHeader {
     pub codec_id: u8,
     pub filters: FilterChain,
+    /// `codec_params[0]` dictionary reference: `0` = none, `n >= 1` selects
+    /// `DICTS[n - 1]`. Encoded as `param_count = 0` when zero (frozen legacy
+    /// bytes), else `param_count = 1` + uvarint(dict_ref).
+    pub dict_ref: u64,
     pub raw_len: u64,
     pub body_len: u64,
 }
@@ -125,6 +129,7 @@ impl FrameHeader {
         Self {
             codec_id: CODEC_ID_STORE,
             filters: FilterChain::empty(),
+            dict_ref: 0,
             raw_len,
             body_len: raw_len,
         }
@@ -141,6 +146,12 @@ impl FrameHeader {
             return Err(PaktError::new(
                 ErrorCode::Frame,
                 "filters are not supported in M0 FrameHeader",
+            ));
+        }
+        if self.dict_ref != 0 {
+            return Err(PaktError::new(
+                ErrorCode::Frame,
+                "dictionary references are not supported in M0 FrameHeader",
             ));
         }
         if self.raw_len == 0 || self.raw_len > MAX_FRAME_RAW as u64 {
@@ -181,18 +192,27 @@ impl FrameHeader {
         }
         self.filters.validate()?;
         match self.codec_id {
-            CODEC_ID_STORE => {
-                if self.body_len != self.raw_len {
+            CODEC_ID_STORE | CODEC_ID_XZ_PASSTHRU => {
+                if self.dict_ref != 0 {
+                    return Err(PaktError::new(
+                        ErrorCode::Frame,
+                        "this codec must not carry a dictionary reference",
+                    ));
+                }
+                if self.codec_id == CODEC_ID_STORE && self.body_len != self.raw_len {
                     return Err(PaktError::new(
                         ErrorCode::Frame,
                         "STORE body_len must equal raw_len",
                     ));
                 }
+                if self.body_len == 0 {
+                    return Err(PaktError::new(
+                        ErrorCode::Frame,
+                        "frame body_len must be positive",
+                    ));
+                }
             }
-            CODEC_ID_ZSTD_PASSTHRU
-            | CODEC_ID_XZ_PASSTHRU
-            | CODEC_ID_PAKTLZ
-            | CODEC_ID_PAKTLZ_HC => {
+            CODEC_ID_ZSTD_PASSTHRU | CODEC_ID_PAKTLZ | CODEC_ID_PAKTLZ_HC => {
                 if self.body_len == 0 {
                     return Err(PaktError::new(
                         ErrorCode::Frame,
@@ -210,13 +230,19 @@ impl FrameHeader {
         Ok(())
     }
 
-    /// Encode an M1/M2 frame header (empty codec params, flags zero,
-    /// `self.filters` in header order).
+    /// Encode an M1/M2 frame header (`dict_ref` as `codec_params[0]`, flags
+    /// zero, `self.filters` in header order).
     pub fn encode_m1(&self, out: &mut [u8]) -> Result<usize, PaktError> {
         self.validate_m1()?;
         let filter_bytes = 2 * self.filters.len();
-        let needed = 4
+        let param_bytes = if self.dict_ref == 0 {
+            1usize
+        } else {
+            1usize + varint::encoded_len(self.dict_ref)
+        };
+        let needed = 3
             + filter_bytes
+            + param_bytes
             + varint::encoded_len(self.raw_len)
             + varint::encoded_len(self.body_len);
         if out.len() < needed {
@@ -234,8 +260,14 @@ impl FrameHeader {
             out[pos + 1] = spec.param;
             pos += 2;
         }
-        out[pos] = 0; // param_count varint
-        pos += 1;
+        if self.dict_ref == 0 {
+            out[pos] = 0; // param_count varint
+            pos += 1;
+        } else {
+            out[pos] = 1;
+            pos += 1;
+            pos += varint::encode(self.dict_ref, &mut out[pos..])?;
+        }
         pos += varint::encode(self.raw_len, &mut out[pos..])?;
         pos += varint::encode(self.body_len, &mut out[pos..])?;
         Ok(pos)
@@ -247,8 +279,28 @@ impl FrameHeader {
     /// ZSTD-PASSTHRU (`0x10`) and XZ-PASSTHRU (`0x11`). `frame_flags` must be
     /// zero; `filter_count <= 8` and every filter `(id,param)` must be in the
     /// M2 mandatory set. Codec params: STORE/XZ must be empty; ZSTD/PaktLZ
-    /// accepts empty or one zero param, other values are rejected.
+    /// accepts empty or one uvarint `dict_ref` (0 = none, n >= 1 = DICTS[n-1]).
+    /// Manifest-aware range/codec checks happen in the archive layer.
     pub fn decode_m1(input: &[u8], max_frame_raw: u64) -> Result<(Self, usize), PaktError> {
+        Self::decode_m1_impl(input, max_frame_raw, false)
+    }
+
+    /// M2-S5 extended decoder: additionally accepts `codec_params[0]` as a
+    /// `dict_ref` (0 = none, n >= 1 = DICTS[n-1]). `decode_m1` keeps the
+    /// frozen M2-S1 rule (non-zero params rejected) so v5 golden vectors and
+    /// legacy callers remain byte-compatible.
+    pub fn decode_m1_with_dict(
+        input: &[u8],
+        max_frame_raw: u64,
+    ) -> Result<(Self, usize), PaktError> {
+        Self::decode_m1_impl(input, max_frame_raw, true)
+    }
+
+    fn decode_m1_impl(
+        input: &[u8],
+        max_frame_raw: u64,
+        allow_dict_ref: bool,
+    ) -> Result<(Self, usize), PaktError> {
         if input.len() < 4 {
             return Err(PaktError::new(
                 ErrorCode::Truncated,
@@ -294,6 +346,7 @@ impl FrameHeader {
         }
         let filters = FilterChain::new(&specs[..filter_count as usize])?;
         let mut pos = filters_end;
+        let mut dict_ref = 0u64;
         let (param_count, param_used) = varint::decode(&input[pos..])?;
         pos += param_used;
         match codec_id {
@@ -315,12 +368,13 @@ impl FrameHeader {
                 if param_count == 1 {
                     let (param, used) = varint::decode(&input[pos..])?;
                     pos += used;
-                    if param != 0 {
+                    if !allow_dict_ref && param != 0 {
                         return Err(PaktError::new(
                             ErrorCode::Codec,
                             "codec_params[0] must be zero in M1/M2-S1",
                         ));
                     }
+                    dict_ref = param;
                 }
             }
             _ => {}
@@ -336,6 +390,7 @@ impl FrameHeader {
         let header = Self {
             codec_id,
             filters,
+            dict_ref,
             raw_len,
             body_len,
         };
@@ -380,6 +435,7 @@ impl FrameHeader {
         let header = Self {
             codec_id,
             filters: FilterChain::empty(),
+            dict_ref: 0,
             raw_len,
             body_len,
         };
@@ -521,6 +577,7 @@ mod tests {
             FrameHeader {
                 codec_id: 0x10,
                 filters: FilterChain::empty(),
+                dict_ref: 0,
                 raw_len: 5,
                 body_len: 9
             }
@@ -530,7 +587,12 @@ mod tests {
             FrameHeader::decode_m1(&[0x10, 0, 0, 1, 0, 5, 9], 8).expect("zstd zero param");
         assert_eq!(zstd_param0, zstd);
         assert_eq!(used, 7);
-        // Non-zero dictionary reference -> E_CODEC; >1 params -> E_FRAME.
+        // Non-zero dictionary reference is parsed as codec_params[0];
+        // range/codec checks happen against DICTS in the archive layer.
+        let (zstd_dict, used) =
+            FrameHeader::decode_m1_with_dict(&[0x10, 0, 0, 1, 1, 5, 9], 8).expect("zstd dict ref");
+        assert_eq!(zstd_dict.dict_ref, 1);
+        assert_eq!(used, 7);
         assert_eq!(
             FrameHeader::decode_m1(&[0x10, 0, 0, 1, 1, 5, 9], 8)
                 .unwrap_err()
@@ -569,6 +631,11 @@ mod tests {
                 .expect("paktlz zero param");
             assert_eq!(paktlz_zero, paktlz);
             assert_eq!(used, 7);
+            let (paktlz_dict, used) =
+                FrameHeader::decode_m1_with_dict(&[codec_id, 0, 0, 1, 1, 5, 9], 8)
+                    .expect("paktlz dict ref");
+            assert_eq!(paktlz_dict.dict_ref, 1);
+            assert_eq!(used, 7);
             assert_eq!(
                 FrameHeader::decode_m1(&[codec_id, 0, 0, 1, 1, 5, 9], 8)
                     .unwrap_err()
@@ -591,6 +658,7 @@ mod tests {
         let header = FrameHeader {
             codec_id: 0x01,
             filters: FilterChain::empty(),
+            dict_ref: 0,
             raw_len: 5,
             body_len: 9,
         };
@@ -601,6 +669,7 @@ mod tests {
         let header = FrameHeader {
             codec_id: 0x10,
             filters: FilterChain::empty(),
+            dict_ref: 0,
             raw_len: 5,
             body_len: 9,
         };
@@ -622,6 +691,7 @@ mod tests {
         let header = FrameHeader {
             codec_id: 0x00,
             filters: chain,
+            dict_ref: 0,
             raw_len: 8,
             body_len: 8,
         };
@@ -652,6 +722,7 @@ mod tests {
         let header = FrameHeader {
             codec_id: 0x00,
             filters: chain,
+            dict_ref: 0,
             raw_len: 1,
             body_len: 1,
         };
@@ -709,6 +780,7 @@ mod tests {
         let filtered = FrameHeader {
             codec_id: 0x00,
             filters: FilterChain::new(&[FilterSpec::none()]).expect("chain"),
+            dict_ref: 0,
             raw_len: 5,
             body_len: 5,
         };
@@ -718,6 +790,41 @@ mod tests {
             ErrorCode::Frame
         );
         assert_eq!(&buf[..4], &[0xAA; 4]);
+    }
+
+    #[test]
+    fn m1_frame_header_encodes_dict_ref_and_rejects_store_xz_params() {
+        let header = FrameHeader {
+            codec_id: 0x01,
+            filters: FilterChain::empty(),
+            dict_ref: 300,
+            raw_len: 5,
+            body_len: 9,
+        };
+        let mut buf = [0u8; 16];
+        let len = header.encode_m1(&mut buf).expect("encode dict ref");
+        assert_eq!(
+            &buf[..len],
+            &[0x01, 0, 0, 1, 0xac, 0x02, 5, 9],
+            "dict_ref 300 uses uvarint ac 02"
+        );
+        let (decoded, used) = FrameHeader::decode_m1_with_dict(&buf[..len], 8).expect("decode");
+        assert_eq!(decoded, header);
+        assert_eq!(used, len);
+        for codec_id in [0x00u8, 0x11u8] {
+            let bad = FrameHeader {
+                codec_id,
+                filters: FilterChain::empty(),
+                dict_ref: 1,
+                raw_len: 5,
+                body_len: 5,
+            };
+            assert_eq!(
+                bad.encode_m1(&mut buf).unwrap_err().code,
+                ErrorCode::Frame,
+                "codec {codec_id:#x} must reject dict_ref"
+            );
+        }
     }
 
     #[test]

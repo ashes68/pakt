@@ -11,5 +11,6 @@ pub mod rs;
 pub mod vectors;
 pub mod vectors_v1;
 pub mod vectors_v2;
+pub mod vectors_v3;
 pub mod vectors_v4;
 pub mod vectors_v5;

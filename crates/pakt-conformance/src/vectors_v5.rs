@@ -199,6 +199,7 @@ fn build_frame_entry(case: &FrameCase) -> Result<String, PaktError> {
     let header = FrameHeader {
         codec_id: 0x00,
         filters: chain,
+        dict_ref: 0,
         raw_len: case.raw.len() as u64,
         body_len: body.len() as u64,
     };

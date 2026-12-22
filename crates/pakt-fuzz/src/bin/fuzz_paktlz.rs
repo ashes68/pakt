@@ -1,5 +1,7 @@
-use pakt_cli::codec::decode_frame_body;
-use pakt_cli::paktlz::{decode, encode_fixture_blocks, FixtureBlock, FixtureToken};
+use pakt_cli::codec::{decode_frame_body, decode_frame_body_with_dict};
+use pakt_cli::paktlz::{
+    decode, encode_fast_with_dict, encode_fixture_blocks, FixtureBlock, FixtureToken,
+};
 use pakt_fuzz::{arg_u64, run};
 
 fn token(literals: &[u8], match_len: u32, distance: u32) -> FixtureToken {
@@ -88,6 +90,16 @@ fn main() {
             };
             let _ = decode_frame_body(codec_id, raw_len, input, budget);
             let _ = decode(input, raw_len, None, budget);
+            let dict_len = rng.below(input.len().min(256) + 1);
+            let dict = &input[..dict_len];
+            let _ = decode_frame_body_with_dict(codec_id, raw_len, input, Some(dict), budget);
+            let _ = decode(input, raw_len, Some(dict), budget);
+            if !input.is_empty() && input.len() <= 512 && rng.below(16) == 0 {
+                let body = encode_fast_with_dict(input, dict).expect("fast dict encode");
+                let decoded = decode(&body, input.len() as u64, Some(dict), 24_576)
+                    .expect("fast dict decode");
+                assert_eq!(decoded, input, "paktlz dictionary roundtrip mismatch");
+            }
         },
     );
 }
