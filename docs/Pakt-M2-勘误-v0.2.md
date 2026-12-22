@@ -1,7 +1,7 @@
 # Pakt — M2 勘误与实施约定 v0.2
 
 日期：2026-12-22
-状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
+状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1；M2-S3 冻结并本地实现五个必选过滤器与帧头过滤链）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M2范围冻结-v1.md`、`docs/M1签核记录-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`
 
 ## 0. 变更记录
@@ -9,11 +9,12 @@
 - 2026-12-22 M2-S0：建立本文件；登记 M2 范围决定/边界（E-M2-01..10）；PaktLZ 位流逐字节定义明确列为 **待 M2-S1 冻结**，在冻结前不得写 PaktLZ 编解码实现或生成 v2 向量。
 - 2026-12-22 M2-S1：冻结 PaktLZ PZL1 位流（E-M2-02 逐字节定义、长度/距离编码、rANS 四流、阶 0/1 表、extra 位打包、记忆/预算/错误码表）；随后才允许实现解码器与生成 `vectors/v2`。冻结后只允许新增流版本/新向量集，不原地改 PZL1 或已冻结 v2 向量。**落地状态**：共用解码器（0x01/0x02）、参考 fixture 编码器、`vectors/v2` 3 条向量、独立 Python v2 校验、负向单测与 `fuzz-paktlz` 已本地落地；冻结定义未改动，待推送后以双平台 CI 闭合。
 - 2026-12-22 M2-S2：落地 E-M2-06 收件人路径（`pakt keygen`、`PAKTKEY1`、bech32 `pakt1…`、`slot_kind=4` X25519+ML-KEM-768 封装/解封、多收件人槽、`--recipient`/`--identity`）；新增 `vectors/v4`（V4.00/V4.01）、`tools/verify_vectors_v4.py`、`fuzz-recipient`；收口依赖精确 pin 与实施约定（见 E-M2-06 落地区段）。本轮未改 v0/v1 冻结字节与 `docs/spec-pakt-1.md`。
+- 2026-12-22 M2-S3：冻结 E-M2-03 公共约定/五过滤器伪代码/样本向量与 `vector_set=v5` 决定，随后落地 `pakt-filters`、帧头过滤链、归档/CLI `--filter` 接线、`vectors/v5`（V5.00–V5.02）、独立 `tools/verify_vectors_v5.py` 与 `fuzz-filters`；落实记录见 E-M2-03.3。本轮未改 `docs/spec-pakt-1.md` 与 `vectors/v0`、`v1`、`v2`、`v4`。
 
 ## 1. 基线与适用范围
 
 - M1 已关闭（`main@33102e3`，用户确认 CI 全绿，未记录 run ID）；M1 字节级口径见 `docs/Pakt-M1-勘误-v0.1.md`（E01–E10），本文件不重复修改。
-- `docs/spec-pakt-1.md`、`vectors/v0/`、`vectors/v1/` 保持不动；M2 新向量进 `vectors/v2`、`vectors/v3`、`vectors/v4`。
+- `docs/spec-pakt-1.md`、`vectors/v0/`、`vectors/v1/` 保持不动；M2 新向量进 `vectors/v2`（PZL1）、`vectors/v3`（DICTS/SOLID）、`vectors/v4`（T32 收件人路径）、`vectors/v5`（E-M2-03 过滤器与帧头链；因 `vectors/v2` 已冻结而另立）。
 - 本文件在实现期间只记录**不改变既有冻结字节**的 M2 口径、字节布局冻结、默认策略和实测结论；若需要改 v0/v1 字节，必须另行升规范版本并附迁移/新向量说明（原则上不允许）。
 
 ## 2. M2 实施边界条目
@@ -131,11 +132,103 @@ M1 最终提交 `33102e3` 已于 2026-12-22 推送，用户确认 GitHub Actions
 - 向量编码器（参考辅助）必须写出与解码器一致的归一化表、4 lane rANS 流、LSB-first extra 与上述精确字节；它用于 M2-S1 `vectors/v2` 与单元测试，不代表 M2-S4 的 FAST 压缩率/速度实现。`vectors/v2` 至少覆盖：字面量-only 阶 0（单块）、含匹配/rep/长度与距离 extra/多 lane 的流、阶 1 字面量 + 多块（0x01 与 0x02 共用解码验证）。
 - **M2-S1 实现记录（不改变本节冻结定义）**：解码器位于 `crates/pakt-cli/src/paktlz.rs`，`codec.rs` 对 0x01/0x02 共用分派；参考 fixture 编码器 `encode_fixture_blocks` 仅用于向量/测试，不是 FAST 压缩器。`vectors/v2/` 为 V2.00（字面量阶 0）、V2.01（匹配/rep/extra）、V2.02（阶 1 + 多块，codec_id 0x02），`tools/verify_vectors_v2.py` 独立重解析 PZL1，`fuzz_paktlz` 对解码路径做确定性变异。当前 PZL1 阶 0 表固定 256×u16，短输入向量体大于原文属格式开销，压缩率/速度定位待 M2-S4 基准实测。
 
-### E-M2-03 必选过滤器与帧头
+### E-M2-03 必选过滤器与帧头（2026-12-22 M2-S3 冻结并本地实现）
 
-- 必选 ID：`NONE=0x00`、`DELTA=0x01`（param=log2(stride) ∈ {0,1,2,3} → 1/2/4/8）、`SHUFFLE=0x02`（param=log2(width) ∈ {1,2,3,4} → 2/4/8/16）、`BCJ-X86=0x10`（param=0）、`BCJ-ARM64=0x11`（param=0）；`BCJ-RISCV=0x12` 可选、M2 不要求实现。
+- 必选 ID：`NONE=0x00`、`DELTA=0x01`（param=log2(stride) ∈ {0,1,2,3} → 1/2/4/8）、`SHUFFLE=0x02`（param=log2(width) ∈ {1,2,3,4} → 2/4/8/16）、`BCJ-X86=0x10`（param=0）、`BCJ-ARM64=0x11`（param=0）；`BCJ-RISCV=0x12` 可选、M2 不实现。
 - 过滤器链长度 ≤8；编码按帧头顺序应用，解码逆序还原；`NONE` 只允许作为无操作占位（若出现须在链中不改变语义），每项 `(id,param)` 校验非法组合拒绝。
 - M2-S3 须把每个过滤器的伪代码、参数语义与测试向量写入本文件（或独立附件）后再实现；未知/未实现且不在必选集的过滤器返回 `E_FRAME`。过滤器逆变换失败/长度不符不得 panic，按对应错误码拒绝。
+
+#### E-M2-03.0 公共约定（M2-S3 冻结）
+
+- 过滤器均为**长度保持**的原地双射：`len` 不变，任意字节序列（含空序列、尾部不足步长/字长）都必须可逆且不 panic；操作均在 256 模算术或 32 位模算术下进行，`u32` 小端读写。
+- 帧头字段顺序冻结为：`codec_id u8 ‖ frame_flags u8=0 ‖ filter_count u8 ‖ (filter_id u8, filter_param u8)×filter_count ‖ varint param_count ‖ varint codec_params[param_count] ‖ varint raw_len ‖ varint body_len`。`filter_count <= 8`；`filter_count` 与每项 `(id,param)` 在解析 `param_count` 之前校验，非法链立即 `E_FRAME`；不足 `3 + 2*filter_count` 字节（即过滤项截断）按 varint/头部截断语义 `E_TRUNCATED`。
+- `codec_params` 规则沿用 M2-S1：`STORE(0x00)`/`XZ(0x11)` 必须 `param_count=0`；`ZSTD(0x10)`/`PaktLZ(0x01)`/`PaktLZ-HC(0x02)` 接受 `param_count=0` 或单个值 0，`param_count>1` 或非零值分别 `E_FRAME`/`E_CODEC`（非零字典引用留 M2-S5）。`frame_flags != 0` 为 `E_FRAME`。
+- 编码管线：`raw -> apply(chain[0]) -> ... -> apply(chain[n-1]) -> codec_encode -> frame body`；解码：`codec_decode -> invert(chain[n-1]) -> ... -> invert(chain[0]) -> raw`。`raw_len` 是过滤器前后共同的长度（因长度保持）；解码输出或逆过滤前后长度不等于 `raw_len` 报 `E_RAW_LEN`。
+- 非法过滤器 ID（含未实现的 `0x12 BCJ-RISCV`、未定义 ID、实验 ID）或非法参数组合（`NONE.param != 0`、`DELTA.param > 3`、`SHUFFLE.param` 不在 `1..=4`、`BCJ-*.param != 0`）以及 `filter_count > 8` 均返回 `E_FRAME`。链中 `NONE(0,0)` 合法且为恒等变换；链为空等价无过滤器。
+
+#### E-M2-03.1 五个必选过滤器伪代码（M2-S3 冻结）
+
+1. **NONE (0x00)，param 必须为 0**：`apply/invert(data): return data`（恒等）。
+2. **DELTA (0x01)，param p∈{0,1,2,3}，stride = 1 << p**：
+   ```
+   apply(buf, stride):
+     for i = len(buf)-1 downto stride:
+       buf[i] = (buf[i] - buf[i-stride]) mod 256
+   invert(buf, stride):
+     for i = stride to len(buf)-1:
+       buf[i] = (buf[i] + buf[i-stride]) mod 256
+   ```
+   前 `stride` 字节不变；`len <= stride` 时不变；逆变换必须升序以保证 `buf[i-stride]` 已还原。
+3. **SHUFFLE (0x02)，param p∈{1,2,3,4}，width = 1 << p**：
+   ```
+   q = len(buf) / width; tail_start = q * width
+   apply(buf, width):   // q 行 × width 列按行读到 width 行 × q 列
+     for i in 0..q-1: for lane in 0..width-1:
+       new[lane*q + i] = old[i*width + lane]
+     buf[tail_start..len] 原样保留
+   invert(buf, width):  // width 行 × q 列转置回 q 行 × width 列
+     for i in 0..q-1: for lane in 0..width-1:
+       new[i*width + lane] = old[lane*q + i]
+     buf[tail_start..len] 原样保留
+   ```
+   实现可用原地循环置换（不要求额外整帧拷贝），结果必须与上式逐字节一致；`q=0` 或 `q=1` 时恒等。
+4. **BCJ-X86 (0x10)，param 必须为 0**：
+   - 仅识别 `0xE8`（CALL rel32）与 `0xE9`（JMP rel32）立即数；参数（opcode）字节本身不修改，处理字段后跳过 5 字节，因此正逆扫描位置完全一致，对任意输入是双射。
+   ```
+   i = 0
+   while i + 5 <= len(buf):
+     op = buf[i]
+     if op == 0xE8 || op == 0xE9:
+       v = u32_le(buf[i+1 .. i+5])
+       apply:  v = (v + (i + 5)) mod 2^32
+       invert: v = (v - (i + 5)) mod 2^32
+       buf[i+1 .. i+5] = u32_le(v)
+       i = i + 5
+     else:
+       i = i + 1
+   ```
+   末尾不足 5 字节原样保留；相对位移是相对下一条指令地址 `i+5`。
+5. **BCJ-ARM64 (0x11)，param 必须为 0**：
+   - 仅识别 4 字节字对齐的 `BL imm26`（`word & 0xFC000000 == 0x94000000`）与 `B imm26`（`word & 0xFC000000 == 0x14000000`）；改写低 26 位立即数（相对 word 偏移 → 绝对 word 索引），高 6 位 opcode 不变，按 4 字节步进扫描保证双射。
+   ```
+   for i = 0; i + 4 <= len(buf); i += 4:
+     w = u32_le(buf[i..i+4])
+     op = w & 0xFC000000
+     if op == 0x94000000 || op == 0x14000000:
+       imm = w & 0x03FFFFFF
+       idx = (i / 4) as u32
+       apply:  imm = (imm + idx) mod 2^26
+       invert: imm = (imm - idx) mod 2^26
+       buf[i..i+4] = u32_le(op | imm)
+   ```
+   `len % 4` 的尾部字节原样保留。
+
+#### E-M2-03.2 冻结示例向量（M2-S3 先行样本；完整 JSON 见 `vectors/v5`）
+
+| 用例 | 参数 | 输入 hex | 正向输出 hex |
+|---|---|---|---|
+| NONE | param=0 | `00010203` | `00010203` |
+| DELTA stride=1 | param=0 | `0103060a` | `01020304` |
+| DELTA stride=2 | param=1 | `01020507090b` | `010204050404` |
+| SHUFFLE width=2（含 1 B 尾巴） | param=1 | `0102030405` | `0103020405` |
+| SHUFFLE width=4（9 B） | param=2 | `0011223344556677aa` | `0044115522663377aa` |
+| BCJ-X86 CALL/JMP | param=0 | `e800000000e9fbffffff` | `e805000000e905000000` |
+| BCJ-X86 非 opcode 前缀 | param=0 | `90e801000000` | `90e807000000` |
+| BCJ-ARM64 NOP+BL | param=0 | `1f2003d504000094` | `1f2003d505000094` |
+
+- 链式帧样本（V5.01 基础）：`raw = 0102102030405060`，链 `[DELTA(param=1), SHUFFLE(param=2)]`：DELTA 中间值 `01020f1e20202020`，正向过滤后 `012002200f201e20`。STORE 帧头为 `00 00 02 01 01 02 02 00 08 08`，完整帧 `00000201010202000808012002200f201e20`（共 18 B）；逆序还原必须得到原 `raw`。
+- 负向表（帧头自身合法字节流、过滤器链非法 → `E_FRAME`）：`filter_count=9`；`NONE(0,1)`；`DELTA(1,4)`；`SHUFFLE(2,0)`；`SHUFFLE(2,5)`；`BCJ-X86(0x10,1)`；`BCJ-ARM64(0x11,1)`；未实现的 `BCJ-RISCV(0x12,0)`；未知 `(0x03,0)`/`(0x20,0)`/`(0xE0,0)`。截断过滤项（`filter_count=1` 但缺少 `param` 字节）→ `E_TRUNCATED`。
+- 向量集决定：M2-S1 已冻结 `vectors/v2`（3 条 PZL1 向量），M2-S3 不原地修改 v2；过滤器与帧头链新增 `vector_set = v5` → `vectors/v5/`（`V5.00` 过滤算法样本、`V5.01` 帧头链完整帧、`V5.02` 非法过滤器链负向），配 `tools/verify_vectors_v5.py` 独立 Python 校验（纯 Python 重实现五过滤器与帧头解析，不调用 Rust）。该调整遵循 D-M2-11“新增能力另立 vector_set”，原冻结 `vectors/v0`、`v1`、`v2`、`v4` 均不变。
+
+#### E-M2-03.3 落实记录（M2-S3 本地实现，不改变上述冻结定义）
+
+- 新增 workspace 成员 `crates/pakt-filters`（`#![forbid(unsafe_code)]`，仅依赖 path `pakt-spec`，无新增第三方 crate/Cargo.lock 外部版本变化）：对外提供 `apply`/`invert`（单个 `FilterSpec`）与 `apply_chain`/`invert_chain`（整链先校验、正向按帧头顺序、逆向按逆序）；`NONE`/`DELTA`/`SHUFFLE`/`BCJ-X86`/`BCJ-ARM64` 按 E-M2-03.1 伪代码实现。`SHUFFLE` 用原地循环置换 + `ceil(n/64)*8` B visited 位图（16 MiB 帧上限对应约 2 MiB），不额外做整帧拷贝，`q<=1` 或尾部字节原样保留。
+- 帧头与容器接线：`pakt-spec::frame` 新增 `FilterSpec`（含 `validate`）与 `FilterChain`（`new`/`empty`/`as_slice`/`validate`，长度 ≤8），`FrameHeader` 增加 `filters`；`encode_m1`/`decode_m1`/`validate_m1` 按冻结字段顺序编解码并严格校验（非法 ID/参数/超过 8 项/`frame_flags!=0`/`codec_params` 违规分别按 E-M2-03.0 映射；过滤项字节不足 `E_TRUNCATED`）。M0 `encode`/`decode` 仍拒绝任何非空过滤器链，原 `STORE("hello")` 字节 `000000000505` 不变。
+- `pakt-cli`：`M1PackOptions.filters` 默认空链；`archive::encode_m1_frame` 对数据帧先应用过滤链再编码 codec body，清单帧固定空链；`archive.rs` 与 `stream.rs` 的数据帧接入 `options.filters`（未带过滤器时归档逐字节不变）；`layout.rs` 的单帧/多帧解码在 codec 输出后调用 `invert_chain`；`pack` 新增可重复 `--filter`，语法 `none`、`delta:0-3`、`shuffle:1-4`、`bcj-x86`、`bcj-arm64`，最多 8 项，顺序即帧头顺序，非法参数返回 `E_ARG` 退出 2；`pack --help` 同步列出该选项。
+- 测试与负向：`pakt-filters` 7 个单测覆盖冻结样本、DELTA 4 档/长度/尾部、SHUFFLE 参考转置与往返、BCJ-X86/ARM64 任意尾部、链顺序与最大长度、非法 spec 不改缓冲；`pakt-spec::frame` 新增 3 个测试（+属性测试保持 4），`pakt-cli` 新增 `archive::tests::m1_builder_filter_chain_roundtrips_all_codecs_and_changes_frames`（Store/Zstd/Xz、多帧/单帧、链 `[DELTA:1,SHUFFLE:2,BCJ-X86,BCJ-ARM64]`）、`layout::tests::single_and_multi_frame_decoders_invert_filter_chains`（精确 V5.01 帧字节、混合砖、非法 `0x12` → `E_FRAME`）、`tests::cli_filter_chain_roundtrip_and_argument_errors`（三 codec pack/verify/extract 与非法参数/9 项链退出 2），并扩展流式 builder 与内存 builder 逐字节一致测试的带过滤断言。
+- 向量与独立校验：`vectors/v5/` 落盘 `v500_filter_algorithms.json`（V5.00，26 个算法用例）、`v501_frame_filter_chain.json`（V5.01，5 个完整帧链：DELTA1+SHUFFLE2、五过滤器全链、8 项链最大、空链、仅 NONE）、`v502_filter_negative_headers.json`（V5.02，19 个头部负向用例）及 `MANIFEST.txt`/`README.md`；Rust `pakt-vectors check vectors/v5` → `ALL 3 VECTORS OK`；`tools/verify_vectors_v5.py` 纯标准库独立重实现五过滤器与帧头解析 → `V5.00 26 algorithm cases`、`V5.01 5 frame chains`、`V5.02 19 negative headers`、`ALL 3 V5 VECTORS OK`。
+- fuzz 与 CI：新增 `crates/pakt-fuzz/src/bin/fuzz_filters.rs`（`fuzz-filters` bin），随机变异 `FrameHeader::decode_m1`、单过滤器 ID/参数与 0..10 项随机链的应用/逆变换往返；`--profile fuzz` 运行输出 `target=filters iterations=1000000 seed=0x50414b540000000d elapsed_ms=1160 max_len=2048 status=ok`，0 panic。`.github/workflows/ci.yml` 已扩展 Rust `check vectors/v5`、独立 Python `verify_vectors_v5.py vectors/v5` 与带 `--filter delta:1 --filter shuffle:2` 的 CLI smoke，`actionlint` 通过。
+- 边界：BCJ-X86 仅识别 `E8/E9` 并跳过 5 字节字段，BCJ-ARM64 仅识别字对齐 `BL/B`（不是 xz 完整 BCJ 实现的逐项移植）；`BCJ-RISCV 0x12` 仍为预留拒绝（`E_FRAME`）；过滤器阶段临时工作内存（SHUFFLE visited 位图 ≤2 MiB/16 MiB 帧；编码端过滤后缓冲）尚未单独计入 `max_decoder_mem_kib` 预检口径，留 M2 内存/基准收口时统一核对并记录；`vectors/v0`、`v1`、`v2`、`v4` 与 `docs/spec-pakt-1.md` 均未改动；本轮未推送，待用户明确要求后再推并由用户观察 CI。
 
 ### E-M2-04 帧级竞争编码与默认档
 

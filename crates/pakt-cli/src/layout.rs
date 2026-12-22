@@ -4,6 +4,7 @@
 use crate::codec::decode_frame_body;
 use crate::source::BrickSource;
 use pakt_crypto::brick::open_brick;
+use pakt_filters::invert_chain;
 use pakt_spec::brick::{BrickHeader, BRICK_FLAG_PARITY};
 use pakt_spec::consts::{
     BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, FORMAT_VERSION, MAX_BRICK_STORED, MAX_FRAME_RAW,
@@ -306,7 +307,9 @@ pub fn decode_single_frame_raw(opened: &[u8], sb: &Superblock) -> Result<Vec<u8>
     let body = opened
         .get(used..end)
         .ok_or_else(|| err(ErrorCode::RawLen, "frame body out of range"))?;
-    let decoded = decode_frame_body(frame.codec_id, frame.raw_len, body, sb.max_decoder_mem_kib)?;
+    let mut decoded =
+        decode_frame_body(frame.codec_id, frame.raw_len, body, sb.max_decoder_mem_kib)?;
+    invert_chain(&frame.filters, &mut decoded)?;
     if decoded.len() != raw_len {
         return Err(err(ErrorCode::RawLen, "decoded frame length mismatch"));
     }
@@ -394,12 +397,13 @@ pub fn parse_brick_frames(opened: &[u8], sb: &Superblock) -> Result<ParsedBrick,
         let body = opened
             .get(body_start..body_end)
             .ok_or_else(|| PaktError::new(ErrorCode::RawLen, "frame body out of range"))?;
-        let decoded = decode_frame_body(
+        let mut decoded = decode_frame_body(
             header.codec_id,
             header.raw_len,
             body,
             sb.max_decoder_mem_kib,
         )?;
+        invert_chain(&header.filters, &mut decoded)?;
         if decoded.len() != raw_len {
             return Err(PaktError::new(
                 ErrorCode::RawLen,
@@ -555,6 +559,7 @@ mod tests {
         TEST_MAX_FRAME_RAW, TEST_PAD_UNIT,
     };
     use pakt_spec::consts::{CODEC_ID_STORE, MAX_BRICK_STORED};
+    use pakt_spec::frame::{FilterChain, FilterSpec};
     use pakt_spec::superblock::{select_from_tail, SB_FLAG_FEC};
     use std::sync::Mutex;
 
@@ -898,6 +903,95 @@ mod tests {
         raw
     }
 
+    fn filtered_frame_plaintext(raw: &[u8], filters: FilterChain) -> Vec<u8> {
+        let mut filtered = raw.to_vec();
+        pakt_filters::apply_chain(&filters, &mut filtered).expect("apply chain");
+        let header = FrameHeader {
+            codec_id: 0x00,
+            filters,
+            raw_len: raw.len() as u64,
+            body_len: filtered.len() as u64,
+        };
+        let mut hdr = [0u8; 32];
+        let hdr_len = header.encode_m1(&mut hdr).expect("encode header");
+        let mut out = Vec::new();
+        out.extend_from_slice(&hdr[..hdr_len]);
+        out.extend_from_slice(&filtered);
+        let pad = TEST_PAD_UNIT as usize;
+        out.resize(out.len().div_ceil(pad) * pad, 0);
+        out
+    }
+
+    #[test]
+    fn single_and_multi_frame_decoders_invert_filter_chains() {
+        let fixture = build_m1_fixture(false).expect("fixture");
+        let sb = fixture.superblock;
+        let chain = FilterChain::new(&[
+            FilterSpec::new(0x01, 1).expect("delta"),
+            FilterSpec::new(0x02, 2).expect("shuffle"),
+        ])
+        .expect("chain");
+        let raw = [0x01u8, 0x02, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+        let plain = filtered_frame_plaintext(&raw, chain);
+        // Frozen V5.01 frame prefix: header 10 B + filtered body 8 B.
+        assert_eq!(
+            &plain[..18],
+            &[
+                0x00, 0x00, 0x02, 0x01, 0x01, 0x02, 0x02, 0x00, 0x08, 0x08, 0x01, 0x20, 0x02, 0x20,
+                0x0f, 0x20, 0x1e, 0x20
+            ]
+        );
+        assert_eq!(decode_single_frame_raw(&plain, &sb).unwrap(), raw);
+        let parsed = parse_brick_frames(&plain, &sb).expect("filtered single frame");
+        assert_eq!(parsed.logical, raw);
+        assert_eq!(
+            parsed.frames,
+            vec![FrameSpan {
+                raw_start: 0,
+                raw_len: raw.len() as u64
+            }]
+        );
+
+        // Filtered frame followed by an unfiltered frame in the same brick.
+        let mut mixed = Vec::new();
+        let first = filtered_frame_plaintext(b"abcdefgh", chain);
+        mixed.extend_from_slice(&first[..18]);
+        let mut second_hdr = [0u8; 16];
+        let second = FrameHeader::store(3);
+        let second_hdr_len = second.encode(&mut second_hdr).expect("m0 header");
+        mixed.extend_from_slice(&second_hdr[..second_hdr_len]);
+        mixed.extend_from_slice(b"xyz");
+        let pad = TEST_PAD_UNIT as usize;
+        mixed.resize(mixed.len().div_ceil(pad) * pad, 0);
+        let parsed = parse_brick_frames(&mixed, &sb).expect("mixed filtered brick");
+        assert_eq!(parsed.logical, b"abcdefghxyz");
+        assert_eq!(
+            parsed.frames,
+            vec![
+                FrameSpan {
+                    raw_start: 0,
+                    raw_len: 8
+                },
+                FrameSpan {
+                    raw_start: 8,
+                    raw_len: 3
+                }
+            ]
+        );
+
+        // Illegal filter id in the header is rejected as E_FRAME, not panicking.
+        let mut bad = plain.clone();
+        bad[3] = 0x12;
+        assert_eq!(
+            decode_single_frame_raw(&bad, &sb).unwrap_err().code,
+            ErrorCode::Frame
+        );
+        assert_eq!(
+            parse_brick_frames(&bad, &sb).unwrap_err().code,
+            ErrorCode::Frame
+        );
+    }
+
     #[test]
     fn multi_frame_parser_produces_logical_stream_and_spans() {
         let fixture = build_m1_fixture(false).expect("fixture");
@@ -1041,6 +1135,7 @@ mod tests {
             let body = encode_frame_body(codec, raw, sb.max_frame_raw).expect("encode body");
             let header = FrameHeader {
                 codec_id: codec.codec_id(),
+                filters: FilterChain::empty(),
                 raw_len: raw.len() as u64,
                 body_len: body.len() as u64,
             };
@@ -1065,6 +1160,7 @@ mod tests {
             let body = encode_frame_body(codec, raw, sb.max_frame_raw).unwrap();
             let bad_header = FrameHeader {
                 codec_id: codec.codec_id(),
+                filters: FilterChain::empty(),
                 raw_len: raw.len() as u64 + 1,
                 body_len: body.len() as u64,
             };
@@ -1130,6 +1226,7 @@ mod tests {
         for codec_id in [0x01u8, 0x02u8] {
             let header = FrameHeader {
                 codec_id,
+                filters: FilterChain::empty(),
                 raw_len: raw.len() as u64,
                 body_len: body.len() as u64,
             };

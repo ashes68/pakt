@@ -1,0 +1,10 @@
+[package]
+name = "pakt-filters"
+description = "PAKT-1 M2 mandatory pre-compression filters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pakt-spec = { path = "../pakt-spec" }

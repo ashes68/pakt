@@ -27,7 +27,7 @@ use pakt_spec::consts::{
 };
 use pakt_spec::directory::DirectoryEntry;
 use pakt_spec::error::{ErrorCode, PaktError};
-use pakt_spec::frame::FrameHeader;
+use pakt_spec::frame::{FilterChain, FrameHeader};
 use pakt_spec::keyslot::KeySlot;
 use pakt_spec::manifest::{decode_manifest, encode_manifest_min, Extent, FileEntry, Meta};
 use pakt_spec::name_policy::{validate_tree_paths, NAME_POLICY_PORTABLE};
@@ -604,6 +604,8 @@ pub struct M1PackOptions {
     pub max_decoder_mem_kib: u32,
     pub name_policy: u8,
     pub codec: M1Codec,
+    /// Pre-compression filter chain applied to data frames in header order.
+    pub filters: FilterChain,
 }
 
 impl Default for M1PackOptions {
@@ -614,6 +616,7 @@ impl Default for M1PackOptions {
             max_decoder_mem_kib: M1_MAX_DECODER_MEM_KIB,
             name_policy: NAME_POLICY_PORTABLE,
             codec: M1Codec::Store,
+            filters: FilterChain::empty(),
         }
     }
 }
@@ -631,13 +634,17 @@ pub(crate) fn encode_m1_frame(
     codec: M1Codec,
     raw: &[u8],
     max_frame_raw: u32,
+    filters: FilterChain,
 ) -> Result<Vec<u8>, PaktError> {
-    let body = encode_frame_body(codec, raw, max_frame_raw)?;
+    let mut filtered = raw.to_vec();
+    pakt_filters::apply_chain(&filters, &mut filtered)?;
+    let body = encode_frame_body(codec, &filtered, max_frame_raw)?;
     let raw_len = u64::try_from(raw.len()).map_err(|_| format_err("frame raw length overflow"))?;
     let body_len =
         u64::try_from(body.len()).map_err(|_| format_err("frame body length overflow"))?;
     let header = FrameHeader {
         codec_id: codec.codec_id(),
+        filters,
         raw_len,
         body_len,
     };
@@ -773,7 +780,8 @@ pub fn build_m1_archive_with_options(
         for chunk in entry.data.chunks(max_raw) {
             let chunk_len =
                 u64::try_from(chunk.len()).map_err(|_| format_err("chunk length overflow"))?;
-            let encoded_frame = encode_m1_frame(options.codec, chunk, options.max_frame_raw)?;
+            let encoded_frame =
+                encode_m1_frame(options.codec, chunk, options.max_frame_raw, options.filters)?;
             let frame_plain = encoded_frame.len();
 
             let candidate_raw = current_raw
@@ -862,7 +870,12 @@ pub fn build_m1_archive_with_options(
         brick_plaintexts.push(build_m1_brick_plaintext(frames, pad)?);
     }
     for chunk in &manifest_chunks {
-        let frame = encode_m1_frame(M1Codec::Store, chunk, options.max_frame_raw)?;
+        let frame = encode_m1_frame(
+            M1Codec::Store,
+            chunk,
+            options.max_frame_raw,
+            FilterChain::empty(),
+        )?;
         brick_plaintexts.push(build_m1_brick_plaintext(&[frame], pad)?);
     }
 
@@ -1309,6 +1322,7 @@ mod tests {
         v1_archive_bytes, v1_manifest_bytes, v1_merkle_root_hex, v1_sha256_hex,
     };
     use pakt_spec::crc32c::crc32c;
+    use pakt_spec::frame::FilterSpec;
     use sha2::{Digest, Sha256};
     use std::sync::Mutex;
 
@@ -1928,6 +1942,7 @@ mod tests {
             max_decoder_mem_kib: M1_MAX_DECODER_MEM_KIB,
             name_policy: NAME_POLICY_PORTABLE,
             codec: M1Codec::Store,
+            filters: FilterChain::empty(),
         }
     }
 
@@ -2211,6 +2226,58 @@ mod tests {
             let view = decode_manifest(&manifest).expect("decode manifest");
             assert_eq!(view.meta.tier_id, tier_id);
         }
+    }
+
+    #[test]
+    fn m1_builder_filter_chain_roundtrips_all_codecs_and_changes_frames() {
+        let pattern = b"2026-12-22 pakt filter line\n";
+        let payload: Vec<u8> = (0..3000usize)
+            .map(|i| pattern[i % pattern.len()].wrapping_add((i / pattern.len()) as u8))
+            .collect();
+        let entries = vec![m1_entry("data.log", 1, &payload, TS + 2)];
+        let input = m1_input(&entries, Secret::Plaintext);
+        let chain = FilterChain::new(&[
+            FilterSpec::new(0x01, 1).expect("delta"),
+            FilterSpec::new(0x02, 2).expect("shuffle"),
+            FilterSpec::new(0x10, 0).expect("x86"),
+            FilterSpec::new(0x11, 0).expect("arm64"),
+        ])
+        .expect("chain");
+        let unfiltered = build_m1_archive_with_options(&input, &m1_options(512))
+            .expect("unfiltered store archive");
+        for (codec, tier_id) in [(M1Codec::Store, 0u16), (M1Codec::Zstd, 1), (M1Codec::Xz, 2)] {
+            let options = M1PackOptions {
+                codec,
+                max_frame_raw: 512,
+                filters: chain,
+                ..m1_options(512)
+            };
+            let bytes =
+                build_m1_archive_with_options(&input, &options).expect("filtered archive build");
+            let verified = verify_and_open(&bytes, Secret::Plaintext, None).expect("verify");
+            assert_eq!(verified.entries[0].data, payload, "codec={codec:?}");
+            assert_eq!(verified.entries[0].size, payload.len() as u64);
+            let sb = select_from_tail(&bytes[bytes.len() - SUPERBLOCK_TAIL_LEN..])
+                .expect("select superblock")
+                .superblock;
+            let manifest =
+                crate::layout::read_manifest_bytes(&MemorySource::new(&bytes), &sb, &[0u8; 32])
+                    .expect("manifest");
+            let view = decode_manifest(&manifest).expect("decode manifest");
+            assert_eq!(view.meta.tier_id, tier_id);
+            if codec == M1Codec::Store {
+                assert_ne!(bytes, unfiltered, "filters must change stored frame bytes");
+            }
+        }
+        // Tiny max_frame_raw splits payload into multiple filtered frames.
+        let options = M1PackOptions {
+            max_frame_raw: 256,
+            filters: chain,
+            ..m1_options(256)
+        };
+        let bytes = build_m1_archive_with_options(&input, &options).expect("multi filtered");
+        let verified = verify_and_open(&bytes, Secret::Plaintext, None).expect("verify multi");
+        assert_eq!(verified.entries[0].data, payload);
     }
 
     #[test]

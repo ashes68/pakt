@@ -10,14 +10,19 @@ use crate::codec::M1Codec;
 use crate::error::CliError;
 use crate::fsutil::{now_ns, random_bytes, system_time_to_ns, write_new_atomic_stream};
 use crate::stream::{M1StreamEntry, M1StreamMeta, M1StreamingArchive};
+use pakt_spec::consts::{
+    FILTER_ID_BCJ_ARM64, FILTER_ID_BCJ_X86, FILTER_ID_DELTA, FILTER_ID_NONE, FILTER_ID_SHUFFLE,
+    MAX_FILTER_CHAIN,
+};
 use pakt_spec::error::{ErrorCode, PaktError};
+use pakt_spec::frame::{FilterChain, FilterSpec};
 use pakt_spec::name_policy::{normalize_component_nfc, NAME_POLICY_LOOSE, NAME_POLICY_PORTABLE};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--loose-names] [--codec <store|zstd|xz>] INPUT...\nnote: --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --codec defaults to store";
+const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--loose-names] [--codec <store|zstd|xz>] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] INPUT...\nnote: --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --codec defaults to store; --filter may repeat up to 8 in frame-header order";
 const MAX_ARCHIVE_PATH_LEN: usize = 4096;
 const MAX_WALK_DEPTH: usize = 256;
 const STREAM_READ_BUF: usize = 1024 * 1024;
@@ -39,6 +44,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut password: Option<String> = None;
     let mut password_file: Option<String> = None;
     let mut recipients: Vec<String> = Vec::new();
+    let mut filters: Vec<FilterSpec> = Vec::new();
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
@@ -99,6 +105,16 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::arg("missing value for --recipient"))?;
                 recipients.push(value.clone());
             }
+            "--filter" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --filter"))?;
+                if filters.len() >= MAX_FILTER_CHAIN {
+                    return Err(CliError::arg("at most 8 --filter options are allowed"));
+                }
+                filters.push(parse_filter_arg(value)?);
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::arg(format!("unknown option {other}")));
             }
@@ -150,6 +166,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     let options = M1PackOptions {
         name_policy,
         codec: codec.unwrap_or(M1Codec::Store),
+        filters: FilterChain::new(&filters).map_err(|_| CliError::arg("invalid --filter chain"))?,
         ..M1PackOptions::default()
     };
     let entry_count = entries.len();
@@ -200,6 +217,59 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         summary.archive_len
     );
     Ok(())
+}
+
+fn parse_filter_arg(value: &str) -> Result<FilterSpec, CliError> {
+    let spec = match value {
+        "none" => FilterSpec {
+            id: FILTER_ID_NONE,
+            param: 0,
+        },
+        "bcj-x86" => FilterSpec {
+            id: FILTER_ID_BCJ_X86,
+            param: 0,
+        },
+        "bcj-arm64" => FilterSpec {
+            id: FILTER_ID_BCJ_ARM64,
+            param: 0,
+        },
+        other => {
+            if let Some(raw) = other.strip_prefix("delta:") {
+                let param = raw.parse::<u8>().map_err(|_| {
+                    CliError::arg("invalid --filter delta parameter (expected 0..3)")
+                })?;
+                if param > 3 {
+                    return Err(CliError::arg(
+                        "invalid --filter delta parameter (expected 0..3)",
+                    ));
+                }
+                FilterSpec {
+                    id: FILTER_ID_DELTA,
+                    param,
+                }
+            } else if let Some(raw) = other.strip_prefix("shuffle:") {
+                let param = raw.parse::<u8>().map_err(|_| {
+                    CliError::arg("invalid --filter shuffle parameter (expected 1..4)")
+                })?;
+                if !(1..=4).contains(&param) {
+                    return Err(CliError::arg(
+                        "invalid --filter shuffle parameter (expected 1..4)",
+                    ));
+                }
+                FilterSpec {
+                    id: FILTER_ID_SHUFFLE,
+                    param,
+                }
+            } else {
+                return Err(CliError::arg(
+                    "invalid --filter (expected none, delta:0-3, shuffle:1-4, bcj-x86 or bcj-arm64)",
+                ));
+            }
+        }
+    };
+    spec.validate()
+        .map_err(|_| CliError::arg("invalid --filter"))?;
+    Ok(spec)
 }
 
 fn path_err(message: &'static str) -> CliError {

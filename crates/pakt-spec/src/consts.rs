@@ -50,6 +50,16 @@ pub const CODEC_ID_ZSTD_PASSTHRU: u8 = 0x10;
 pub const CODEC_ID_XZ_PASSTHRU: u8 = 0x11;
 pub const CODEC_ID_PAKTCM: u8 = 0x20;
 
+/// M2 filter IDs (D-M2-03).
+pub const FILTER_ID_NONE: u8 = 0x00;
+pub const FILTER_ID_DELTA: u8 = 0x01;
+pub const FILTER_ID_SHUFFLE: u8 = 0x02;
+pub const FILTER_ID_BCJ_X86: u8 = 0x10;
+pub const FILTER_ID_BCJ_ARM64: u8 = 0x11;
+/// Reserved optional filter ID; M2 does not implement it (`E_FRAME`).
+pub const FILTER_ID_BCJ_RISCV: u8 = 0x12;
+pub const MAX_FILTER_CHAIN: usize = 8;
+
 pub const ARGON2_M_KIB_MIN: u32 = 65_536;
 pub const ARGON2_M_KIB_MAX: u32 = 4_194_304;
 pub const ARGON2_T_MIN: u32 = 2;

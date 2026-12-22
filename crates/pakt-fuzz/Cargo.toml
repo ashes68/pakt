@@ -10,6 +10,7 @@ publish = false
 pakt-cli = { path = "../pakt-cli" }
 pakt-spec = { path = "../pakt-spec" }
 pakt-crypto = { path = "../pakt-crypto" }
+pakt-filters = { path = "../pakt-filters" }
 
 [[bin]]
 name = "fuzz-superblock"
@@ -46,3 +47,7 @@ path = "src/bin/fuzz_manifest_multibrick.rs"
 [[bin]]
 name = "fuzz-recipient"
 path = "src/bin/fuzz_recipient.rs"
+
+[[bin]]
+name = "fuzz-filters"
+path = "src/bin/fuzz_filters.rs"

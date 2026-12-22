@@ -1,14 +1,121 @@
 use crate::consts::{
     CODEC_ID_PAKTLZ, CODEC_ID_PAKTLZ_HC, CODEC_ID_STORE, CODEC_ID_XZ_PASSTHRU,
-    CODEC_ID_ZSTD_PASSTHRU, MAX_FRAME_RAW,
+    CODEC_ID_ZSTD_PASSTHRU, FILTER_ID_BCJ_ARM64, FILTER_ID_BCJ_X86, FILTER_ID_DELTA,
+    FILTER_ID_NONE, FILTER_ID_SHUFFLE, MAX_FILTER_CHAIN, MAX_FRAME_RAW,
 };
 use crate::error::{ErrorCode, PaktError};
 use crate::varint;
 
-/// M0 FrameHeader: STORE only, no filters, no codec params.
+/// One frame filter chain entry `(filter_id, filter_param)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterSpec {
+    pub id: u8,
+    pub param: u8,
+}
+
+impl FilterSpec {
+    pub fn new(id: u8, param: u8) -> Result<Self, PaktError> {
+        let spec = Self { id, param };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    pub const fn none() -> Self {
+        Self {
+            id: FILTER_ID_NONE,
+            param: 0,
+        }
+    }
+
+    /// Validate the M2 mandatory filter set and each filter's parameter range.
+    pub fn validate(&self) -> Result<(), PaktError> {
+        let ok = match self.id {
+            FILTER_ID_NONE => self.param == 0,
+            FILTER_ID_DELTA => self.param <= 3,
+            FILTER_ID_SHUFFLE => (1..=4).contains(&self.param),
+            FILTER_ID_BCJ_X86 | FILTER_ID_BCJ_ARM64 => self.param == 0,
+            _ => false,
+        };
+        if !ok {
+            return Err(PaktError::new(
+                ErrorCode::Frame,
+                "unsupported filter id or parameter",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Bounded frame filter chain (`len <= 8`), stored inline in `FrameHeader`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterChain {
+    count: u8,
+    items: [FilterSpec; MAX_FILTER_CHAIN],
+}
+
+impl FilterChain {
+    pub const fn empty() -> Self {
+        Self {
+            count: 0,
+            items: [FilterSpec::none(); MAX_FILTER_CHAIN],
+        }
+    }
+
+    pub fn new(specs: &[FilterSpec]) -> Result<Self, PaktError> {
+        if specs.len() > MAX_FILTER_CHAIN {
+            return Err(PaktError::new(
+                ErrorCode::Frame,
+                "filter chain exceeds 8 entries",
+            ));
+        }
+        let mut items = [FilterSpec::none(); MAX_FILTER_CHAIN];
+        for (slot, spec) in items.iter_mut().zip(specs.iter()) {
+            spec.validate()?;
+            *slot = *spec;
+        }
+        Ok(Self {
+            count: specs.len() as u8,
+            items,
+        })
+    }
+
+    pub fn as_slice(&self) -> &[FilterSpec] {
+        &self.items[..self.count as usize]
+    }
+
+    pub const fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn validate(&self) -> Result<(), PaktError> {
+        if self.count as usize > MAX_FILTER_CHAIN {
+            return Err(PaktError::new(
+                ErrorCode::Frame,
+                "filter chain exceeds 8 entries",
+            ));
+        }
+        for spec in self.as_slice() {
+            spec.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl Default for FilterChain {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// M0/M1/M2 FrameHeader. M0 requires STORE and an empty filter chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
     pub codec_id: u8,
+    pub filters: FilterChain,
     pub raw_len: u64,
     pub body_len: u64,
 }
@@ -17,6 +124,7 @@ impl FrameHeader {
     pub const fn store(raw_len: u64) -> Self {
         Self {
             codec_id: CODEC_ID_STORE,
+            filters: FilterChain::empty(),
             raw_len,
             body_len: raw_len,
         }
@@ -27,6 +135,12 @@ impl FrameHeader {
             return Err(PaktError::new(
                 ErrorCode::Codec,
                 "M0 FrameHeader only supports STORE",
+            ));
+        }
+        if !self.filters.is_empty() {
+            return Err(PaktError::new(
+                ErrorCode::Frame,
+                "filters are not supported in M0 FrameHeader",
             ));
         }
         if self.raw_len == 0 || self.raw_len > MAX_FRAME_RAW as u64 {
@@ -65,6 +179,7 @@ impl FrameHeader {
         if self.raw_len == 0 || self.raw_len > MAX_FRAME_RAW as u64 {
             return Err(PaktError::new(ErrorCode::Frame, "raw_len out of range"));
         }
+        self.filters.validate()?;
         match self.codec_id {
             CODEC_ID_STORE => {
                 if self.body_len != self.raw_len {
@@ -95,10 +210,15 @@ impl FrameHeader {
         Ok(())
     }
 
-    /// Encode an M1 frame header (empty codec params, flags and filters zero).
+    /// Encode an M1/M2 frame header (empty codec params, flags zero,
+    /// `self.filters` in header order).
     pub fn encode_m1(&self, out: &mut [u8]) -> Result<usize, PaktError> {
         self.validate_m1()?;
-        let needed = 4 + varint::encoded_len(self.raw_len) + varint::encoded_len(self.body_len);
+        let filter_bytes = 2 * self.filters.len();
+        let needed = 4
+            + filter_bytes
+            + varint::encoded_len(self.raw_len)
+            + varint::encoded_len(self.body_len);
         if out.len() < needed {
             return Err(PaktError::new(
                 ErrorCode::Arg,
@@ -107,20 +227,27 @@ impl FrameHeader {
         }
         out[0] = self.codec_id;
         out[1] = 0; // frame_flags
-        out[2] = 0; // filter_count
-        out[3] = 0; // param_count varint
-        let mut pos = 4;
+        out[2] = self.filters.len() as u8;
+        let mut pos = 3;
+        for spec in self.filters.as_slice() {
+            out[pos] = spec.id;
+            out[pos + 1] = spec.param;
+            pos += 2;
+        }
+        out[pos] = 0; // param_count varint
+        pos += 1;
         pos += varint::encode(self.raw_len, &mut out[pos..])?;
         pos += varint::encode(self.body_len, &mut out[pos..])?;
         Ok(pos)
     }
 
-    /// M1 frame header decode with a superblock-scoped `max_frame_raw` limit.
+    /// M1/M2 frame header decode with a superblock-scoped `max_frame_raw` limit.
     ///
-    /// Supports STORE (`0x00`), ZSTD-PASSTHRU (`0x10`) and XZ-PASSTHRU
-    /// (`0x11`). `filter_count` and `frame_flags` must be zero (M2 filters
-    /// not enabled). Codec params: STORE/XZ must be empty; ZSTD accepts
-    /// empty or one zero param (`Dictionary_ID=0`), other values are rejected.
+    /// Supports STORE (`0x00`), PaktLZ (`0x01`), PaktLZ-HC (`0x02`),
+    /// ZSTD-PASSTHRU (`0x10`) and XZ-PASSTHRU (`0x11`). `frame_flags` must be
+    /// zero; `filter_count <= 8` and every filter `(id,param)` must be in the
+    /// M2 mandatory set. Codec params: STORE/XZ must be empty; ZSTD/PaktLZ
+    /// accepts empty or one zero param, other values are rejected.
     pub fn decode_m1(input: &[u8], max_frame_raw: u64) -> Result<(Self, usize), PaktError> {
         if input.len() < 4 {
             return Err(PaktError::new(
@@ -146,14 +273,29 @@ impl FrameHeader {
             return Err(PaktError::new(ErrorCode::Frame, "frame_flags must be zero"));
         }
         let filter_count = input[2];
-        if filter_count != 0 {
+        if filter_count as usize > MAX_FILTER_CHAIN {
             return Err(PaktError::new(
                 ErrorCode::Frame,
-                "filter_count must be zero in M1",
+                "filter chain exceeds 8 entries",
             ));
         }
-        let (param_count, param_used) = varint::decode(&input[3..])?;
-        let mut pos = 3 + param_used;
+        let filters_end = 3 + 2 * filter_count as usize;
+        if input.len() < filters_end {
+            return Err(PaktError::new(
+                ErrorCode::Truncated,
+                "frame filter chain truncated",
+            ));
+        }
+        let mut specs = [FilterSpec::none(); MAX_FILTER_CHAIN];
+        for (i, slot) in specs.iter_mut().take(filter_count as usize).enumerate() {
+            let id = input[3 + 2 * i];
+            let param = input[4 + 2 * i];
+            *slot = FilterSpec::new(id, param)?;
+        }
+        let filters = FilterChain::new(&specs[..filter_count as usize])?;
+        let mut pos = filters_end;
+        let (param_count, param_used) = varint::decode(&input[pos..])?;
+        pos += param_used;
         match codec_id {
             CODEC_ID_STORE | CODEC_ID_XZ_PASSTHRU => {
                 if param_count != 0 {
@@ -193,6 +335,7 @@ impl FrameHeader {
         }
         let header = Self {
             codec_id,
+            filters,
             raw_len,
             body_len,
         };
@@ -236,6 +379,7 @@ impl FrameHeader {
         pos += body_used;
         let header = Self {
             codec_id,
+            filters: FilterChain::empty(),
             raw_len,
             body_len,
         };
@@ -376,6 +520,7 @@ mod tests {
             zstd,
             FrameHeader {
                 codec_id: 0x10,
+                filters: FilterChain::empty(),
                 raw_len: 5,
                 body_len: 9
             }
@@ -445,6 +590,7 @@ mod tests {
         }
         let header = FrameHeader {
             codec_id: 0x01,
+            filters: FilterChain::empty(),
             raw_len: 5,
             body_len: 9,
         };
@@ -454,6 +600,7 @@ mod tests {
         // Encode uses empty params and body_len distinct from raw_len for codecs.
         let header = FrameHeader {
             codec_id: 0x10,
+            filters: FilterChain::empty(),
             raw_len: 5,
             body_len: 9,
         };
@@ -463,6 +610,114 @@ mod tests {
         let (decoded, used) = FrameHeader::decode_m1(&buf[..len], 8).expect("decode");
         assert_eq!(decoded, header);
         assert_eq!(used, len);
+    }
+
+    #[test]
+    fn m1_frame_header_filter_chain_roundtrip() {
+        let chain = FilterChain::new(&[
+            FilterSpec::new(0x01, 1).expect("delta"),
+            FilterSpec::new(0x02, 2).expect("shuffle"),
+        ])
+        .expect("chain");
+        let header = FrameHeader {
+            codec_id: 0x00,
+            filters: chain,
+            raw_len: 8,
+            body_len: 8,
+        };
+        let mut buf = [0u8; 16];
+        let len = header.encode_m1(&mut buf).expect("encode filtered header");
+        assert_eq!(
+            &buf[..len],
+            &[0x00, 0x00, 0x02, 0x01, 0x01, 0x02, 0x02, 0x00, 0x08, 0x08]
+        );
+        let (decoded, used) = FrameHeader::decode_m1(&buf[..len], 8).expect("decode");
+        assert_eq!(decoded, header);
+        assert_eq!(used, len);
+        assert_eq!(decoded.filters.len(), 2);
+        assert_eq!(
+            decoded.filters.as_slice()[0],
+            FilterSpec { id: 0x01, param: 1 }
+        );
+        assert_eq!(
+            decoded.filters.as_slice()[1],
+            FilterSpec { id: 0x02, param: 2 }
+        );
+    }
+
+    #[test]
+    fn m1_frame_header_filter_chain_max_eight() {
+        let eight = [FilterSpec::none(); 8];
+        let chain = FilterChain::new(&eight).expect("8 entries");
+        let header = FrameHeader {
+            codec_id: 0x00,
+            filters: chain,
+            raw_len: 1,
+            body_len: 1,
+        };
+        let mut buf = [0u8; 32];
+        let len = header.encode_m1(&mut buf).expect("encode");
+        assert_eq!(buf[2], 8);
+        assert_eq!(len, 3 + 16 + 3);
+        let (decoded, used) = FrameHeader::decode_m1(&buf[..len], 1).expect("decode");
+        assert_eq!(decoded, header);
+        assert_eq!(used, len);
+        assert!(FilterChain::new(&[FilterSpec::none(); 9]).is_err());
+    }
+
+    #[test]
+    fn m1_frame_header_rejects_illegal_filter_chains_and_truncation() {
+        // Count > 8 is rejected before reading any filter entry.
+        assert_eq!(
+            FrameHeader::decode_m1(&[0, 0, 9, 0, 1, 1], 8)
+                .unwrap_err()
+                .code,
+            ErrorCode::Frame
+        );
+        let illegal_pairs: &[(u8, u8)] = &[
+            (0x00, 1),
+            (0x01, 4),
+            (0x02, 0),
+            (0x02, 5),
+            (0x10, 1),
+            (0x11, 1),
+            (0x12, 0),
+            (0x03, 0),
+            (0x20, 0),
+            (0xe0, 0),
+        ];
+        for &(id, param) in illegal_pairs {
+            let raw = [0u8, 0, 1, id, param, 0, 1, 1];
+            assert_eq!(
+                FrameHeader::decode_m1(&raw, 8).unwrap_err().code,
+                ErrorCode::Frame,
+                "pair ({id:#x},{param})"
+            );
+        }
+        // Truncated filter entries -> E_TRUNCATED (count=1 needs 5 bytes).
+        assert_eq!(
+            FrameHeader::decode_m1(&[0, 0, 1, 0], 8).unwrap_err().code,
+            ErrorCode::Truncated
+        );
+        assert_eq!(
+            FrameHeader::decode_m1(&[0, 0, 2, 1, 1, 2], 8)
+                .unwrap_err()
+                .code,
+            ErrorCode::Truncated
+        );
+        // M0 encode rejects a non-empty filter chain without touching output.
+        let filtered = FrameHeader {
+            codec_id: 0x00,
+            filters: FilterChain::new(&[FilterSpec::none()]).expect("chain"),
+            raw_len: 5,
+            body_len: 5,
+        };
+        let mut buf = [0xAAu8; 16];
+        assert_eq!(
+            filtered.encode(&mut buf).unwrap_err().code,
+            ErrorCode::Frame
+        );
+        assert_eq!(&buf[..4], &[0xAA; 4]);
     }
 
     #[test]

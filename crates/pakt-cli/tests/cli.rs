@@ -994,6 +994,161 @@ fn cli_codec_store_zstd_xz_roundtrip_and_argument_errors() {
     assert_no_temp_files(dir.path());
 }
 
+#[test]
+fn cli_filter_chain_roundtrip_and_argument_errors() {
+    let dir = TestDir::new("filters");
+    let input_dir = dir.path().join("tree");
+    fs::create_dir_all(&input_dir).unwrap();
+    let pattern = b"2026-12-22 pakt cli filter line\n";
+    let payload: Vec<u8> = (0..5000usize)
+        .map(|i| pattern[i % pattern.len()].wrapping_add((i / pattern.len()) as u8))
+        .collect();
+    fs::write(input_dir.join("data.log"), &payload).unwrap();
+    fs::write(input_dir.join("empty.bin"), b"").unwrap();
+
+    for codec in ["store", "zstd", "xz"] {
+        let archive = dir.path().join(format!("filtered-{codec}.pakt"));
+        let archive_s = archive.to_str().unwrap();
+        let out = run(
+            &[
+                "pack",
+                "-o",
+                archive_s,
+                "--plaintext",
+                "--codec",
+                codec,
+                "--filter",
+                "delta:1",
+                "--filter",
+                "shuffle:2",
+                "--filter",
+                "bcj-x86",
+                "--filter",
+                "bcj-arm64",
+                input_dir.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "codec={codec} stderr={}",
+            stderr(&out)
+        );
+        let out = run(&["verify", archive_s, "--plaintext"], &[]);
+        assert!(
+            out.status.success(),
+            "codec={codec} stderr={}",
+            stderr(&out)
+        );
+        let out_dir = dir.path().join(format!("filtered-out-{codec}"));
+        let out = run(
+            &[
+                "extract",
+                archive_s,
+                "-C",
+                out_dir.to_str().unwrap(),
+                "--plaintext",
+            ],
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "codec={codec} stderr={}",
+            stderr(&out)
+        );
+        assert_eq!(
+            fs::read(out_dir.join("tree").join("data.log")).unwrap(),
+            payload
+        );
+        assert_eq!(
+            fs::read(out_dir.join("tree").join("empty.bin")).unwrap(),
+            b""
+        );
+        assert_no_temp_files(&out_dir);
+    }
+
+    let help = run(&["pack", "--help"], &[]);
+    assert!(help.status.success());
+    assert!(stdout(&help).contains("--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64>"));
+
+    let bad_archive = dir.path().join("filter-bad.pakt");
+    let bad_s = bad_archive.to_str().unwrap();
+    let input_s = input_dir.join("data.log");
+    let input_s = input_s.to_str().unwrap();
+    for args in [
+        vec![
+            "pack",
+            "-o",
+            bad_s,
+            "--plaintext",
+            "--filter",
+            "nope",
+            input_s,
+        ],
+        vec![
+            "pack",
+            "-o",
+            bad_s,
+            "--plaintext",
+            "--filter",
+            "delta:4",
+            input_s,
+        ],
+        vec![
+            "pack",
+            "-o",
+            bad_s,
+            "--plaintext",
+            "--filter",
+            "shuffle:0",
+            input_s,
+        ],
+        vec![
+            "pack",
+            "-o",
+            bad_s,
+            "--plaintext",
+            "--filter",
+            "bcj-riscv",
+            input_s,
+        ],
+        vec![
+            "pack",
+            "-o",
+            bad_s,
+            "--plaintext",
+            "--filter",
+            "delta:1",
+            "--filter",
+            "shuffle:5",
+            input_s,
+        ],
+        vec!["pack", "-o", bad_s, "--plaintext", input_s, "--filter"],
+    ] {
+        let out = run(&args, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?} stderr={}",
+            stderr(&out)
+        );
+        assert!(stderr(&out).contains("E_ARG"), "{}", stderr(&out));
+        assert!(!bad_archive.exists());
+    }
+
+    let mut nine_filters = vec!["pack", "-o", bad_s, "--plaintext"];
+    for _ in 0..9 {
+        nine_filters.push("--filter");
+        nine_filters.push("none");
+    }
+    nine_filters.push(input_s);
+    let out = run(&nine_filters, &[]);
+    assert_eq!(out.status.code(), Some(2), "stderr={}", stderr(&out));
+    assert!(stderr(&out).contains("E_ARG"), "{}", stderr(&out));
+    assert!(!bad_archive.exists());
+    assert_no_temp_files(dir.path());
+}
+
 #[cfg(unix)]
 #[test]
 fn cli_unix_rejects_nonportable_names_under_both_policies_and_symlinks() {

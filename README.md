@@ -4,7 +4,7 @@
 
 Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：目标是把压缩、认证加密、收件人加密、签名、可验证完整性与自愈条带放进同一个离线容器，后缀 `.pakt`。
 
-**当前状态：M0 完成；M1 已关闭（`33102e3` 已推送，2026-12-22 用户确认 GitHub Actions 双平台 + supply-chain 全绿，未记录 run ID）；M2-S0 范围冻结、M2-S1 PaktLZ PZL1 解码与 `vectors/v2`、M2-S2 `pakt keygen`/收件人槽与 `vectors/v4` 均已本地完成（全门禁通过，待推送 CI 闭合）**——M1 交付多文件/目录、多砖清单、单砖多帧、O(1) 位置读、完整路径安全、zstd/XZ 透传、只读世代链与流式大归档；M1 签核见 `docs/M1签核记录-v1.md`，M2 范围见 `docs/M2范围冻结-v1.md` 与 `docs/Pakt-M2-勘误-v0.2.md`。下一步：本地按 M2 计划进入 M2-S3（五个必选过滤器 + 帧头链/向量/负向/fuzz）；推送待用户确认后再做。
+**当前状态：M0 完成；M1 已关闭（`33102e3` 已推送，2026-12-22 用户确认 GitHub Actions 双平台 + supply-chain 全绿，未记录 run ID）；M2-S0 范围冻结、M2-S1 PaktLZ PZL1 解码与 `vectors/v2`、M2-S2 `pakt keygen`/收件人槽与 `vectors/v4`、M2-S3 五个必选过滤器与帧头过滤链/`vectors/v5` 均已本地完成（全门禁通过，待推送 CI 闭合）**——M1 交付多文件/目录、多砖清单、单砖多帧、O(1) 位置读、完整路径安全、zstd/XZ 透传、只读世代链与流式大归档；M1 签核见 `docs/M1签核记录-v1.md`，M2 范围见 `docs/M2范围冻结-v1.md` 与 `docs/Pakt-M2-勘误-v0.2.md`。下一步：本地按 M2 计划进入 M2-S4（PaktLZ 0x01 基础编码器 + FAST 档 + `m2-codec-v1` 固定语料基准门禁 G1，0x02 HC 可选）；推送待用户确认后再做。
 
 ## M0 已实现
 
@@ -30,7 +30,8 @@ Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：
 - **M2-S0（完成，本地提交；待推送）**：落盘 `docs/M2范围冻结-v1.md`（D-M2-01..12、M2-A1..A11、M2-S0..S8、基准契约、非目标、风险与交付物）与 `docs/Pakt-M2-勘误-v0.2.md`（M2 实施边界 E-M2-01..10；PaktLZ 位流逐字节规范明确待 M2-S1 冻结，冻结前不写实现/不产 v2 向量）；同步关闭 M1 CI 记录、README/CHANGELOG/开发进度；基线门禁与 v0/v1 向量/独立 Python 复跑通过，无代码与冻结字节变更。
 - **M2-S1（本地完成，全门禁通过；待推送 CI 闭合）**：先在 `docs/Pakt-M2-勘误-v0.2.md` E-M2-02 冻结 PZL1 位流逐字节规范（`PZL1` 流头/块、阶 0/1 概率表与归一化、4 lane rANS、长度/距离符号、LSB-first extra、窗口/历史/预算与错误码映射）；`pakt-cli/src/paktlz.rs` 实现 0x01/0x02 共用解码器与参考 fixture 编码器（仅向量/测试用，不是 FAST 压缩器），`codec.rs`/`layout.rs`/`pakt-spec::frame` 接入 PaktLZ 帧头与解码分派（M2-S1 仅空参数/单零参数，无字典，非零 `dict_ref` 留 M2-S5）；`vectors/v2/` 落盘 V2.00 字面量阶 0、V2.01 匹配/rep/extra、V2.02 阶 1+多块（codec 0x02）共 3 条向量，`tools/verify_vectors_v2.py` 独立重解析通过；新增 `pakt-fuzz` `fuzz-paktlz` 入口，确定性变异 `10^6` 次 0 panic（`iterations=1000000 elapsed_ms=5889 max_len=8192 status=ok`）；CI 向量与独立 Python 步骤扩展至 v0+v1+v2；负向单测覆盖 PZL1 头/尾/截断/零块/表/model/extra/缺 order1 context 行/超窗/extra 非零 padding/保留距离符号/未初始化 rep/预算/raw_len；当前 workspace **172 个 Rust 测试**通过。
 - **M2-S2（本地完成，全门禁通过；待推送 CI 闭合）**：新增 `pakt keygen --secret-out FILE [--public-out FILE]` 产出 2448 B `PAKTKEY1` 私钥（X25519+ML-KEM-768 完整展开私钥；`create_new` 不覆盖、拒符号链接，POSIX 0600）与 1957 字符标准 bech32 小写 `pakt1…` 公钥（1216 B = X25519 pk 32 B ‖ ML-KEM-768 ek 1184 B）；`pack --recipient` 可重复并生成多个 `slot_kind=4` 槽（`wrap_id=3`、payload 1168 B），`verify|list|extract --identity FILE` 顺序尝试解封，错误私钥/篡改槽统一 `E_UNLOCK_FAILED`、坏 bech32/低阶 X25519 公钥 `E_ARG`；`PAKTKEY1` 结构错误按 magic/version/format 映射。依赖精确 pin `ml-kem=0.3.8`、`x25519-dalek=3.0.0`、`bech32=0.9.1`、`getrandom=0.2.17`，workspace `rust-version=1.89`。新增 `vectors/v4/` 2 条向量（V4.00 身份/bech32 负向、V4.01 kind4 槽确定封装/错误身份/篡改/低阶公钥负向）、独立 `tools/verify_vectors_v4.py` 与 `fuzz-recipient`（`10^6` 次 0 panic）；当前 workspace **180 个 Rust 测试**通过。
-- 下一步：本地按 M2 计划进入 M2-S3（五个必选过滤器 + 帧头参数/链 + 向量/独立校验 + 负向/fuzz）；推送 M2-S0/S1/S2 待用户确认后由用户观察 CI。
+- **M2-S3（本地完成，全门禁通过；待推送 CI 闭合）**：先在 `docs/Pakt-M2-勘误-v0.2.md` E-M2-03 冻结必选过滤器（NONE/DELTA/SHUFFLE/BCJ-X86/BCJ-ARM64）伪代码、帧头过滤链顺序/错误映射、负向表与 `vector_set=v5` 决定；新增 `crates/pakt-filters`（`#![forbid(unsafe_code)]`，仅依赖 `pakt-spec`，无新增第三方依赖），`apply/invert/apply_chain/invert_chain` 全部长度保持且不 panic；`pakt-spec::frame` 新增 `FilterSpec`/`FilterChain` 与 `FrameHeader.filters`，`encode_m1/decode_m1` 按冻结字段顺序编解码并校验（非法 ID/参数/链长 >8/`frame_flags` → `E_FRAME`，过滤项截断 → `E_TRUNCATED`），M0 帧字节不变；`pack --filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64>` 可重复 ≤8，数据帧先过滤再编码、清单帧固定空链，解码逆序还原。新增 `vectors/v5/` 3 条向量（V5.00 过滤算法 26 例、V5.01 帧头链 5 例、V5.02 头部负向 19 例）、独立 `tools/verify_vectors_v5.py` 与 `fuzz-filters`（`10^6` 次 0 panic）；`v0/v1/v2/v4` 原样不变；当前 workspace **195 个 Rust 测试**通过。边界：BCJ 为精简实现（X86 仅 E8/E9、ARM64 仅字对齐 BL/B），`BCJ-RISCV 0x12` 预留拒绝，过滤器临时工作内存尚未并入 `max_decoder_mem_kib` 预检口径。
+- 下一步：本地按 M2 计划进入 M2-S4（PaktLZ 0x01 基础编码器 + FAST 档 + `m2-codec-v1` 固定语料门禁 G1）；推送 M2-S0..S3 待用户确认后由用户观察 CI。
 
 ## 快速使用
 
@@ -38,9 +39,11 @@ Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：
 $env:PATH = "$env:USERPROFILE\.cargo\bin;" + $env:PATH
 cargo build --release --locked -p pakt-cli
 
-# 明文归档（--codec 可选 store|zstd|xz，默认 store）
+# 明文归档（--codec 可选 store|zstd|xz，默认 store；--filter 可重复 ≤8，顺序即帧头顺序）
 target\release\pakt.exe pack -o hello.pakt --plaintext hello.txt
 target\release\pakt.exe pack -o hello-zstd.pakt --plaintext --codec zstd hello.txt
+target\release\pakt.exe pack -o hello-filtered.pakt --plaintext --codec zstd --filter delta:1 --filter shuffle:2 hello.txt
+# 过滤器语法：none、delta:0-3、shuffle:1-4、bcj-x86、bcj-arm64；解码自动逆序还原
 # 宽松名称档（name_policy=0；不承诺跨平台，Windows 默认拒绝解压有碰撞归档）
 target\release\pakt.exe pack -o loose.pakt --plaintext --loose-names hello.txt
 target\release\pakt.exe inspect hello.pakt --all-fields
@@ -76,6 +79,7 @@ cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vec
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v1
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v2
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v4
+cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v5
 cargo build --release --locked -p pakt-cli
 # 独立 Python 复现（干净 venv）
 py -m venv .venv-verify; .venv-verify\Scripts\python.exe -m pip install -r tools\requirements.txt
@@ -83,6 +87,7 @@ py -m venv .venv-verify; .venv-verify\Scripts\python.exe -m pip install -r tools
 .venv-verify\Scripts\python.exe tools\verify_vectors_v1.py
 .venv-verify\Scripts\python.exe tools\verify_vectors_v2.py vectors\v2
 .venv-verify\Scripts\python.exe tools\verify_vectors_v4.py vectors\v4
+.venv-verify\Scripts\python.exe tools\verify_vectors_v5.py vectors\v5
 # 供应链
 cargo-deny check
 cargo-audit audit --deny warnings
@@ -95,13 +100,14 @@ cargo-audit audit --deny warnings
 
 - `crates/pakt-spec/`：PAKT-1 字节规范层（`#![no_std]` + `alloc`；路径折叠依赖 `caseless`/`unicode-normalization`）
 - `crates/pakt-crypto/`：密码原语与协议层封装
+- `crates/pakt-filters/`：M2 必选过滤器与链（长度保持原地变换 + 逆变换）
 - `crates/pakt-conformance/`：黄金向量生成/校验（`pakt-vectors`）
 - `crates/pakt-cli/`：命令行 `pakt`
 - `crates/pakt-fuzz/`：确定性 fuzz 驱动（M0 证据）
 - `vectors/v0/`：冻结向量与 `MANIFEST.txt`
 - `vectors/v1/`：M1 起步向量（V1.00 多砖清单归档）与 `MANIFEST.txt`
-- `vectors/v2/`：PaktLZ PZL1 向量（V2.00–V2.02）；`vectors/v3/`：M2 规划 DICTS/SOLID（待开始）；`vectors/v4/`：T32 收件人路径向量（V4.00 `PAKTKEY1`/bech32、V4.01 kind4 槽）与 `MANIFEST.txt`
-- `tools/`：独立 Python 复现（v0 `verify_vectors.py`、v1 `verify_vectors_v1.py`、v2 `verify_vectors_v2.py`、v4 `verify_vectors_v4.py`）、篡改审计、基准、fuzz 种子生成、M1 解码工作集探针
+- `vectors/v2/`：PaktLZ PZL1 向量（V2.00–V2.02）；`vectors/v3/`：M2 规划 DICTS/SOLID（待开始）；`vectors/v4/`：T32 收件人路径向量（V4.00 `PAKTKEY1`/bech32、V4.01 kind4 槽）；`vectors/v5/`：M2-S3 过滤器与帧头链向量（V5.00–V5.02），各含 `MANIFEST.txt`
+- `tools/`：独立 Python 复现（v0 `verify_vectors.py`、v1 `verify_vectors_v1.py`、v2 `verify_vectors_v2.py`、v4 `verify_vectors_v4.py`、v5 `verify_vectors_v5.py`）、篡改审计、基准、fuzz 种子生成、M1 解码工作集探针
 - `docs/spec-pakt-1.md`：**M0 冻结规范草案（PAKT-1）**
 - `docs/M0签核记录-v1.md` / `docs/M1交接清单-v1.md` / `docs/M1签核记录-v1.md` / `docs/M2交接清单-v1.md`：阶段签核与交接
 - `docs/M1范围冻结-v1.md` / `docs/Pakt-M1-勘误-v0.1.md` / `docs/M2范围冻结-v1.md` / `docs/Pakt-M2-勘误-v0.2.md` / `docs/backlog.md`：M1/M2 范围与验收表、字节级口径、暂缓项

@@ -440,6 +440,7 @@ dependencies = [
  "getrandom",
  "lzma-rust2",
  "pakt-crypto",
+ "pakt-filters",
  "pakt-spec",
  "sha2 0.10.9",
  "structured-zstd",
@@ -452,6 +453,7 @@ version = "0.0.0"
 dependencies = [
  "pakt-cli",
  "pakt-crypto",
+ "pakt-filters",
  "pakt-spec",
  "sha2 0.10.9",
 ]
@@ -475,11 +477,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pakt-filters"
+version = "0.0.0"
+dependencies = [
+ "pakt-spec",
+]
+
+[[package]]
 name = "pakt-fuzz"
 version = "0.0.0"
 dependencies = [
  "pakt-cli",
  "pakt-crypto",
+ "pakt-filters",
  "pakt-spec",
 ]
 

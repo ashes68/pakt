@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/pakt-spec",
     "crates/pakt-crypto",
+    "crates/pakt-filters",
     "crates/pakt-conformance",
     "crates/pakt-cli",
     "crates/pakt-fuzz",

@@ -27,6 +27,7 @@ use pakt_spec::consts::{
 };
 use pakt_spec::directory::DirectoryEntry;
 use pakt_spec::error::{ErrorCode, PaktError};
+use pakt_spec::frame::FilterChain;
 use pakt_spec::manifest::{decode_manifest, encode_manifest_min, Extent, FileEntry, Meta};
 use pakt_spec::name_policy::{validate_tree_paths, NAME_POLICY_PORTABLE};
 use pakt_spec::superblock::{
@@ -315,7 +316,12 @@ impl<W: Write> M1StreamingArchive<W> {
         if chunk_len == 0 || chunk_len > self.max_raw_u64 {
             return Err(format_err("frame raw length out of range").into());
         }
-        let encoded_frame = encode_m1_frame(self.options.codec, raw, self.options.max_frame_raw)?;
+        let encoded_frame = encode_m1_frame(
+            self.options.codec,
+            raw,
+            self.options.max_frame_raw,
+            self.options.filters,
+        )?;
         let frame_plain = encoded_frame.len();
         let candidate_raw = self
             .current_raw
@@ -463,7 +469,12 @@ impl<W: Write> M1StreamingArchive<W> {
         let manifest_brick = data_bricks;
         let mut manifest_brick_count = 0u32;
         for chunk in manifest.chunks(self.max_raw) {
-            let frame = encode_m1_frame(M1Codec::Store, chunk, self.options.max_frame_raw)?;
+            let frame = encode_m1_frame(
+                M1Codec::Store,
+                chunk,
+                self.options.max_frame_raw,
+                FilterChain::empty(),
+            )?;
             self.emit_brick(vec![frame])?;
             manifest_brick_count = manifest_brick_count
                 .checked_add(1)
@@ -1199,6 +1210,7 @@ mod tests {
         M1_MAX_DECODER_MEM_KIB, M1_MAX_FRAME_RAW, M1_PAD_UNIT,
     };
     use crate::source::MemorySource;
+    use pakt_spec::frame::FilterSpec;
     use std::sync::Mutex;
 
     const TS: i64 = 1_700_000_000_000_000_000;
@@ -1313,6 +1325,35 @@ mod tests {
             Secret::Plaintext,
         );
         assert_eq!(streamed, in_memory);
+
+        let filtered_options = M1PackOptions {
+            filters: FilterChain::new(&[
+                FilterSpec::new(0x01, 1).expect("delta"),
+                FilterSpec::new(0x02, 2).expect("shuffle"),
+            ])
+            .expect("chain"),
+            ..options
+        };
+        let filtered_in_memory = build_m1_archive_with_options(
+            &M1PackInput {
+                entries: &pack_entries,
+                created_ns: TS,
+                uuid: UUID,
+                salt: SALT,
+                dek: &DEK,
+                secret: Secret::Plaintext,
+            },
+            &filtered_options,
+        )
+        .unwrap();
+        let filtered_streamed = stream_build(
+            &entries,
+            &[&data_a, &data_b, &[]],
+            &filtered_options,
+            Secret::Plaintext,
+        );
+        assert_eq!(filtered_streamed, filtered_in_memory);
+        assert_ne!(filtered_streamed, streamed);
     }
 
     #[test]

@@ -1,0 +1,27 @@
+{
+  "vector_set": "v5",
+  "id": "V5.02",
+  "description": "M2 filter-chain header negative cases and frozen error codes",
+  "case_count": 19,
+  "negative_cases": [
+    {"name":"filter_count_9","header_len":6,"header_hex":"000009000101","error":"E_FRAME","error_code":15},
+    {"name":"none_param_1","header_len":8,"header_hex":"0000010001000101","error":"E_FRAME","error_code":15},
+    {"name":"delta_param_4","header_len":8,"header_hex":"0000010104000101","error":"E_FRAME","error_code":15},
+    {"name":"shuffle_param_0","header_len":8,"header_hex":"0000010200000101","error":"E_FRAME","error_code":15},
+    {"name":"shuffle_param_5","header_len":8,"header_hex":"0000010205000101","error":"E_FRAME","error_code":15},
+    {"name":"bcj_x86_param_1","header_len":8,"header_hex":"0000011001000101","error":"E_FRAME","error_code":15},
+    {"name":"bcj_arm64_param_1","header_len":8,"header_hex":"0000011101000101","error":"E_FRAME","error_code":15},
+    {"name":"bcj_riscv_unimplemented","header_len":8,"header_hex":"0000011200000101","error":"E_FRAME","error_code":15},
+    {"name":"unknown_id_03","header_len":8,"header_hex":"0000010300000101","error":"E_FRAME","error_code":15},
+    {"name":"unknown_id_20","header_len":8,"header_hex":"0000012000000101","error":"E_FRAME","error_code":15},
+    {"name":"unknown_id_e0","header_len":8,"header_hex":"000001e000000101","error":"E_FRAME","error_code":15},
+    {"name":"truncated_filter_entry_count1","header_len":4,"header_hex":"00000100","error":"E_TRUNCATED","error_code":2},
+    {"name":"truncated_filter_entry_count2","header_len":6,"header_hex":"000002010102","error":"E_TRUNCATED","error_code":2},
+    {"name":"truncated_header_3b","header_len":3,"header_hex":"000000","error":"E_TRUNCATED","error_code":2},
+    {"name":"frame_flags_nonzero","header_len":6,"header_hex":"000100000101","error":"E_FRAME","error_code":15},
+    {"name":"store_param_count_nonzero_with_filter","header_len":9,"header_hex":"000001000001000101","error":"E_FRAME","error_code":15},
+    {"name":"zstd_nonzero_codec_param_with_filter","header_len":9,"header_hex":"100001000001010101","error":"E_CODEC","error_code":14},
+    {"name":"paktlz_param_count_2_with_filter","header_len":10,"header_hex":"01000100000200000101","error":"E_FRAME","error_code":15},
+    {"name":"unknown_codec_with_filter","header_len":8,"header_hex":"7f00010000000101","error":"E_CODEC","error_code":14}
+  ]
+}
