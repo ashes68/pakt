@@ -4,7 +4,7 @@
 
 Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：目标是把压缩、认证加密、收件人加密、签名、可验证完整性与自愈条带放进同一个离线容器，后缀 `.pakt`。
 
-**当前状态：M0 完成；M1 本地签核通过（S0–S5 已推送，用户确认 GitHub Actions 全绿；S6b 本地门禁通过，最终双平台 CI 待本次推送闭合）**——M1 交付多文件/目录、多砖清单、单砖多帧、O(1) 位置读、完整路径安全、zstd/XZ 透传、只读世代链与流式大归档；M1 签核见 `docs/M1签核记录-v1.md`，下一步 M2 范围冻结见 `docs/M2交接清单-v1.md`。S1 `9d65211`、S2 `f080c15`、S3 `b161be5`、S4 `97a0856`、S5 `5f7bb52` 均为当时推送后用户确认全绿（未记录 run ID）。
+**当前状态：M0 完成；M1 已关闭（`33102e3` 已推送，2026-12-22 用户确认 GitHub Actions 双平台 + supply-chain 全绿，未记录 run ID）；M2-S0 范围冻结完成（文档与基线复跑，未改代码/冻结字节）**——M1 交付多文件/目录、多砖清单、单砖多帧、O(1) 位置读、完整路径安全、zstd/XZ 透传、只读世代链与流式大归档；M1 签核见 `docs/M1签核记录-v1.md`，M2 范围见 `docs/M2范围冻结-v1.md` 与 `docs/Pakt-M2-勘误-v0.2.md`。下一步 M2-S1：先冻结 PaktLZ 0x01/0x02 位流规范，再实现解码器、`vectors/v2` 与独立 Python 校验。
 
 ## M0 已实现
 
@@ -22,8 +22,13 @@ Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：
 - **M1-S4（已推送，CI 全绿）**：新增 `pakt-cli/src/codec.rs` 与 M1 帧头 0x10/0x11 规则，`pack --codec <store|zstd|xz>`（默认 `store`）端到端往返与 `META.tier_id` 0/1/2 映射；ZSTD 每帧恰一个标准 zstd 帧（FCS=raw_len、Dictionary_ID=0、窗口 ≤ `max_frame_raw`、level 3、带 checksum），XZ 单流单 Block 仅 LZMA2+CRC64（默认 8 MiB 字典）；解码前校验容器结构并按 `dict/window + raw_len + 2 MiB 工作集余量 ≤ min(声明预算, 24576 KiB)` 预检 `E_LOCAL_BUDGET`，超长/长度不符 `E_RAW_LEN`、容器违规 `E_CODEC`；参考 `zstd 1.6.0`/`xz 5.8.5` 双向互操作与内嵌参考帧测试通过，工作集实测（8 MiB 档：zstd 中位增量 8,452 KiB、XZ 中位增量 17,588 KiB，均 ≤ 24,576 KiB）记录于 `docs/bench-results/m1/decoder-mem-20261222.json`；推送 `97a0856` 后用户确认 GitHub Actions 全绿。
 - **M1-S5（已推送 `5f7bb52`，CI 全绿）**：`pakt-cli/src/stream.rs` 流式归档打包/全档校验/按位置读读取，`pack` 改为 1 MiB 缓冲两阶段流式写入（CLI 解除旧 32 MiB 总输入与 64 MiB 整档读取上限；流式编码器与内存 builder 逐字节一致）；`extract ARCHIVE -C DIR [MEMBER]...` 支持精确成员随机提取（仅校验目录/清单/目标砖，不重算整档 Merkle根，边界见勘误 E10；成员错误在建输出目录前返回 `E_ARG`），无 `MEMBER` 时仍先全档 verify 再落盘；新增 `pakt bench kdf [--tier ...]... [--runs N] [--json]` 与实测记录 `docs/bench-results/m1/s5-kdf-20261222.json`（桌面档中位 240.602 ms 低于 500–1000 ms 目标区间，`within_target=false`，如实披露；CLI 默认口令档未在 S5 改动，标定留 1.0 前决策）；10 GiB 混合语料（743 文件、10,737,745,920 B，STORE/XZ）round-trip/verify/随机提取 5 次中位/全档提取/峰值 RSS 原始结果落盘 `docs/bench-results/m1/s5-bench-20261222.json`；新增流式/成员提取/bench 测试与勘误 E10。
 - **M1-S6a（本地完成）**：新增确定性 fuzz 入口 `fuzz-codec-passthrough`、`fuzz-multiframe`、`fuzz-manifest-multibrick`，7 个入口各 `10^6` 次无 panic（`docs/fuzz记录-m1.md`、`docs/fuzz-raw-m1.txt`）；新增 `content_hash` 正负向测试（`E_HASH_MISMATCH`，覆盖内存校验/全档流式校验/按成员流式读取）。
-- **M1-S6b（本地完成，待推送最终 CI）**：新增独立 Python v1 向量校验 `tools/verify_vectors_v1.py`（不调用 Rust，独立重解析 V1.00 归档/密码层/清单/哈希/MAC，干净 venv 本地通过），CI clean venv 扩展为 v0+v1 双脚本；更新错误码表 v2 的 `E_HASH_MISMATCH` 覆盖与已知边界；落盘 `docs/M1签核记录-v1.md`、`docs/M2交接清单-v1.md` 并同步进度/README/CHANGELOG/勘误状态；无字节变更、无新增依赖。
+- **M1-S6b（已推送 `33102e3`，CI 全绿确认）**：新增独立 Python v1 向量校验 `tools/verify_vectors_v1.py`（不调用 Rust，独立重解析 V1.00 归档/密码层/清单/哈希/MAC，干净 venv 本地通过），CI clean venv 扩展为 v0+v1 双脚本；更新错误码表 v2 的 `E_HASH_MISMATCH` 覆盖与已知边界；落盘 `docs/M1签核记录-v1.md`、`docs/M2交接清单-v1.md` 并同步进度/README/CHANGELOG/勘误状态；无字节变更、无新增依赖。推送后用户确认双平台 + supply-chain 全绿（未记录 run ID），M1-A10 关闭。
 - 当前 workspace 共 **157 个 Rust 测试**通过（fmt/clippy/vectors v0+v1/独立 Python v0+v1/release CLI/cargo-deny/cargo-audit/actionlint/7 入口确定性 fuzz 本地通过）；KDF desktop 档 240.602 ms 低于目标区间、coverage-guided fuzz 未执行等边界已如实登记在签核记录。
+
+## M2 进展
+
+- **M2-S0（完成，本地提交；待推送）**：落盘 `docs/M2范围冻结-v1.md`（D-M2-01..12、M2-A1..A11、M2-S0..S8、基准契约、非目标、风险与交付物）与 `docs/Pakt-M2-勘误-v0.2.md`（M2 实施边界 E-M2-01..10；PaktLZ 位流逐字节规范明确待 M2-S1 冻结，冻结前不写实现/不产 v2 向量）；同步关闭 M1 CI 记录、README/CHANGELOG/开发进度；基线门禁与 v0/v1 向量/独立 Python 复跑通过，无代码与冻结字节变更。
+- 下一步：M2-S1（PaktLZ 0x01/0x02 位流规范冻结 + 解码器 + `vectors/v2` + 独立 Python 校验 + 负向/fuzz）。
 
 ## 快速使用
 
@@ -82,10 +87,11 @@ cargo-audit audit --deny warnings
 - `crates/pakt-fuzz/`：确定性 fuzz 驱动（M0 证据）
 - `vectors/v0/`：冻结向量与 `MANIFEST.txt`
 - `vectors/v1/`：M1 起步向量（V1.00 多砖清单归档）与 `MANIFEST.txt`
-- `tools/`：独立 Python 复现（v0 `verify_vectors.py`、v1 `verify_vectors_v1.py`）、篡改审计、基准、fuzz 种子生成、M1 解码工作集探针
+- `vectors/v2/`、`vectors/v3/`、`vectors/v4/`：M2 规划新增向量（PaktLZ+过滤器、DICTS/SOLID、T32 keygen/收件人；M2-S1 起逐步落盘）
+- `tools/`：独立 Python 复现（v0 `verify_vectors.py`、v1 `verify_vectors_v1.py`；M2 新增向量各自独立校验脚本）、篡改审计、基准、fuzz 种子生成、M1 解码工作集探针
 - `docs/spec-pakt-1.md`：**M0 冻结规范草案（PAKT-1）**
 - `docs/M0签核记录-v1.md` / `docs/M1交接清单-v1.md` / `docs/M1签核记录-v1.md` / `docs/M2交接清单-v1.md`：阶段签核与交接
-- `docs/M1范围冻结-v1.md` / `docs/Pakt-M1-勘误-v0.1.md` / `docs/backlog.md`：M1 范围与验收表、M1 字节级口径、暂缓项
+- `docs/M1范围冻结-v1.md` / `docs/Pakt-M1-勘误-v0.1.md` / `docs/M2范围冻结-v1.md` / `docs/Pakt-M2-勘误-v0.2.md` / `docs/backlog.md`：M1/M2 范围与验收表、字节级口径、暂缓项
 - `.github/workflows/ci.yml`：双平台 CI 与供应链门禁
 - `docs/工程质量标准-v1.md` / `docs/开发节奏与实施计划-v1.md` / `docs/开发进度.md`：质量门禁、节奏与进度
 - `docs/m0-bench.md` / `docs/m0-deps-audit.md` / `docs/fuzz记录-m0.md`：M0 基准、依赖审计、fuzz 记录

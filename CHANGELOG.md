@@ -2,6 +2,16 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## M2（2026-12-22 ~ ）— 压缩竞争力 + 收件人路径
+
+### M2-S0 范围冻结与 M1 CI 收尾（2026-12-22）
+
+- M1 最终收尾：`33102e3`（S6a `1c247b5`、S6b `33102e3`）已推送；2026-12-22 用户确认 GitHub Actions 双平台 + supply-chain 三作业全绿（未记录 run ID，不补造）；`docs/M1签核记录-v1.md` A10 改 PASS、D-M1-1 关闭，M1-A1..A12 全部关闭。
+- 新增 `docs/M2范围冻结-v1.md`：冻结 M2 目标/范围、D-M2-01..12、M2-A1..A11 验收表、M2-S0..S8 小步拆分、基准契约（`m1-10gib` 回归 + `m2-codec-v1` 固定语料、原始 JSON + 5 次中位、FAST/BALANCED 目标）、非目标、风险与交付物；确定 M2a 压缩竞争力 / M2b 收件人路径两条独立交付线，PaktLZ FAST 6 周门禁失败可先收口 keygen/收件人槽、FAST 暂用 Zstd 的降级预案。
+- 新增 `docs/Pakt-M2-勘误-v0.2.md`：登记 M2 实施边界 E-M2-01..10；明确 PaktLZ 0x01/0x02 位流逐字节规范（头/块、LZ77 token、rANS 阶 0/1 表、序列化、窗口/结束条件）待 M2-S1 实施前冻结，冻结前不写实现/不产 `vectors/v2`；冻结过滤器参数/链顺序、竞争编码 tie-break、DICTS/SOLID/`--dict auto`/`--isolate`、keygen/`PAKTKEY1`/bech32/`slot_kind=4`、`--threads` 默认 1、`content_hash` 默认写出、预算/KDF 收口、向量/独立校验/fuzz 纪律与降级触发。
+- 同步 `README.md`、`docs/开发进度.md`、`docs/M1签核记录-v1.md`、`docs/M1范围冻结-v1.md`、`docs/M2交接清单-v1.md`；无代码/依赖/冻结字节变更（`docs/spec-pakt-1.md`、`vectors/v0/`、`vectors/v1/` 未改）。
+- 本地基线复跑（Windows，rustc 1.100.1 / MSVC）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（**157 passed, 0 failed**）、Rust 向量 v0 13/13 + v1 1/1、独立 Python v0 13/13 + v1 1/1、`cargo build --release --locked -p pakt-cli`、`cargo deny check`（四类 ok，既有重复依赖 warning）、`cargo audit --deny warnings`（55 包 0 漏洞）、`actionlint .github/workflows/ci.yml` 全部通过；下一小步 M2-S1 PaktLZ 位流冻结 + 解码器/向量。
+
 ## M1（2026-12-22 ~ ）— 可用归档 MVP
 
 ### M1-S6b 独立 Python v1 校验、签核与 M2 交接（2026-12-22）
@@ -9,8 +19,8 @@
 - 新增 `tools/verify_vectors_v1.py`：不调用 Pakt Rust 代码，独立重解析 V1.00 归档（尾部主/镜像超块、CRC32C、KeySlot 区、BrickDirectory、BrickHeader、XChaCha20-Poly1305、M1 帧/多帧 STORE、两砖清单切片、META/FILES/EXTENTS、文件数据、Merkle 根、目录/槽哈希、`sb_mac`、SHA-256、`MANIFEST.txt`）；本地临时干净 venv（仅锁定 `tools/requirements.txt`）输出 `ALL 1 V1 VECTORS OK`，v0 仍 `ALL 13 VECTORS OK`。
 - `.github/workflows/ci.yml`：clean venv 独立 Python 步骤扩展为 v0+v1 双脚本执行，补齐 M1-A10 的独立 Python v1 验收缺口。
 - `docs/错误码负向覆盖表-v2.md`：更新 `E_HASH_MISMATCH` 行（S6a `content_hash` 三条读取路径负向用例）并删除旧未覆盖缺口描述；明确编码器仍不默认写 `content_hash` 的 1.0 决策边界。
-- 新增 `docs/M1签核记录-v1.md`（A1–A12 逐项证据、本地门禁、未关闭边界与最终远程 CI 待闭合说明）与 `docs/M2交接清单-v1.md`（基线/资产/M2 候选/非目标/建议小步/风险）；同步 `docs/M1范围冻结-v1.md` S6 状态、`docs/Pakt-M1-勘误-v0.1.md` 状态备注、`README.md`、`docs/开发进度.md`。
-- 本地门禁（Windows，rustc 1.100.1 / MSVC）：fmt、clippy `-D warnings`、157 tests、vectors v0/v1、独立 Python v0/v1、release CLI 构建、`cargo deny check`、`cargo audit --deny warnings`（55 包 0 漏洞）、actionlint 全通过；无字节变更、无新增依赖。**未推送**：S6a/S6b 最终双平台 CI 待推送后闭合。
+- 新增 `docs/M1签核记录-v1.md`（A1–A12 逐项证据、本地门禁、边界与 CI 确认记录）与 `docs/M2交接清单-v1.md`（基线/资产/M2 候选/非目标/建议小步/风险）；同步 `docs/M1范围冻结-v1.md` S6 状态、`docs/Pakt-M1-勘误-v0.1.md` 状态备注、`README.md`、`docs/开发进度.md`。
+- 本地门禁（Windows，rustc 1.100.1 / MSVC）：fmt、clippy `-D warnings`、157 tests、vectors v0/v1、独立 Python v0/v1、release CLI 构建、`cargo deny check`、`cargo audit --deny warnings`（55 包 0 漏洞）、actionlint 全通过；无字节变更、无新增依赖。**推送与 CI**：已于 2026-12-22 推送 `33102e3`，用户确认 GitHub Actions 双平台 + supply-chain 全绿（未记录 run ID），M1-A10 关闭。
 
 ### M1-S6a 确定性 fuzz 扩展与 `content_hash` 负向用例（2026-12-22）
 
