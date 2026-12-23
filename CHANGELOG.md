@@ -16,6 +16,12 @@
 - 本地门禁（Windows rustc 1.100.1/MSVC）：fmt、workspace clippy（`-D warnings`）、workspace tests **239 passed, 0 failed**、release CLI/探针/fuzz、Rust/Python 向量 v0–v6、`cargo deny check`、`cargo audit --deny warnings`（82 依赖、0 告警）、`actionlint` 通过；无新增依赖，`Cargo.toml`/`Cargo.lock`、冻结规范与向量未变。
 - 未闭合边界：`m1-10gib` 10 GiB 语料五轮回归本轮未重跑，S7c 该项待补、不宣称 S7 完整签核；Android/macOS/iOS 仅源级可移植未编译未实机；移动端低内存预算/本地单砖上限/SAF FD 接入未实现；`content_hash` 串行更新、交错布局顺序回退、提取无跨文件预取等边界见 `docs/M2-S7实现与证据记录-v1.md`；本轮未推送。
 
+### M2-S7 F5 并行内容哈希攻关（2026-12-23，实验后回退；仅文档/证据）
+
+- 针对 F5「单遍 `content_hash` 协调线程串行更新」做了未提交实验：基于 `blake3 1.8.9` hazmat 实现固定对齐块非根 CV + canonical 根树合并、跨砖块补齐、worker 块元数据/完整性校验与坏结果串行回退；局部单测（hash 6、`pakt-cli --lib` 103）通过，但未进入全量门禁，按结论整体回退，源码保持 `6a11118` 的协调线程串行更新语义。
+- 原始探针 `docs/bench-results/m2/m2-s7-f5-parallel-hash-probe-20261223.json`（Windows 共享 VM，5/7 对 ABBA 交替，`verify_internal_nanos`）：PaktLZ 54.6 MB t4 串行 57.611 ms vs worker 并行 57.082 ms（约 −0.9%，范围重叠）；STORE 1 GiB t4 串行 860.185 ms vs 并行 851.400 ms（约 −1.0%，范围重叠），带哈希仍比无哈希 789.767 ms 高约 70–74 ms；STORE 1 GiB t1 哈希 2,557.501 ms vs 无哈希 2,269.264 ms（串行哈希约 288 ms）。结论为协调线程并行化收益在噪声内且增加数百行复杂度，回退；F5 留作条件触发项，详见 `docs/M2-S7-F5并行内容哈希攻关记录-v1.md`。
+- 本轮仅新增文档与证据 JSON，未改源码、规范、向量或依赖；`m1-10gib` 10 GiB 回归仍待补，不宣称 S7 完整签核；未开始 M2-S8，未推送。
+
 ### M2-S6 竞争编码/整砖预算、默认 `content_hash`、KDF 重标定与 `vectors/v6`（2026-12-22，本地完成；未推送）
 
 - 默认策略收口：按 D-M2-09 官方编码器默认写出 `content_hash`（`M1PackOptions::default().content_hash=true`）；`pack` 新增 `--no-content-hash` 显式退出，`--content-hash`/`--no-content-hash` 重复或同时出现返回 `E_ARG`（exit 2）；M0 v0.10b 金标构造器保持原 KDF/原字节，`vectors/v3` 构造器显式 `content_hash:false` 以保持冻结字节，`vectors/v0`、`v1`、`v2`、`v4`、`v5` 未改。
