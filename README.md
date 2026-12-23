@@ -18,6 +18,10 @@ Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：
 
 **2026-12-23 M3-S2e：`pakt repair` 原地修复完成（本地，未推送）**：按 [`docs/Pakt-M3-勘误-v0.3.md`](docs/Pakt-M3-勘误-v0.3.md) E-M3-04.3/04.4 新增 `pakt repair ARCHIVE`：**有密钥模式**（显式 `--plaintext`/`-p|--password`/`--password-file`/`--identity`，禁止 `--missing`）以目录期望砖头 + 流式 `BrickAeadVerifier` 自动定位数据损坏并验证/重算 parity，校验 `parity_mac`，修复后完整复验；**无密钥模式**（无任何显式秘密选项且至少一个 `--missing IDX`，不读取 `PAKT_PASSWORD`）仅按已知擦除位置做结构性恢复并流式重算 Merkle 根，**不验 AEAD/`parity_mac`/`sb_mac`、不提供真实性或“归档完好”声明**，stdout 明确标注 `structural repair only; authenticity not verified`；成功输出 `repaired <N> brick(s) in <ARCHIVE> (keyed; archive verified)` 或对应 no-key 行。修复始终写入同目录临时副本，完整复验/根校验通过后 `sync_all` + rename 原子替换（Unix 保留源权限），任何失败原文件逐字节不变并清理临时文件；拒绝符号链接/非常规文件/不可写目标与 `--dry-run`/`--threads`/`-o`。`pakt-crypto::brick` 新增流式 `BrickAeadVerifier`（直接精确 pin 既有 `chacha20 = "=0.9.1"`/`poly1305 = "=0.8.0"`，未新增三方版本）；`pakt-cli::repair` 使用 O(log N) `MerkleAccumulator` 与 64 KiB 列分块 `ErasurePlan`，最终 keyed 复验复用既有完整校验路径；不修改砖号/偏移/长度/目录/FEC 表/清单/超块，亦不修复未列入 `--missing` 的静默损坏或目录/FEC 表/超块损坏。新增测试 8 项（`pakt-crypto` 1、`pakt-cli::repair` 1、`tests/repair.rs` 6）+ `cfg(unix)` 权限/symlink 用例 1 项；Windows workspace **292 tests** 通过，`fmt`/`clippy -D warnings`/release/向量 v0–v7 回归通过；未跑 WSL/Linux/CI，`vectors/v8` 未生成，未推送；下一步 S2f `vectors/v8`/独立 Python/fuzz/文档。
 
+**2026-12-23 M3-S2f：FEC/repair 向量与独立校验完成（Windows + WSL 本地；未提交/推送）**：落盘 V8.00–V8.05 与纯 Python `tools/verify_vectors_v8.py`；V8.02 仅纠正未覆盖砖号元数据为 `[4, 5]`，归档内嵌字节与归档 hash 不变。新增 `fuzz-fec-table`/`fuzz-fec-repair`，各 1,000,000 轮无 panic（确定性 fuzz，非 coverage-guided/24h）；Windows/WSL workspace 304/309 tests，Rust/Python v0–v8、fmt/clippy/release 通过，WSL Unix repair 权限/symlink 测试通过。CI workflow 已接入 v8 且 actionlint 通过，远端 CI 未触发；未作性能/体积声明。
+
+**M3-S3a rekey 设计冻结；S3b 追加世代核心已实现并通过 Windows/WSL 本地 Rust 门禁。** 核心先完整验证，再追加新代元数据并保留 DEK、砖、UUID 和清单，复制目录/FEC，写新槽、可选签名与双超块。`rekey` CLI、无覆盖文件发布、`--shred-old-slot`、v9/Python/fuzz 留在 S3c–S3e。Linux Python v0–v8 校验未运行，WSL 缺少 `argon2` 模块；远端 CI 未运行。详见 [E-M3-05](docs/Pakt-M3-勘误-v0.3.md)。
+
 ## M0 已实现
 
 - `pakt-spec`（`no_std` + `#![forbid(unsafe_code)]`）：常量/22 个错误码、规范 varint、CRC32C、Superblock 512 B 双副本选择、KeySlot、BrickHeader/FrameHeader、BrickDirectory、最小清单（META/FILES/EXTENTS）、Merkle、名称策略 M0 子集。
@@ -107,6 +111,15 @@ target\release\pakt.exe sign hello.pakt -o signed2.pakt --plaintext --sign-key s
 target\release\pakt.exe list signed.pakt --plaintext
 target\release\pakt.exe extract signed.pakt -C out-signed --plaintext
 
+# FEC 需要足够的数据砖；此处假设 large.bin 用 STORE 产生至少 4 砖
+# --fec 不带值默认 16,2；不加 --fec 时不生成冗余
+target\release\pakt.exe pack -o resilient.pakt --plaintext --fec=4,2 large.bin
+target\release\pakt.exe verify resilient.pakt --plaintext
+# 原地修复：已知 2 号砖损坏时，可仅做结构恢复；此模式不验证真实性
+target\release\pakt.exe repair resilient.pakt --missing 2
+# 或对明文归档显式使用 --plaintext，自动定位损坏并在修复后完整校验
+target\release\pakt.exe repair resilient.pakt --plaintext
+
 # KDF 档位实测（--json 输出原始样本与中位；desktop 档 256 MiB/t4/p2，目标区间 500–1000 ms）
 target\release\pakt.exe bench kdf --tier desktop --runs 5 --json
 # PaktLZ FAST 纯 codec 基准（输入按 4 MiB 切帧，热缓存单线程，输出原始样本与中位）
@@ -129,6 +142,7 @@ cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vec
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v5
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v6
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v7
+cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v8
 cargo build --release --locked -p pakt-cli
 # 独立 Python 复现（干净 venv）
 py -m venv .venv-verify; .venv-verify\Scripts\python.exe -m pip install -r tools\requirements.txt
@@ -140,6 +154,7 @@ py -m venv .venv-verify; .venv-verify\Scripts\python.exe -m pip install -r tools
 .venv-verify\Scripts\python.exe tools\verify_vectors_v5.py vectors\v5
 .venv-verify\Scripts\python.exe tools\verify_vectors_v6.py vectors\v6
 .venv-verify\Scripts\python.exe tools\verify_vectors_v7.py vectors\v7
+.venv-verify\Scripts\python.exe tools\verify_vectors_v8.py vectors\v8
 # 供应链
 cargo-deny check
 cargo-audit audit --deny warnings
@@ -159,7 +174,7 @@ cargo-audit audit --deny warnings
 - `vectors/v0/`：冻结向量与 `MANIFEST.txt`
 - `vectors/v1/`：M1 起步向量（V1.00 多砖清单归档）与 `MANIFEST.txt`
 - `vectors/v2/`：PaktLZ PZL1 向量（V2.00–V2.02）；`vectors/v3/`：M2-S5 DICTS/SOLID/字典固实归档（V3.00–V3.02）；`vectors/v4/`：T32 收件人路径向量（V4.00 `PAKTKEY1`/bech32、V4.01 kind4 槽）；`vectors/v5/`：M2-S3 过滤器与帧头链向量（V5.00–V5.02）；`vectors/v6/`：M2-S6 默认/退出 `content_hash` 归档（V6.00–V6.01）；`vectors/v7/`：M3-S1 SignatureBlock/双签/篡改/信任/结构负向（V7.00–V7.06），各含 `MANIFEST.txt`
-- `tools/`：独立 Python 复现（v0 `verify_vectors.py`、v1 `verify_vectors_v1.py`、v2 `verify_vectors_v2.py`、v3 `verify_vectors_v3.py`、v4 `verify_vectors_v4.py`、v5 `verify_vectors_v5.py`、v6 `verify_vectors_v6.py`、v7 `verify_vectors_v7.py`、内容哈希 `verify_content_hash.py`）、篡改审计、基准、fuzz 种子生成、M1 解码工作集探针、M2 固定语料/ G1 基准/解码与整砖内存脚本（`gen_m2_codec_corpus.py`、`bench_m2_s4.py`、`measure_m2_decoder_mem.ps1`、`measure_m2_s6_archive.py`、`bench_m2_s6_hash_large.py`、`bench_m2_s7_threads.py`）
+- `tools/`：独立 Python 复现（v0 `verify_vectors.py`、v1 `verify_vectors_v1.py`、v2 `verify_vectors_v2.py`、v3 `verify_vectors_v3.py`、v4 `verify_vectors_v4.py`、v5 `verify_vectors_v5.py`、v6 `verify_vectors_v6.py`、v7 `verify_vectors_v7.py`、v8 `verify_vectors_v8.py`、内容哈希 `verify_content_hash.py`）、篡改审计、基准、fuzz 种子生成、M1 解码工作集探针、M2 固定语料/ G1 基准/解码与整砖内存脚本（`gen_m2_codec_corpus.py`、`bench_m2_s4.py`、`measure_m2_decoder_mem.ps1`、`measure_m2_s6_archive.py`、`bench_m2_s6_hash_large.py`、`bench_m2_s7_threads.py`）
 - `docs/bench-results/m2/`：`m2-codec-v1` 清单、7z 基线、G1 原始 JSON 与 PaktLZ 解码内存探针证据
 - `docs/spec-pakt-1.md`：**M0 冻结规范草案（PAKT-1）**
 - `docs/M0签核记录-v1.md` / `docs/M1交接清单-v1.md` / `docs/M1签核记录-v1.md` / `docs/M2交接清单-v1.md`：阶段签核与交接

@@ -12,6 +12,9 @@ pub struct CliError {
 impl CliError {
     /// M0 CLI convention: `E_ARG` exits 2; all other Pakt errors exit with their code.
     pub fn pakt(err: PaktError) -> Self {
+        if crate::source::is_source_io_error(&err) {
+            return Self::io("archive I/O failed", std::io::Error::other(err.context));
+        }
         let exit_code = if err.code == ErrorCode::Arg {
             2
         } else {
@@ -54,5 +57,20 @@ impl From<PaktError> for CliError {
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brick_source_io_errors_keep_io_exit_mapping() {
+        let error = CliError::from(PaktError::new(
+            ErrorCode::Truncated,
+            "source positional read failed",
+        ));
+        assert_eq!(error.exit_code, 2);
+        assert!(!error.message.contains("E_TRUNCATED"));
     }
 }

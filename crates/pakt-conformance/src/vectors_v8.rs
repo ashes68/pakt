@@ -1620,11 +1620,9 @@ pub fn build_v8_vector_files() -> Result<Vec<VectorFile>, PaktError> {
         contents: v801,
     });
 
-    let uncovered: Vec<u64> = (suite.tail.data_brick_count
-        - (suite.tail.table.entries[0].data_start_brick
-            + u64::from(suite.tail.table.entries[0].data_count))
-        ..suite.tail.data_brick_count)
-        .collect();
+    let stripe = &suite.tail.table.entries[0];
+    let first_uncovered = stripe.data_start_brick + u64::from(stripe.data_count);
+    let uncovered: Vec<u64> = (first_uncovered..suite.tail.data_brick_count).collect();
     let tail_extra = format!(
         "  \"expected_error\": \"none\",\n  \"uncovered_tail_bricks\": {},\n",
         u64_list_json(&uncovered)

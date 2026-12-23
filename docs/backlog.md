@@ -6,7 +6,9 @@
 >
 > 2026-12-23 M3-S1 更新：**M3-S1 已按 E-M3-03 冻结并完成实现/推送**（`19c800b` + `d6324db`）——SignatureBlock 5405 B、`PAKSIGN1`、`sign-keygen`/`pack --sign-key`/`sign`/`verify --trust`、`vectors/v7` + 独立 Python + 负向 + `fuzz-signature-block`、`E_SIGNATURE` 22/22 运行时覆盖；CI run `51231463344` 三作业全绿，文档闭合提交 `39b4710` 的 CI run `51235744354` 三作业全绿；M3-S2（FEC/repair，E-M3-04、`vectors/v8`）与 M3-S3（rekey，E-M3-05、`vectors/v9`）尚未开始，下表暂缓项不变。
 >
-> 2026-12-23 M3-S2 更新：**E-M3-04 已冻结；S2a 文档冻结、S2b 纯数学/格式层、S2c `pack --fec` 写出、S2d FEC 读取/校验路径与 S2e `pakt repair` 原地修复已完成**（本地，未推送；Windows 292 tests；`repair` 含无密钥显式 `--missing` 已知擦除结构修复与有密钥 AEAD 自动定位 + `parity_mac` 校验修复、同目录临时副本完整复验后原子替换、失败原档逐字节不变）；下一步 **S2f `vectors/v8`/Python/fuzz/文档**；`vectors/v8` 尚未生成，E-M3-05 尚未冻结，下表暂缓项不变。
+> 2026-12-23 M3-S2 更新：**E-M3-04 已冻结；S2a–S2f 已完成本地验收**（Windows/WSL workspace 304/309 tests，Rust 与独立 Python v0–v8 均通过；FEC/repair 两入口各 10^6 次确定性 fuzz `status=ok`；远端 CI 未运行，本次收口改动未提交/未推送）。下表暂缓项不变。
+>
+> M3-S3a–S3b：E-M3-05 已冻结；S3b 内部追加世代核心已完成本地 Windows/WSL Rust 门禁，保留 DEK/砖/清单并复制目录/FEC。Windows 316 tests、WSL 321 tests、Rust v0–v8 通过；WSL Python 缺少 `argon2`，远端 CI 未运行。CLI/文件发布、shred、v9/Python/fuzz 仍待 S3c–S3e；下表暂缓项维持既定范围。
 
 | 项 | 来源 / 决定 | 归属 | 备注 |
 |---|---|---|---|

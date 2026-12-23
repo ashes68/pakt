@@ -52,7 +52,7 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --locked
 
-      - name: Golden vectors (Rust, v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7)
+      - name: Golden vectors (Rust, v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8)
         run: |
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v0
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v1
@@ -62,6 +62,7 @@ jobs:
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v5
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v6
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v7
+          cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v8
 
       - name: Build release CLI
         run: cargo build --release --locked -p pakt-cli
@@ -105,7 +106,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Independent Python verification (clean venv, v0–v7 and content hashes)
+      - name: Independent Python verification (clean venv, v0–v8 and content hashes)
         run: |
           python -m venv .venv-verify
           if [ "$RUNNER_OS" = "Windows" ]; then PY=".venv-verify/Scripts/python.exe"; else PY=".venv-verify/bin/python"; fi
@@ -118,6 +119,7 @@ jobs:
           "$PY" tools/verify_vectors_v5.py
           "$PY" tools/verify_vectors_v6.py vectors/v6
           "$PY" tools/verify_vectors_v7.py vectors/v7
+          "$PY" tools/verify_vectors_v8.py vectors/v8
           BIN=target/release/pakt
           if [ "$RUNNER_OS" = "Windows" ]; then BIN=target/release/pakt.exe; fi
           mkdir -p ci-smoke/hash-input

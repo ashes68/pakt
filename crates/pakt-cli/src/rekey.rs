@@ -1,0 +1,252 @@
+//! Append-only credential rotation (M3-S3b, E-M3-05).
+//!
+//! The source is fully verified before the first output write. All historical
+//! bytes, brick ciphertext and the DEK are preserved. The caller supplies a
+//! stable source and an empty destination distinct from it, and owns temporary
+//! output cleanup and atomic publication if copying or writing fails.
+
+use crate::archive::{secret_material, unlock_slots, Secret, DEFAULT_ARGON2};
+use crate::pipeline::ReadOptions;
+use crate::signature::seal_superblock;
+use crate::source::BrickSource;
+use crate::stream::{verify_archive_source_with_options_unlocked, StreamError};
+use pakt_crypto::hash::blake3_hash;
+use pakt_crypto::keyslot::RECIPIENT_SLOT_LABEL;
+use pakt_crypto::signature::SigningKeyPair;
+use pakt_spec::consts::{
+    BRICK_DIR_ENTRY_LEN, KEYSLOT_FIXED_LEN, KEY_SLOT_REGION_MAX, SUPERBLOCK_TAIL_LEN,
+};
+use pakt_spec::error::{ErrorCode, PaktError};
+use pakt_spec::keyslot::{KeySlot, KEYSLOT_RECIPIENT_PAYLOAD_LEN};
+use pakt_spec::signature::SIGNATURE_BLOCK_LEN;
+use pakt_spec::superblock::{Superblock, SB_FLAG_FEC, SB_FLAG_PLAINTEXT, SB_FLAG_SIGNED};
+use std::io::Write;
+use zeroize::Zeroizing;
+
+const COPY_CHUNK_LEN: usize = 65_536;
+
+pub struct RekeyOptions<'a> {
+    pub new_secret: Secret<'a>,
+    pub signing_key: Option<&'a SigningKeyPair>,
+    pub drop_signature: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RekeySummary {
+    pub superblock: Superblock,
+    pub archive_len: u64,
+}
+
+fn format_err(message: &'static str) -> PaktError {
+    PaktError::new(ErrorCode::Format, message)
+}
+
+fn arg_err(message: &'static str) -> PaktError {
+    PaktError::new(ErrorCode::Arg, message)
+}
+
+/// Write the complete old archive followed by a new metadata generation.
+///
+/// Input validation, credential generation, slot readback and offset checks
+/// finish before writing. A writer/source failure during copying can leave a
+/// partial destination, which the filesystem caller must discard.
+pub fn write_rekey_archive<S: BrickSource + ?Sized, W: Write>(
+    source: &S,
+    file_len: u64,
+    old_secret: Secret<'_>,
+    options: RekeyOptions<'_>,
+    writer: &mut W,
+) -> Result<RekeySummary, StreamError> {
+    let (summary, dek) = verify_archive_source_with_options_unlocked(
+        source,
+        file_len,
+        old_secret,
+        None,
+        ReadOptions::sequential(),
+    )?;
+    let old = summary.superblock;
+    let signed = options.signing_key.is_some();
+    if options.drop_signature && (signed || old.flags & SB_FLAG_SIGNED == 0) {
+        return Err(arg_err("drop_signature requires a signed source and no signing key").into());
+    }
+    if old.flags & SB_FLAG_SIGNED != 0 && !signed && !options.drop_signature {
+        return Err(
+            arg_err("signed source requires a signing key or explicit signature removal").into(),
+        );
+    }
+    let new_plaintext = matches!(options.new_secret, Secret::Plaintext);
+    if new_plaintext != (old.flags & SB_FLAG_PLAINTEXT != 0) {
+        return Err(arg_err("changing plaintext protection mode requires repacking").into());
+    }
+    // Bound recipient work before invoking the existing public-key wrapper.
+    if let Secret::RecipientPublicKeys(keys) = options.new_secret {
+        let slot_len =
+            KEYSLOT_FIXED_LEN + RECIPIENT_SLOT_LABEL.len() + KEYSLOT_RECIPIENT_PAYLOAD_LEN;
+        let region_len = keys
+            .len()
+            .checked_mul(slot_len)
+            .ok_or_else(|| format_err("new recipient slot region length overflow"))?;
+        if region_len > KEY_SLOT_REGION_MAX {
+            return Err(format_err("new key slot region exceeds 64 KiB").into());
+        }
+    }
+    // Every password rotation uses fresh salt from the OS CSPRNG.
+    let mut salt = [0u8; 32];
+    if matches!(options.new_secret, Secret::Password(_)) {
+        getrandom::getrandom(&mut salt)
+            .map_err(|_| std::io::Error::other("OS CSPRNG unavailable for rekey salt"))?;
+    }
+    let zero_dek = Zeroizing::new([0u8; 32]);
+    let material = secret_material(&options.new_secret, &dek, &salt, &zero_dek, DEFAULT_ARGON2)?;
+    validate_new_slots(
+        &material.slots,
+        material.key_slot_count,
+        options.new_secret,
+        &dek,
+    )?;
+    let (mut sb, archive_len) = plan_generation(
+        old,
+        file_len,
+        material.slots.len() as u64,
+        material.key_slot_count,
+        material.sb_flags,
+        signed,
+    )?;
+    sb.key_slots_hash = blake3_hash(&material.slots);
+    let (sb_bytes, signature) = seal_superblock(sb, &dek, options.signing_key)?;
+    let final_sb = Superblock::from_bytes(&sb_bytes)?;
+
+    let mut buffer = [0u8; COPY_CHUNK_LEN];
+    copy_region(source, writer, 0, file_len, &mut buffer)?;
+    let dir_len = old
+        .total_bricks
+        .checked_mul(BRICK_DIR_ENTRY_LEN as u64)
+        .ok_or_else(|| format_err("directory length overflow"))?;
+    copy_region(source, writer, old.brick_dir_offset, dir_len, &mut buffer)?;
+    if old.flags & SB_FLAG_FEC != 0 {
+        copy_region(
+            source,
+            writer,
+            old.fec_table_offset,
+            u64::from(old.fec_table_len),
+            &mut buffer,
+        )?;
+    }
+    writer.write_all(&material.slots)?;
+    if let Some(signature) = signature {
+        writer.write_all(&signature)?;
+    }
+    writer.write_all(&sb_bytes)?;
+    writer.write_all(&sb_bytes)?;
+    Ok(RekeySummary {
+        superblock: final_sb,
+        archive_len,
+    })
+}
+
+fn validate_new_slots(
+    slots: &[u8],
+    count: u16,
+    secret: Secret<'_>,
+    dek: &[u8; 32],
+) -> Result<(), PaktError> {
+    if slots.len() > KEY_SLOT_REGION_MAX || count == 0 {
+        return Err(format_err("invalid new key slot region length or count"));
+    }
+    if matches!(secret, Secret::RecipientPublicKeys(_)) {
+        let mut remaining = slots;
+        for _ in 0..count {
+            let (slot, used) = KeySlot::decode(remaining)?;
+            if slot.slot_kind != pakt_spec::consts::SlotKind::Recipient {
+                return Err(format_err(
+                    "new recipient region contains a different slot kind",
+                ));
+            }
+            remaining = &remaining[used..];
+        }
+        if !remaining.is_empty() {
+            return Err(format_err("new key slot region has trailing bytes"));
+        }
+    } else {
+        let (readback, _) = unlock_slots(slots, count, &secret)
+            .map_err(|_| format_err("new key slot readback failed"))?;
+        if *readback != *dek {
+            return Err(format_err("new key slot readback changed the DEK"));
+        }
+    }
+    Ok(())
+}
+
+fn plan_generation(
+    mut sb: Superblock,
+    file_len: u64,
+    slot_len: u64,
+    count: u16,
+    slot_flags: u32,
+    signed: bool,
+) -> Result<(Superblock, u64), PaktError> {
+    sb.generation = sb
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| format_err("rekey generation overflow"))?;
+    sb.prev_superblock = file_len
+        .checked_sub(SUPERBLOCK_TAIL_LEN as u64)
+        .ok_or_else(|| format_err("source superblock pair missing"))?;
+    sb.brick_dir_offset = file_len;
+    let dir_len = sb
+        .total_bricks
+        .checked_mul(BRICK_DIR_ENTRY_LEN as u64)
+        .ok_or_else(|| format_err("directory length overflow"))?;
+    let dir_end = file_len
+        .checked_add(dir_len)
+        .ok_or_else(|| format_err("rekey directory end overflow"))?;
+    sb.fec_table_offset = if sb.flags & SB_FLAG_FEC != 0 {
+        dir_end
+    } else {
+        0
+    };
+    sb.key_slots_offset = dir_end
+        .checked_add(u64::from(sb.fec_table_len))
+        .ok_or_else(|| format_err("rekey FEC table end overflow"))?;
+    sb.key_slot_count = count;
+    let slots_end = sb
+        .key_slots_offset
+        .checked_add(slot_len)
+        .ok_or_else(|| format_err("rekey key slot end overflow"))?;
+    sb.flags = (sb.flags & SB_FLAG_FEC) | slot_flags;
+    sb.signature_offset = 0;
+    sb.signature_len = 0;
+    if signed {
+        sb.flags |= SB_FLAG_SIGNED;
+        sb.signature_offset = slots_end;
+        sb.signature_len = SIGNATURE_BLOCK_LEN as u32;
+    }
+    let archive_len = slots_end
+        .checked_add(u64::from(sb.signature_len))
+        .and_then(|v| v.checked_add(SUPERBLOCK_TAIL_LEN as u64))
+        .ok_or_else(|| format_err("rekey archive length overflow"))?;
+    sb.validate_offsets(archive_len, slot_len)?;
+    Ok((sb, archive_len))
+}
+
+fn copy_region<S: BrickSource + ?Sized, W: Write>(
+    source: &S,
+    writer: &mut W,
+    mut offset: u64,
+    mut remaining: u64,
+    buffer: &mut [u8],
+) -> Result<(), StreamError> {
+    while remaining > 0 {
+        let len = remaining.min(buffer.len() as u64) as usize;
+        source.read_at(offset, &mut buffer[..len])?;
+        writer.write_all(&buffer[..len])?;
+        offset = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| format_err("rekey copy offset overflow"))?;
+        remaining -= len as u64;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

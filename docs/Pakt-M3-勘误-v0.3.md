@@ -1,7 +1,7 @@
 # Pakt — M3 勘误与实施约定 v0.3
 
 日期：2026-12-23
-状态：草案（M3-S0 建立；M3-S1 已按 E-M3-03 冻结并完成实现/验证/推送；**M3-S2a 已按 E-M3-04 冻结 FEC/repair 字节、CLI、预算与错误映射**，S2b/S2c/S2d 已实现并本地完成；E-M3-05 的字节/CLI/错误映射待 M3-S3 实现前冻结；不修改任何既有冻结字节）
+状态：M3-S0 建立；M3-S1 已按 E-M3-03 冻结并完成实现/验证/推送；**E-M3-04 已冻结，M3-S2a–S2f 已完成本地实现与双平台验收**（未提交/未推送，远端 CI 未运行）；**E-M3-05 已按 M3-S3a 设计审查冻结**，尚未实现 rekey；不修改任何既有冻结字节。
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M3范围冻结-v1.md`、`docs/M2签核记录-v1.md`、`docs/Pakt-M2-勘误-v0.2.md`、`docs/M3交接清单-v1.md`
 
 规则：本文件只记录 M3 首批（签名、FEC/repair、rekey）的口径、字节冻结草案与实测结论；不修改 `docs/spec-pakt-1.md`、`vectors/v0..v6` 或 22 个冻结错误码。每个子步必须先冻结对应 E-M3 条目，再实现并生成新 `vector_set`。
@@ -13,6 +13,8 @@
 - 2026-12-23 M3-S1 落实：按 E-M3-03 实现 SignatureBlock/`PAKSIGN1`/双签验签/CLI 接入，落盘 `vectors/v7` 与独立 Python、CLI 负向测试与 `fuzz-signature-block`（10^6），错误码覆盖表更新为 22/22；本地门禁全过（Windows 251 tests）、`cargo deny` 四类 ok、`cargo audit` 86 deps 0 漏洞；详见 E-M3-03.6。
 - 2026-12-23 M3-S1 闭合：已推送 `19c800b`/`d6324db` 至 `origin/main`；CI run `51231463344` 三作业全绿；本机 WSL Ubuntu-26.04 与云主机 Linux 实跑 `cargo test --workspace --locked` 255 passed / 0 failed（`cfg(unix)` 符号链接用例通过）、fmt/clippy/release、Rust/Python v0–v7、`fuzz-signature-block` 10^6 全过；M3-S2 与 M3-S3 待开始，E-M3-04/05 未冻结。
 - 2026-12-23 M3-S2a：**冻结 E-M3-04**（FEC 表 `4+64N` 布局与规格 v0.7 §4.10 多重 64 冲突处置、条带切分与数据→PARITY→清单砖序、`pack --fec`/`--fec=K,R` 与 `repair` CLI、无密钥/有密钥修复语义、64 KiB 流式/分块预算、错误映射表、`vectors/v8` 与 fuzz 计划）；仅文档冻结，未改源码/依赖/`vectors/v0..v7`/22 错误码；E-M3-05 仍待 M3-S3 冻结。
+
+- 2026-12-23 M3-S3a：E-M3-05 文档冻结，接口复核修正目录条目为 16 B，明确保护模式约束、原子无覆盖发布与收件人公钥侧回读范围；本次仅冻结设计。
 
 ## 1. 基线与适用范围
 
@@ -138,7 +140,7 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
 
 ### E-M3-04 FEC 表、RS(2^8) 条带与原地 repair（M3-S2 冻结）
 
-状态：**2026-12-23 M3-S2a 冻结**。实现按 M3-S2b–S2f 分步落地；未冻结前不写 FEC 实现、不生成 `vectors/v8`；不改变任何既有冻结字节、`vectors/v0..v7` 与 22 个错误码。S2b/S2c/S2d 已完成（2026-12-23 本地，未推送）。
+状态：**E-M3-04 于 M3-S2a 冻结；M3-S2a–S2f 已完成本地实现与验收**（Windows + WSL Ubuntu-26.04，未提交/未推送，远端 CI 未运行）；不改变既有冻结字节、`vectors/v0..v7` 与 22 个错误码。实现与验证详见 E-M3-04.6/04.7。
 
 #### E-M3-04.1 数学、FEC 表字节布局与规范冲突处置
 
@@ -262,16 +264,51 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
   - 测试：新增 `crates/pakt-cli/tests/repair.rs` 6 项 Windows 用例（no-key 数据/parity/混合多砖擦除恢复逐字节等于原档、严格 stdout、`PAKT_PASSWORD` 被忽略、错误 `--missing`→`E_MERKLE`/超 r→`E_FORMAT`/未列出坏头→`E_BRICK_HEADER`/参数与非 FEC/目录→`E_ARG`、失败原档不变；signed no-key 先验签恢复原签名档与签名篡改→`E_SIGNATURE`；keyed 数据 payload/数据头/parity payload/parity 头/同砖头+payload/两数据擦除+parity 头/数据头+parity payload（e=0 重算 parity）7 场景恢复原档、`verify` OK、无临时文件与签名组合；keyed 超 r `E_FORMAT`、数据擦除+parity 篡改 `E_BRICK_AUTH`、keyed+`--missing`/无显式秘密且无 missing `E_ARG`、FEC 表篡改 `E_HASH_MISMATCH`、签名篡改 `E_SIGNATURE`、Windows 只读目标 exit 2 无 `E_` 且原档不变；口令错 `E_UNLOCK_FAILED`/正确恢复；9×4 MiB 两条带+未覆盖尾砖/清单 keyed/no-key 与尾砖/清单拒绝）；另含 `#[cfg(unix)]` 0640 权限保留 + symlink ARCHIVE 拒绝 1 项（Windows 未执行，待 WSL/Linux CI）。
   - 验证：Windows workspace **292 tests**（284→292，新增 8：`pakt-crypto` 40、`pakt-cli` 单测 107、`tests/repair.rs` 6 等）全部通过；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、`cargo build --release --workspace --locked --offline`、`python tools\verify_vectors_v7.py`（v0–v7 回归）、`git diff --check` 通过；未改 `docs/spec-pakt-1.md`、`vectors/v0..v7`、22 错误码或默认无 FEC 字节。
   - 边界：无密钥仅修显式 `--missing` 已知擦除、只做结构性恢复，不验 AEAD/`parity_mac`/`sb_mac`、不提供真实性/签名信任，不发现未列入 `--missing` 的静默数据/parity 翻转；两模式均不修复目录/FEC 表/超块/清单自身损坏（`E_FORMAT`/`E_HASH_MISMATCH`/`E_SIGNATURE`/`E_UNLOCK_FAILED` 等前置校验拒绝）。修复阶段按 64 KiB 分块（`(k+r)×65,536 B + 固定 64 KiB`），无密钥 Merkle 根为 O(log N) 流式累加；有密钥最终完整复验复用既有 `verify_archive_source_with_options_unlocked`，其 N×32 B Merkle 叶子向量保留行为沿用既有校验路径（不计入修复阶段流式口径）。未跑 WSL/云主机/Linux CI；`vectors/v8`、独立 Python v8、`fuzz-fec-table`/`fuzz-fec-repair` 留 S2f；未推送。
-- **M3-S2f**：待实现并回填（`vectors/v8`、独立 Python、fuzz、文档与 Linux 实跑）。
-### E-M3-05 rekey、追加世代与 `--shred-old-slot`（待 M3-S3 冻结精确字节/CLI）
+#### E-M3-04.7 M3-S2f 向量、独立复验与 fuzz 收口（2026-12-23，本地）
 
-M3-S0 已确认的边界（设计参考规格 v0.7 §4.1/§4.4/§4.10/§5.1）：
+- 落盘 V8.00–V8.05；V8.02 未覆盖砖号修正为 `[4, 5]`，只改向量 JSON 元数据及清单 hash，内嵌归档字节/hash 不变。新增独立 `tools/verify_vectors_v8.py`；六向量涵盖 FEC 表/砖/目录/Merkle/`parity_mac`、签名 + FEC、尾部未覆盖砖、repair 正例与负向。跨字段 EXTENTS/DICTS/SOLID 负向仍由既有 Rust 用例覆盖。
+- 新增 `fuzz-fec-table` 与 `fuzz-fec-repair`；Windows `--profile fuzz` 各 1,000,000 次、`status=ok`，原始输出、种子与可复现命令见 `docs/fuzz记录-m3-s2f.md`。这只是确定性 fuzz，不是 coverage-guided 或 24h fuzz。
+- Windows workspace 304 tests、WSL Ubuntu-26.04 workspace 309 tests，均 0 失败；两端 fmt/clippy `-D warnings`/release 通过，Rust 与独立 Python v0–v8 均通过，WSL `cfg(unix)` repair 权限/符号链接用例通过；`actionlint` 与 `git diff --check` 通过。
+- 边界：本地未跑远端 CI、`cargo-deny`/`cargo audit`、云主机或移动平台；无性能/体积声明；`repair` 实际分配失败注入仍未验证。未提交、未推送。
+### E-M3-05 rekey、追加世代与 `--shred-old-slot`（M3-S3a 冻结，2026-12-23；仅文档）
 
-- **核心语义**：`rekey` 保留 DEK 与全部数据/清单砖字节（不重写、不重新加密数据），用新凭据（口令/密钥文件/收件人，具体组合由新选项决定）在新的 KeySlot 区重新包装同一 DEK，然后写**追加的新世代**：`generation = 旧 generation + 1`、`prev_superblock = 旧主超块偏移`；本代不新增数据砖（rekey 首批不做增量快照），新砖区空，`brick_dir_offset = prev_superblock + 1024 = 旧文件末尾`（按规格 §4.1/§4.10 世代链），新目录复制全部既有砖条目（砖偏移不变），随后依次为新 FEC 表（如保留）、新 KeySlot 区、可选新签名块、新主/镜像超块；新超块更新 `brick_dir_offset`/`key_slots_offset`/`key_slot_count`/`key_slots_hash`/`fec_table_offset`（如保留）/`signature_offset`/`signature_len`/`flags`/`sb_crc32c`/`sb_mac`，`merkle_root`/`total_bricks`/`manifest_brick`/`manifest_brick_count`/`pad_unit`/`max_decoder_mem_kib`/`max_frame_raw` 不变。精确字节布局、目录/FEC 表复制策略与校验顺序在 S3 冻结并写入 `vectors/v9`。
-- **旧世代兼容与边界**：旧世代字节保留在历史区；未 `--shred-old-slot` 时旧超块（及其旧槽区）仍可解锁旧口令，**rekey 不撤回旧口令**，文档明确“旧 DEK 泄露后旧口令仍可解密历史/当前数据，需重打包换 DEK 或配合销毁旧槽/介质”。`--shred-old-slot` 默认关闭、显式开启并警示不可恢复；S3 冻结其覆盖范围（旧世代的 KeySlot 区字节，是否仅上一代/全部历史槽区）、对旧超块 `key_slots_hash` 一致性的影响、旧口令解锁失败测试与新凭据不受影响测试；不能误伤新槽区/砖/目录/超块。
-- **输出与原子性**：S3 冻结 `rekey` 输出策略（安全默认写新文件/两阶段落盘，不原地覆盖输入；若支持替换需明确风险）；失败不得留下半成品或破坏原归档。
-- **组合语义**：带 FEC 归档：S3 冻结是否保留 FEC 表/parity 砖并复制到新世代（至少不得产生引用不一致；若首批不支持则明确拒绝并返回既有错误码）；带签名归档：rekey 改变超块与 `sb_mac`，**不得沿用旧签名**——S3 冻结为“提供新签名密钥则重签新世代；否则显式丢弃签名并警告/输出未签名新世代”，并加组合负向（旧签名块残留不得被新超块 flags 引用）。FEC/签名与 rekey 的精确组合在 `vectors/v9` 覆盖。
-- **CLI/错误映射/验收**：旧解锁选项、新凭据选项、`--shred-old-slot`、输出路径与 `-p`/`--identity`/`--recipient` 等参数命名在 S3 冻结；错误使用既有错误码（旧/新凭据错 `E_UNLOCK_FAILED`、输出已存在/参数冲突 `E_ARG`、结构/链错误 `E_FORMAT`/`E_MAGIC`/`E_HASH_MISMATCH`/`E_SB_MAC` 等，具体在 S3 表列）；`vectors/v9`（至少 rekey 后新凭据可解、旧凭据未 shred 可解旧超块、shred 后旧凭据不可解且新凭据可解、generation 链/目录/清单不变、超块字段/哈希/MAC 校验）+ 独立 Python + T25 相关负向 + fuzz ≥10^6；M3-A4。
+本条为可实现口径；M3-S3b 起必须按本节实现。若发现实现/现有结构冲突，先停码并另立修订，不得自行变更冻结语义。本冻结不修改 `docs/spec-pakt-1.md`、`vectors/v0..v8` 或 22 个既有错误码。
+
+#### E-M3-05.1 追加布局与保留字节
+
+- 输入须先经当前完整验证路径：签名（若有）、`sb_mac`、目录/FEC/槽区摘要、FEC 表布局、清单及跨字段、全部砖 AEAD/Merkle/内容哈希与每条 `parity_mac`。验证失败不得产生输出。
+- 只追加 generation：`generation = old.generation + 1`（checked；溢出 `E_FORMAT`），`prev_superblock = old_file_len - 1024`（旧主超块偏移；即使读取选中镜像也指向主份）。不追加或重加密砖；DEK、UUID、manifest、砖号与砖内容保持不变。`brick_dir_offset = old_file_len`；新目录逐字节复制完整旧目录，砖 offset/length/flags/排序不变。 前代主份的 magic/version/generation 检查失败时，允许按现有双份选择器回退至同一偏移处的 1024 B 超块对，并核对选中份 generation；两份均不可用仍返回原主份错误。保持 `prev_superblock` 指向主份及历史前缀原样，兼容既有只检查前代主份字段的读取路径。
+- 新目录后依次复制 FEC 表（若存在，原始字节不变）、写新 KeySlot 区、可选 SignatureBlock（5405 B）、新主/镜像超块（各 512 B 且彼此逐字节相同）。有 FEC 时新 FEC offset 指向副本、len/hash 保持不变；无 FEC 时 offset/len/hash 均为 0。新 flags 继承 FEC，plaintext 位由新槽模式决定，SIGNED 按 .3；更新目录/槽/签名偏移、槽数/槽区 hash。`total_bricks`、manifest 定位/数量、`merkle_root`、suite、pad/decoder/frame 限额等语义字段不变；砖目录与 FEC hash 因字节不变而不变。
+- 长度公式：`D = total_bricks * BRICK_DIR_ENTRY_LEN`（冻结条目为 16 B）；`brick_dir_offset = old_file_len`；`fec_len = old.fec_table_len`（无 FEC 为 0）；`key_slots_offset = old_file_len + D + fec_len`；signed 时 `signature_offset = key_slots_offset + new_slots_len`，否则为 0；`new_primary_offset = key_slots_offset + new_slots_len + (signed ? 5405 : 0)`；新文件长度为 `new_primary_offset + 1024`。每个运算 checked，并通过既有 `validate_offsets`。字段定稿后按 CRC → `sb_mac` → 双签顺序计算。
+
+#### E-M3-05.2 凭据与旧世代可用性
+
+- 新世代仅有一个新 KeySlot 区、至少一个槽；沿用现有 KeySlot 编码与 64 KiB 上限，不引入槽类型或依赖。冻结支持新明文单槽、新口令单槽、多收件人槽（kind 4）；不支持 kind 2、多种槽混合、旧槽复制或隐式继承。口令 KDF 参数/默认值沿用当前 pack 槽生成器；若现有接口不能安全生成，则该步阻塞并回修设计，不自创编码。
+- 明文与凭据保护模式互换返回 `E_ARG`。kind 0 固定解包为全零 DEK，明文档包装全零 DEK 也不能为既有砖提供保密性。明文只可保持明文；凭据保护档在口令与收件人模式之间或模式内轮换；转换保护模式须重打包。
+- 未 shred 时完整历史字节保留：旧世代超块、槽区、MAC/签名继续有效，旧凭据可打开对应旧世代；新凭据打开新世代。rekey 不撤销旧凭据；由于复用同一 DEK，DEK 泄露会影响历史与当前砖，须换 DEK 重打包。
+
+#### E-M3-05.3 签名组合
+
+- 旧归档未签名时，新签名可选；提供现有 `PAKSIGN1` 私钥则签新世代，否则不签。旧归档已签名时，必须且只能选 `--sign-key FILE` 或 `--drop-signature`：前者签新超块；后者显式取消新世代 SIGNED 并打印警告。不得沿用旧签名或让新超块引用旧 SignatureBlock；旧块留在历史区仅作旧世代历史字节。
+- 新签名消息、长度与校验顺序沿用 E-M3-03。新签名块紧邻新主超块；shred 先验证输入旧签名，再按本条生成新签或明确丢弃。
+
+#### E-M3-05.4 CLI、输出与 shred
+
+- 冻结语法：`pakt rekey ARCHIVE -o OUT (--old-plaintext | --old-password-file FILE | --old-identity KEYFILE) (--new-plaintext | --new-password-file FILE | --new-recipient PAKT1... [--new-recipient PAKT1...]) [--sign-key FILE | --drop-signature] [--shred-old-slot --confirm-shred-old-slot]`。旧凭据恰好一个；新凭据恰好一个类别，recipient 可重复。禁止 argv 明文密码、不回退 `PAKT_PASSWORD`、不支持旧/新 inline password；`-o` 必填，OUT 不能是输入路径或同一文件身份，目标已存在拒绝。`--sign-key`/`--drop-signature` 互斥；未签源可单独 `--sign-key`，未签源用 `--drop-signature` 为 `E_ARG`。不加 `--force` 或原地输出。
+- 普通输出：同目录唯一临时文件，完整写入并 `sync_all` 后以原子、不可覆盖方式发布新 OUT；发布时目标若已出现，同样返回 `E_ARG`。不得以路径预检加可覆盖 `rename` 代替。平台或文件系统无法保证时失败并清理临时文件。任何失败清理临时文件，源逐字节不变、目标不产生部分文件。
+- shred 仅作用于**新 OUT 副本**。写入前完整解析并枚举从直接前代直到 generation 1 的全部祖先槽区；每个区间按相应旧超块的偏移、长度、count 与链关系 checked 验证。链断裂、世代不连续、槽区越界/重叠或不能安全枚举 → `E_FORMAT`，不创建输出。对每个祖先 KeySlot 区对应字节写零；不擦输入源，不碰新槽、砖（含清单/PARITY）、旧目录/FEC/超块/签名。所有祖先旧 `key_slots_hash` 因此不匹配，历史代旧凭据不能解锁 shred 后的 OUT；新凭据仍须能解锁新代。
+- `--shred-old-slot` 必须与 `--confirm-shred-old-slot` 同时出现；缺确认或孤立确认均 `E_ARG`。写入前 stderr 明示不可逆范围并提示：只改 OUT 内历史槽字节，不擦输入、备份、快照或 SSD/COW 介质残留；不保证物理安全擦除，亦不防回滚到未 shred 的源副本。确认是 CLI 第二开关，不弹交互对话框。
+
+#### E-M3-05.5 错误映射、负向用例与向量
+
+- 只用现有 22 码。参数缺失/重复/冲突、输入输出同文件、目标已存在、confirmation 不匹配、非法收件人 → `E_ARG` exit 2（目标存在须由新命令统一映射为 `E_ARG`）；旧凭据不匹配 → `E_UNLOCK_FAILED` exit 9；主/镜像/历史链 magic → `E_MAGIC` exit 3；版本 → `E_VERSION` exit 4；超块/槽/链/区间/count 字段不一致或 generation overflow → `E_FORMAT` exit 1；槽/目录/FEC 摘要不符 → `E_HASH_MISMATCH` exit 10；旧超块 MAC → `E_SB_MAC` exit 11；brick AEAD/Merkle/内容 hash/parity_mac 依现有 verifier 分别为 `E_BRICK_AUTH`/`E_MERKLE`/`E_HASH_MISMATCH`/`E_BRICK_AUTH`；签名错误 → `E_SIGNATURE` exit 22；IO/权限/temp/sync/rename 失败为现有 CLI I/O exit 2（无 `E_` 码）。新槽须在产出前按槽数和区间解析回读。明文/口令槽还须解锁并与原 DEK 一致，否则 `E_FORMAT`；收件人写入只有公钥，复用既有包装器，并用配套测试身份逐槽验证 DEK 往返，不要求运行时提供新收件人私钥。
+- 每个负向按测试名和错误码断言：CLI 互斥/重复/路径/confirm、坏旧凭据、新槽读回、坏祖先链/magic/version/槽区 overlap/hash/MAC、输入读取/输出写入/sync/rename 失败、签名重签/丢弃组合、FEC 表/PARITY/Merkle 不一致。每种失败均断言源不变、既存目标不变、新目标无半成品且无 `.pakt-tmp-*` 残留。shred 成功另断言所有祖先槽区为零、旧代凭据均失败、新代凭据成功，且覆盖范围外字节逐字节不变。
+- `vectors/v9` 至少：V9.00 无 FEC 基础；V9.01 generation 2/3 未 shred 新旧凭据与目录/砖/清单不变；V9.02 全祖先槽区 shred 后新代可解/旧代不可解并对照 OUT 与源；V9.03 signed 重签；V9.04 signed 显式丢弃；V9.05 FEC 表与 PARITY 砖逐字节保留且新代全校验；V9.06 参数、坏旧凭据、结构错误码负向。含 MANIFEST、README、独立 Python（不调用 Rust）解析链、区间、目录/FEC/KeySlot hash、CRC/`sb_mac`/签名字段、砖字节与精确错误名/数值；另有 Rust conformance 与 CLI 负向。新增解析入口 fuzz ≥1,000,000 次 deterministic 0 panic，不称 coverage-guided/24h。S3b–S3e 完成后按 M3-A4 全门禁验收；本次冻结不等于实现或验证通过。
+#### E-M3-05.6 S3b 内部追加核心本地记录（2026-12-23）
+
+- 已实现内部追加核心：先完整验证输入，再追加 generation 元数据，保留 DEK/UUID/砖/清单，复制目录/FEC，写新槽、可选签名与双超块；未实现 CLI、路径发布或 shred。
+- Windows workspace 316 tests、WSL Ubuntu-26.04 workspace 321 tests；两端 fmt、Clippy `-D warnings`、release、Rust v0–v8 通过。Windows 独立 Python v2/v5 通过；WSL Python 校验未运行，解释器缺少 `argon2`。远端 CI 未运行。
+- 新增 I/O 错误区分：来源 EOF 仍为 `E_TRUNCATED`，真实文件源 OS I/O 错误保留 CLI I/O exit 2，测试 `brick_source_io_errors_keep_io_exit_mapping`。未增加错误码。以上为 S3b 本地阶段记录，不代表 E-M3-05 全部验收；S3c–S3e 仍待完成。
 
 ### E-M3-06 依赖、错误码、测试与 fuzz 实施约定
 

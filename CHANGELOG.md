@@ -4,6 +4,21 @@
 
 ## M3（2026-12-23 ~ ）— 安全能力首批：签名 / FEC·repair / rekey
 
+### M3-S3b 追加世代核心（2026-12-23，本地完成；未提交/推送）
+
+- 新增内部 `append_generation` 核心，先完整验证来源，再写追加世代元数据；保留 DEK、UUID、砖和清单，复制目录/FEC，生成新槽与可选签名，并写入主/镜像超块。覆盖 generation 1→2→3、口令/收件人/明文轮换边界、签名新增/替换/丢弃、FEC 保留、镜像回退、溢出、损坏输入及读写失败。真实 brick-source I/O 错误沿用 CLI I/O exit 2，归档 EOF 为 `E_TRUNCATED`。
+- Windows workspace 316 tests，WSL Ubuntu-26.04 workspace 321 tests；两端 fmt、Clippy `-D warnings`、release 和 Rust v0–v8 通过。独立 Python v0–v8 在 Windows 的 v2/v5 通过；WSL Python 校验未运行，缺少 `argon2` 模块。无远端 CI 结果、性能/体积结论或完整 rekey 签核。
+- S3c CLI/无覆盖文件发布、S3d shred、S3e v9/Python/fuzz 仍待完成。
+
+### M3-S3a rekey 设计冻结（仅文档）
+
+- 冻结 E-M3-05 追加布局、凭据与保护模式约束、签名/FEC、原子无覆盖发布、OUT 内全部祖先槽区写零及双开关确认；同步范围、节奏、交接、backlog、README、错误码和开发进度。S3b 核心已另行实现并记录；CLI/发布、shred、v9 与完整验收仍待后续。
+
+### M3-S2f FEC/repair 一致性验证（2026-12-23，Windows + WSL 本地；未提交/推送，远端 CI 未运行）
+
+- 落盘 V8.00–V8.05；更正 V8.02 的未覆盖砖号为 `[4, 5]`，仅变更向量 JSON 元数据和清单 SHA-256，不改归档字节。独立 Python 从归档解析 FEC 表、目录、清单、校验砖、签名和 Merkle 根，重算 RS 与 `parity_mac`，覆盖修复后逐字节一致及负向错误码。
+- 增加 `fuzz-fec-table` 与 `fuzz-fec-repair`，Windows 确定性运行各 1,000,000 轮（原始输出与可复现命令见 `docs/fuzz记录-m3-s2f.md`）；workflow 已接入 Rust/Python v8 检查，`actionlint` 通过但远端 CI 未触发。Windows/WSL Rust 与独立 Python v0–v8 均通过，workspace 304/309 tests；未改变默认打包字节、规范、旧向量、错误码或依赖。
+
 ### M3-S2e `pakt repair` 原地修复（2026-12-23，本地完成，未推送）
 
 - CLI：新增 `pakt repair ARCHIVE` 与顶层帮助；有密钥模式接受显式 `--plaintext`/`-p|--password`/`--password-file`/`--identity`（任一即 keyed，禁止 `--missing`）；无密钥模式须至少一个 `--missing IDX` 且不读取 `PAKT_PASSWORD`（不自动切 keyed）。`--missing` 严格 ASCII 十进制 u64、拒绝重复/非数字/越界/不在任何条带/清单砖；不接受 `-o`/`--dry-run`/`--threads`/额外位置参数（`E_ARG`）。成功 stdout 固定为 `repaired <N> brick(s) in <ARCHIVE> (keyed; archive verified)` 或 `repaired <N> brick(s) in <ARCHIVE> (no-key: structural repair only; authenticity not verified)`。

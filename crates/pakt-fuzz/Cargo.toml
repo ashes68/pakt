@@ -59,3 +59,11 @@ path = "src/bin/fuzz_dict_solid.rs"
 [[bin]]
 name = "fuzz-signature-block"
 path = "src/bin/fuzz_signature_block.rs"
+
+[[bin]]
+name = "fuzz-fec-table"
+path = "src/bin/fuzz_fec_table.rs"
+
+[[bin]]
+name = "fuzz-fec-repair"
+path = "src/bin/fuzz_fec_repair.rs"

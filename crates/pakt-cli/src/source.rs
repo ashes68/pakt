@@ -8,8 +8,19 @@ use pakt_spec::error::{ErrorCode, PaktError};
 use std::fs::File;
 use std::path::Path;
 
+const SOURCE_IO_OPEN_CONTEXT: &str = "failed to open brick source";
+const SOURCE_IO_STAT_CONTEXT: &str = "failed to stat brick source";
+const SOURCE_IO_READ_CONTEXT: &str = "source positional read failed";
+
 fn source_err(code: ErrorCode, context: &'static str) -> PaktError {
     PaktError::new(code, context)
+}
+
+pub(crate) fn is_source_io_error(error: &PaktError) -> bool {
+    matches!(
+        error.context,
+        SOURCE_IO_OPEN_CONTEXT | SOURCE_IO_STAT_CONTEXT | SOURCE_IO_READ_CONTEXT
+    )
 }
 
 /// Thread-safe positional reader used by the M1 archive layout code.
@@ -60,10 +71,10 @@ pub struct FileSource {
 impl FileSource {
     pub fn open(path: &Path) -> Result<Self, PaktError> {
         let file = File::open(path)
-            .map_err(|_| source_err(ErrorCode::Truncated, "failed to open brick source"))?;
+            .map_err(|_| source_err(ErrorCode::Truncated, SOURCE_IO_OPEN_CONTEXT))?;
         let len = file
             .metadata()
-            .map_err(|_| source_err(ErrorCode::Truncated, "failed to stat brick source"))?
+            .map_err(|_| source_err(ErrorCode::Truncated, SOURCE_IO_STAT_CONTEXT))?
             .len();
         Ok(Self { file, len })
     }
@@ -108,7 +119,7 @@ impl BrickSource for FileSource {
                 .get_mut(done..)
                 .ok_or_else(|| source_err(ErrorCode::Format, "source buffer out of range"))?;
             let n = file_read_at(&self.file, current, remaining)
-                .map_err(|_| source_err(ErrorCode::Truncated, "source positional read failed"))?;
+                .map_err(|_| source_err(ErrorCode::Truncated, SOURCE_IO_READ_CONTEXT))?;
             if n == 0 {
                 return Err(source_err(
                     ErrorCode::Truncated,

@@ -3,7 +3,7 @@
   "id": "V8.02",
   "description": "FEC archive with k=4 r=1 and two trailing data bricks that never reach a full stripe: tail bricks stay out of the FEC table and manifest_brick follows the PARITY region",
   "expected_error": "none",
-  "uncovered_tail_bricks": [2, 3, 4, 5],
+  "uncovered_tail_bricks": [4, 5],
   "secret": "plaintext",
   "fec": {"k": 4, "r": 1, "stripes": 1},
   "pad_unit": 1024,

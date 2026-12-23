@@ -449,6 +449,29 @@ pub fn validate_generation_chain<S: BrickSource + ?Sized>(
     }
     let mut prev = [0u8; SUPERBLOCK_LEN];
     source.read_at(sb.prev_superblock, &mut prev)?;
+    let primary_check = validate_previous_generation(&prev, sb.generation - 1);
+    if primary_check.is_ok() {
+        return Ok(());
+    }
+    // E-M3-05 preserves the old pair byte-for-byte, including a damaged
+    // primary when the source was opened successfully through its mirror.
+    let mut pair = [0u8; SUPERBLOCK_TAIL_LEN];
+    let fallback = source
+        .read_at(sb.prev_superblock, &mut pair)
+        .and_then(|()| {
+            let selected = pakt_spec::superblock::select_from_tail(&pair)?;
+            if selected.superblock.generation != sb.generation - 1 {
+                return Err(format_err("previous superblock generation mismatch"));
+            }
+            Ok(())
+        });
+    fallback.or(primary_check)
+}
+
+fn validate_previous_generation(
+    prev: &[u8; SUPERBLOCK_LEN],
+    expected_generation: u64,
+) -> Result<(), PaktError> {
     if prev[504..SUPERBLOCK_LEN] != SUPERBLOCK_TRAILER_MAGIC {
         return Err(err(
             ErrorCode::Magic,
@@ -465,7 +488,7 @@ pub fn validate_generation_chain<S: BrickSource + ?Sized>(
     let generation = u64::from_le_bytes([
         prev[48], prev[49], prev[50], prev[51], prev[52], prev[53], prev[54], prev[55],
     ]);
-    if generation != sb.generation - 1 {
+    if generation != expected_generation {
         return Err(format_err("previous superblock generation mismatch"));
     }
     Ok(())
