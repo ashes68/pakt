@@ -10,6 +10,7 @@ pub mod cli;
 pub mod cmd;
 pub mod codec;
 pub mod error;
+pub mod fec_writer;
 pub mod fsutil;
 pub mod hexutil;
 pub mod layout;

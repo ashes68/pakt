@@ -6,7 +6,7 @@
 >
 > 2026-12-23 M3-S1 更新：**M3-S1 已按 E-M3-03 冻结并完成实现/推送**（`19c800b` + `d6324db`）——SignatureBlock 5405 B、`PAKSIGN1`、`sign-keygen`/`pack --sign-key`/`sign`/`verify --trust`、`vectors/v7` + 独立 Python + 负向 + `fuzz-signature-block`、`E_SIGNATURE` 22/22 运行时覆盖；CI run `51231463344` 三作业全绿，文档闭合提交 `39b4710` 的 CI run `51235744354` 三作业全绿；M3-S2（FEC/repair，E-M3-04、`vectors/v8`）与 M3-S3（rekey，E-M3-05、`vectors/v9`）尚未开始，下表暂缓项不变。
 >
-> 2026-12-23 M3-S2 更新：**E-M3-04 已冻结；S2a 文档冻结与 S2b 纯数学/格式层已完成**（本地，未推送；Windows 272 tests）；下一步 **S2c `pack --fec` 写出**，之后 S2d 读校验、S2e `repair`、S2f `vectors/v8`/Python/fuzz/文档；`vectors/v8` 尚未生成，E-M3-05 尚未冻结，下表暂缓项不变。
+> 2026-12-23 M3-S2 更新：**E-M3-04 已冻结；S2a 文档冻结、S2b 纯数学/格式层与 S2c `pack --fec` 写出已完成**（本地，未推送；Windows 279 tests）；下一步 **S2d 读取/校验路径**，之后 S2e `repair`、S2f `vectors/v8`/Python/fuzz/文档；`vectors/v8` 尚未生成，E-M3-05 尚未冻结，下表暂缓项不变。
 
 | 项 | 来源 / 决定 | 归属 | 备注 |
 |---|---|---|---|

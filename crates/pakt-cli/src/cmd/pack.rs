@@ -8,6 +8,7 @@ use crate::archive::{M1PackOptions, Secret, M1_DIR_MODE, M1_FILE_MODE, M2_FAST_M
 use crate::cmd::{read_signing_key, resolve_secret, set_once};
 use crate::codec::M1Codec;
 use crate::error::CliError;
+use crate::fec_writer::{FecParams, FEC_DEFAULT_K, FEC_DEFAULT_R};
 use crate::fsutil::{now_ns, random_bytes, system_time_to_ns, write_new_atomic_stream};
 use crate::stream::{
     decide_dict_auto, train_shared_dictionary, DictAutoDecision, M1ArchivePlan, M1StreamEntry,
@@ -25,7 +26,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--sign-key FILE] [--loose-names] [--codec <store|paktlz|zstd|xz>] [--compete] [--content-hash | --no-content-hash] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] [--dict auto] [--isolate] [--dedupe] INPUT...\nnote: --sign-key FILE emits an M3-S1 dual-algorithm SignatureBlock (Ed25519 + ML-DSA-65); --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --codec defaults to store; paktlz selects FAST (4 MiB frames, 8 MiB window); --content-hash is the default and --no-content-hash opts out; --filter may repeat up to 8 in frame-header order; --dict auto trains a shared dictionary and one solid group when >=64 small files, >=1 MiB eligible data and >=30% of manifest entries (paktlz/zstd only; otherwise one-line fallback); --isolate disables shared dictionary, solid groups and dedupe and conflicts with --dedupe; --dedupe is accepted as a no-op in M2";
+const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--sign-key FILE] [--loose-names] [--codec <store|paktlz|zstd|xz>] [--compete] [--content-hash | --no-content-hash] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] [--dict auto] [--isolate] [--dedupe] [--fec | --fec=K,R] INPUT...\nnote: --sign-key FILE emits an M3-S1 dual-algorithm SignatureBlock (Ed25519 + ML-DSA-65); --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --codec defaults to store; paktlz selects FAST (4 MiB frames, 8 MiB window); --content-hash is the default and --no-content-hash opts out; --filter may repeat up to 8 in frame-header order; --dict auto trains a shared dictionary and one solid group when >=64 small files, >=1 MiB eligible data and >=30% of manifest entries (paktlz/zstd only; otherwise one-line fallback); --isolate disables shared dictionary, solid groups and dedupe and conflicts with --dedupe; --dedupe is accepted as a no-op in M2; --fec enables Reed-Solomon FEC (bare --fec = 16,2; --fec=K,R requires k in 4..=64, r in 1..=8, k+r<=255; at least one complete stripe is required)";
 const MAX_ARCHIVE_PATH_LEN: usize = 4096;
 const MAX_WALK_DEPTH: usize = 256;
 const STREAM_READ_BUF: usize = 1024 * 1024;
@@ -54,6 +55,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut isolate = false;
     let mut dedupe = false;
     let mut sign_key: Option<String> = None;
+    let mut fec: Option<FecParams> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
@@ -184,6 +186,21 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::arg("missing value for --sign-key"))?;
                 set_once(&mut sign_key, value.clone(), "--sign-key")?;
             }
+            "--fec" => {
+                if fec.is_some() {
+                    return Err(CliError::arg("duplicate option --fec"));
+                }
+                fec = Some(
+                    FecParams::new(FEC_DEFAULT_K, FEC_DEFAULT_R)
+                        .map_err(|_| CliError::arg("invalid default --fec parameters"))?,
+                );
+            }
+            other if other.starts_with("--fec=") => {
+                if fec.is_some() {
+                    return Err(CliError::arg("duplicate option --fec"));
+                }
+                fec = Some(parse_fec_arg(&other["--fec=".len()..])?);
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::arg(format!("unknown option {other}")));
             }
@@ -225,7 +242,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         })
         .collect();
     let codec = codec.unwrap_or(M1Codec::Store);
-    let plan = match decide_dict_auto(&entries, dict_auto, true, isolate, codec) {
+    let mut plan = match decide_dict_auto(&entries, dict_auto, true, isolate, codec) {
         None => M1ArchivePlan::default(),
         Some(DictAutoDecision::Fallback(reason)) => {
             eprintln!("--dict auto fallback: {reason}");
@@ -255,9 +272,11 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             M1ArchivePlan {
                 dictionary: Some(dictionary),
                 solid_members: members,
+                fec: None,
             }
         }
     };
+    plan.fec = fec;
 
     let created_ns = now_ns();
     let uuid = random_bytes::<16>()?;
@@ -336,6 +355,30 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         summary.archive_len
     );
     Ok(())
+}
+
+fn parse_fec_arg(value: &str) -> Result<FecParams, CliError> {
+    let invalid = || {
+        CliError::arg(
+            "invalid --fec=K,R (expected decimal K,R with k in 4..=64, r in 1..=8, k+r<=255)",
+        )
+    };
+    let mut parts = value.split(',');
+    let k_text = parts.next().ok_or_else(invalid)?;
+    let r_text = parts.next().ok_or_else(invalid)?;
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    if k_text.is_empty()
+        || r_text.is_empty()
+        || !k_text.bytes().all(|b| b.is_ascii_digit())
+        || !r_text.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let k = k_text.parse::<u16>().map_err(|_| invalid())?;
+    let r = r_text.parse::<u16>().map_err(|_| invalid())?;
+    FecParams::new(k, r).map_err(|_| invalid())
 }
 
 fn parse_filter_arg(value: &str) -> Result<FilterSpec, CliError> {

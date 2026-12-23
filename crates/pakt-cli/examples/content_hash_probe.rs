@@ -97,6 +97,7 @@ fn sample(
         M1ArchivePlan {
             dictionary: Some(corpus.dictionary.clone()),
             solid_members: (0..FILES).collect(),
+            fec: None,
         }
     } else {
         M1ArchivePlan::default()

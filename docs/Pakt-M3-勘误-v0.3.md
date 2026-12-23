@@ -138,7 +138,7 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
 
 ### E-M3-04 FEC 表、RS(2^8) 条带与原地 repair（M3-S2 冻结）
 
-状态：**2026-12-23 M3-S2a 冻结**。实现按 M3-S2b–S2f 分步落地；未冻结前不写 FEC 实现、不生成 `vectors/v8`；不改变任何既有冻结字节、`vectors/v0..v7` 与 22 个错误码。
+状态：**2026-12-23 M3-S2a 冻结**。实现按 M3-S2b–S2f 分步落地；未冻结前不写 FEC 实现、不生成 `vectors/v8`；不改变任何既有冻结字节、`vectors/v0..v7` 与 22 个错误码。S2b/S2c 已完成（2026-12-23 本地，未推送）。
 
 #### E-M3-04.1 数学、FEC 表字节布局与规范冲突处置
 
@@ -238,7 +238,13 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
   - `crates/pakt-spec/src/superblock.rs`：`Superblock::validate` 的 FEC 长度规则改为 `flags.bit1=1 → len>=68 && (len-4)%64==0`；更新旧 FEC 偏移单测（68 B 表）并新增长度正负向单测。`crates/pakt-crypto/src/fec.rs`：`ParityMacHasher` 流式 keyed BLAKE3（派生 `K_fec` 后清零临时 key）、一次性 `parity_mac` 与常量时间 `verify_parity_mac`（形状/块长非法 `E_FORMAT`，MAC 不符 `E_BRICK_AUTH`）；明文零 DEK 同公式。
   - 验证：规范向量 `(01,02,03,04)→(D6,36)`、`(FF,00,AA,55)→(58,BD)` 通过；`k∈{4,7,16,32,64}` × `r∈{1,2,3,4,6,8}` 代表组合随机数据编码 + 缺失 ≤r/混合数据 parity 恢复、>r/坏形状拒绝、GF 域律与逆元、FEC 表严格字节/非法字段/顺序/静态布局负向、`parity_mac` 独立 Python 固定向量与流式/篡改负向。Windows workspace **272 tests**（255→272；新增 17），fmt/clippy `-D warnings` 通过；既有 CLI/默认字节/`vectors/v0..v7`/22 错误码未改（仅 S1 历史 FEC 占位测试把 64 改为合法 68 表长以保持 `E_SUITE_UNSUPPORTED`）。
   - 边界与待办：本步仅库层，未接入 CLI 打包/读取/修复；`vectors/v8` 未生成；S2c–S2f 待办；未重跑 WSL/CI，未推送远程。
-- **M3-S2c–S2f**：待实现并回填。
+- **2026-12-23 M3-S2c（`pack --fec` 写出，已完成；本地提交，未推送）**：
+  - `crates/pakt-cli/src/fec_writer.rs`（新增，内部模块）：`FecParams::new/validate`（`k∈[4,64]`、`r∈[1,8]`、`k+r≤255`，非法映射 `E_ARG`）、条带增量 `FecWriter`（`observe_data_brick` 按段累积 `r×L` 奇偶，满 k 块即算 `parity_mac` 并写入临时 `ParitySpool`，`end_segment` 丢弃不足 k 的尾段，`finish_data` 填实 `parity_start_brick=D+j*r` 并生成 `FecTable`，无完整条带返回 `E_ARG`）与顺序读取 `read_next_parity`；临时 spool 在系统临时目录独立文件、`Drop` 清理。
+  - `crates/pakt-cli/src/stream.rs`：`M1ArchivePlan.fec: Option<FecParams>`（默认 `None`）；`M1StreamingArchive` 接入 `FecWriter`，拆分 `append_brick/emit_data_brick/emit_manifest_brick/emit_parity_brick`；段边界为字典砖（`--dict auto` 下独立成长度 1 段不建条带）、SOLID 组（不跨组，`end_file` 收段）、非 SOLID 连续数据砖极大段；`finish()` 在数据砖后写出全部 PARITY 砖，`manifest_brick=D+S*r`，`fec_table_offset=brick_dir_offset+16*total_bricks`、`fec_table_len=4+64S`、`fec_table_hash=BLAKE3(FEC 表)`、`key_slots_offset=fec_table_offset+fec_table_len`，超块 `flags.bit1=1` 并保持 `seal_superblock`/`validate_offsets`，写盘序为砖区→目录→FEC 表→槽区→（如签名）→超块对；无 `--fec` 路径偏移/字节不变。
+  - `crates/pakt-cli/src/cmd/pack.rs` / `cli.rs`：新增 `--fec`（bare 默认 `16,2`）与 `--fec=K,R`，重复/语法/范围非法或无完整条带返回 `E_ARG`（失败不留输出/临时文件）；`--fec` 不消费下一个独立参数；`pakt --help`/`pakt pack --help` 同步列出两种形式；`M1ArchivePlan` 字面量（`stream.rs` 测试、`vectors_v3.rs`、`examples/content_hash_probe.rs`）补 `fec: None`。
+  - 测试与验证：新增 `crates/pakt-cli/tests/fec_pack.rs` 4 项（帮助列出两种形式；非法选项/重复/无完整条带/不消费下一参数均 `E_ARG` exit 2 且无输出；4×4 MiB 零文件 `--fec=4,2` 独立解析超块偏移/目录/FEC 表/槽区 hash/全部砖头/Merkle/`encode_parity`/`parity_mac` 并通过 `--sign-key` 与口令组合；5 文件尾砖不覆盖与 `--dict auto --fec` 段边界/bare 默认 16,2）；新增 `fec_writer` 单测 2 项（增量奇偶与一次性对齐、分段重置/尾段丢弃）与 `stream` 固实组段边界单测 1 项。Windows workspace **279 tests**（272→279，全部通过），`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、`cargo build --release --workspace --locked --offline`、`python tools\verify_vectors_v7.py`（v0–v7 冻结回归）、`git diff --check` 通过；未改 `docs/spec-pakt-1.md`、`vectors/v0..v7`、22 错误码、依赖或默认打包字节；未生成 `vectors/v8`；未重跑 WSL/云主机/CI，未推送。
+  - 边界：本步仅写出；读取/校验路径仍识别 `flags.bit1` 即返回 `E_SUITE_UNSUPPORTED`（exit 7），`verify/list/extract/sign` 的 FEC 正/负向支持留 S2d；新测试中的 `parse_fec_archive` 是独立测试解析辅助，不进入库 API。S2c 计划的“带 `--fec` 归档可通过自身解析/校验”以该独立结构解析与 `encode_parity`/`parity_mac` 重算证据闭合，不改变 `pakt verify` 当前拒绝行为。
+- **M3-S2d–S2f**：待实现并回填。
 ### E-M3-05 rekey、追加世代与 `--shred-old-slot`（待 M3-S3 冻结精确字节/CLI）
 
 M3-S0 已确认的边界（设计参考规格 v0.7 §4.1/§4.4/§4.10/§5.1）：

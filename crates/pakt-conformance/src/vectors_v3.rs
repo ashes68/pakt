@@ -654,6 +654,7 @@ fn build_v302() -> Result<VectorFile, PaktError> {
     let plan = M1ArchivePlan {
         dictionary: Some(dictionary.clone()),
         solid_members: vec![0, 1, 2],
+        fec: None,
     };
     let mut writer = M1StreamingArchive::new_with_plan(
         Vec::new(),

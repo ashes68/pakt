@@ -4,6 +4,13 @@
 
 ## M3（2026-12-23 ~ ）— 安全能力首批：签名 / FEC·repair / rekey
 
+### M3-S2c `pack --fec` 写出（2026-12-23，本地完成，未推送）
+
+- CLI：`pakt pack`/`pakt --help` 新增 `--fec`（bare 默认 `16,2`）与 `--fec=K,R`；`k∈[4,64]`、`r∈[1,8]`、`k+r≤255`，恰好一个逗号/纯 ASCII 十进制无符号且不允许空格/正负号；重复（bare/value/混用）、非法或无完整条带返回 `E_ARG`（exit 2），失败不留输出/临时文件；`--fec` 不消费下一独立参数；默认关闭。
+- 写出：新增内部 `crates/pakt-cli/src/fec_writer.rs`（`FecParams`/`FecWriter`/临时 `ParitySpool`；按段增量累积 `r×L` 奇偶，满 k 计算 `parity_mac` 与 FEC 表条目并落 spool，尾段丢弃）；`stream.rs` 按 SOLID 组/非 SOLID 连续段切条带（字典砖默认独立长度 1 段不覆盖、条带不跨组），数据砖→PARITY 砖（`flags=0x0001`、`stored_len=L`、裸奇偶）→清单砖（`manifest_brick=D+S*r`），FEC 表置于目录与槽区之间，超块填实 `flags.bit1`/`fec_table_offset`/`fec_table_len`/`fec_table_hash`/`key_slots_offset`，保持签名块与 `seal_superblock`/`validate_offsets`；不加 `--fec` 路径逐字节不变。
+- 测试：新增 `crates/pakt-cli/tests/fec_pack.rs` 4 项（帮助两形式；非法/重复/无条带/不消费下一参数 `E_ARG` 无输出；4×4 MiB `--fec=4,2` 独立解析结构/目录/FEC 表/哈希/砖头/Merkle/`encode_parity`/`parity_mac` 与 `--sign-key`/口令组合；5 文件尾砖与 `--dict auto` 段边界/bare 默认 16,2）；新增 `fec_writer` 单测 2 项、`stream` 固实组段边界单测 1 项；Windows workspace **279 tests**（272→279）。
+- 门禁/边界：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、`cargo build --release --workspace --locked --offline`、`python tools\verify_vectors_v7.py`、`git diff --check` 通过；未改 `docs/spec-pakt-1.md`/`vectors/v0..v7`/22 错误码/默认打包字节/依赖；读取路径对 FEC 仍 `E_SUITE_UNSUPPORTED`（S2d 才开放），`vectors/v8` 未生成，未跑 WSL/云主机/CI，未推送。
+
 ### M3-S2b 纯数学与格式层（2026-12-23，本地完成，未推送）
 
 - `pakt-spec::fec`：GF(2^8)（`0x11D`/α=2）乘法/求逆与系统 RS(k+r,k) 系数矩阵/单字节向量/分块编码；`ErasurePlan` 与 `decode_erasures`（≤r 擦除恢复、>r/幸存不足 k 拒绝）；FEC 表 64 B 条目与 `4+64N` 编解码、`stripe_id` 严格升序（`E_CANON`）、目录↔FEC 表静态布局校验（块长范围/`block_len=max(数据砖 stored_len)`/边界/重叠/清单位置/PARITY flags 与数量/无未引用 PARITY）；PARITY 砖头辅助构造。

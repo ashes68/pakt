@@ -13,6 +13,7 @@ use crate::archive::{
     M1_MAX_DECODER_MEM_KIB,
 };
 use crate::codec::{effective_mem_limit, M1Codec};
+use crate::fec_writer::{FecParams, FecWriter, FecWriterError};
 use crate::layout::{
     brick_mem_need_kib_for_encoded_frames, decode_dictionary_frame, decode_single_frame_raw,
     parse_brick_frames_observed, parse_brick_frames_with_dicts, read_brick_budgeted,
@@ -26,13 +27,14 @@ use pakt_crypto::derive;
 use pakt_crypto::hash::{blake3_hash, sb_mac, KeyedHasher};
 use pakt_crypto::merkle::{leaf_hash, merkle_root};
 use pakt_crypto::signature::SigningKeyPair;
-use pakt_spec::brick::BRICK_FLAG_PARITY;
+use pakt_spec::brick::{BrickHeader, BRICK_FLAG_PARITY};
 use pakt_spec::consts::{
     BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, FORMAT_VERSION, KEYSLOT_FIXED_LEN, MAX_BRICK_STORED,
     SUITE_ID_XCHACHA20_POLY1305, SUPERBLOCK_LEN, SUPERBLOCK_TAIL_LEN,
 };
 use pakt_spec::directory::DirectoryEntry;
 use pakt_spec::error::{ErrorCode, PaktError};
+use pakt_spec::fec::{parity_brick_header, FecTable};
 use pakt_spec::frame::FilterChain;
 use pakt_spec::manifest::{
     decode_manifest, encode_manifest_with_extensions, DictEntry, Extent, FileEntry, Meta,
@@ -143,6 +145,8 @@ pub struct M1StreamSummary {
 pub struct M1ArchivePlan {
     pub dictionary: Option<Vec<u8>>,
     pub solid_members: Vec<usize>,
+    /// Optional M3 FEC parameters for `pack --fec` (E-M3-04).
+    pub fec: Option<FecParams>,
 }
 
 pub const DICT_AUTO_MIN_FILES: usize = 64;
@@ -276,6 +280,7 @@ pub struct M1StreamingArchive<W: Write> {
     solid_brick_count: u64,
     solid_groups: Vec<SolidGroup>,
     non_solid_started: bool,
+    fec_writer: Option<FecWriter>,
 }
 
 impl<W: Write> M1StreamingArchive<W> {
@@ -376,6 +381,10 @@ impl<W: Write> M1StreamingArchive<W> {
             &zero_dek,
             DEFAULT_ARGON2,
         )?;
+        let fec_writer = match plan.fec {
+            Some(params) => Some(FecWriter::new(params, dek_ref)?),
+            None => None,
+        };
         let archive = Self {
             writer,
             options: *options,
@@ -424,6 +433,7 @@ impl<W: Write> M1StreamingArchive<W> {
             solid_brick_count: 0,
             solid_groups: Vec::new(),
             non_solid_started: false,
+            fec_writer,
         };
         Ok(archive)
     }
@@ -449,9 +459,12 @@ impl<W: Write> M1StreamingArchive<W> {
             self.options.max_frame_raw,
             FilterChain::empty(),
         )?;
-        let dict_index = self.emit_brick(vec![frame])?;
+        let dict_index = self.emit_data_brick(vec![frame])?;
         self.dict_brick_index = Some(dict_index);
         self.dict_ref = 1;
+        if !self.solid_members.is_empty() {
+            self.fec_end_segment();
+        }
         Ok(())
     }
 
@@ -588,6 +601,7 @@ impl<W: Write> M1StreamingArchive<W> {
                     first_brick,
                     brick_count: self.solid_brick_count,
                 });
+                self.fec_end_segment();
             }
         } else {
             if !self.pending.is_empty() {
@@ -637,7 +651,10 @@ impl<W: Write> M1StreamingArchive<W> {
             )
             .into());
         }
-        let brick_index = self.emit_brick(vec![frame])?;
+        if self.solid_brick_count == 0 {
+            self.fec_end_segment();
+        }
+        let brick_index = self.emit_data_brick(vec![frame])?;
         if self.solid_first_brick.is_none() {
             self.solid_first_brick = Some(brick_index);
         }
@@ -742,31 +759,73 @@ impl<W: Write> M1StreamingArchive<W> {
         Ok(())
     }
 
-    fn emit_brick(&mut self, frames: Vec<Vec<u8>>) -> Result<u64, StreamError> {
+    fn append_brick(&mut self, header: BrickHeader, payload: &[u8]) -> Result<u64, StreamError> {
+        let index =
+            u64::try_from(self.sealed_dir.len()).map_err(|_| format_err("brick index overflow"))?;
+        if header.brick_index != index {
+            return Err(format_err("brick index does not match writer position").into());
+        }
+        let mut header_bytes = [0u8; BRICK_HEADER_LEN];
+        if header.encode(&mut header_bytes)? != BRICK_HEADER_LEN {
+            return Err(format_err("brick header length mismatch").into());
+        }
+        let offset = self.next_offset;
+        self.writer.write_all(&header_bytes)?;
+        self.writer.write_all(payload)?;
+        self.sealed_dir.push(DirectoryEntry {
+            brick_offset: offset,
+            stored_len: header.stored_len,
+            flags: header.flags,
+            reserved: header.reserved,
+        });
+        self.leaves.push(leaf_hash(&header, payload)?);
+        self.next_offset = offset
+            .checked_add(BRICK_HEADER_LEN as u64)
+            .and_then(|v| v.checked_add(payload.len() as u64))
+            .ok_or_else(|| format_err("brick offset overflow"))?;
+        Ok(index)
+    }
+
+    fn seal_and_append_brick(
+        &mut self,
+        frames: Vec<Vec<u8>>,
+    ) -> Result<(u64, Vec<u8>), StreamError> {
         let plaintext = build_m1_brick_plaintext(&frames, self.pad)?;
         let index =
             u64::try_from(self.sealed_dir.len()).map_err(|_| format_err("brick index overflow"))?;
         let sealed = seal_brick(&self.dek, index, 0, &plaintext)?;
-        let mut header = [0u8; BRICK_HEADER_LEN];
-        if sealed.header.encode(&mut header)? != BRICK_HEADER_LEN {
-            return Err(format_err("brick header length mismatch").into());
+        let header = sealed.header;
+        let index = self.append_brick(header, &sealed.payload)?;
+        Ok((index, sealed.payload))
+    }
+
+    fn emit_data_brick(&mut self, frames: Vec<Vec<u8>>) -> Result<u64, StreamError> {
+        let (index, payload) = self.seal_and_append_brick(frames)?;
+        if let Some(fec) = self.fec_writer.as_mut() {
+            fec.observe_data_brick(index, &payload)
+                .map_err(FecWriterError::into_stream)?;
         }
-        let offset = self.next_offset;
-        self.writer.write_all(&header)?;
-        self.writer.write_all(&sealed.payload)?;
-        self.sealed_dir.push(DirectoryEntry {
-            brick_offset: offset,
-            stored_len: sealed.header.stored_len,
-            flags: sealed.header.flags,
-            reserved: sealed.header.reserved,
-        });
-        self.leaves
-            .push(leaf_hash(&sealed.header, &sealed.payload)?);
-        self.next_offset = offset
-            .checked_add(BRICK_HEADER_LEN as u64)
-            .and_then(|v| v.checked_add(sealed.payload.len() as u64))
-            .ok_or_else(|| format_err("brick offset overflow"))?;
         Ok(index)
+    }
+
+    fn emit_manifest_brick(&mut self, frames: Vec<Vec<u8>>) -> Result<u64, StreamError> {
+        let (index, _payload) = self.seal_and_append_brick(frames)?;
+        Ok(index)
+    }
+
+    fn emit_parity_brick(&mut self, payload: &[u8]) -> Result<u64, StreamError> {
+        let index =
+            u64::try_from(self.sealed_dir.len()).map_err(|_| format_err("brick index overflow"))?;
+        let block_len = u32::try_from(payload.len())
+            .map_err(|_| format_err("FEC parity payload length overflow"))?;
+        let header = parity_brick_header(index, block_len)?;
+        self.append_brick(header, payload)
+    }
+
+    fn fec_end_segment(&mut self) {
+        if let Some(fec) = self.fec_writer.as_mut() {
+            fec.end_segment();
+        }
     }
 
     fn flush_brick(&mut self) -> Result<(), StreamError> {
@@ -776,7 +835,7 @@ impl<W: Write> M1StreamingArchive<W> {
         let frames = std::mem::take(&mut self.current_frames);
         self.current_raw = 0;
         self.current_plain = 0;
-        self.emit_brick(frames)?;
+        self.emit_data_brick(frames)?;
         Ok(())
     }
 
@@ -793,6 +852,28 @@ impl<W: Write> M1StreamingArchive<W> {
         self.extents
             .sort_unstable_by_key(|e| (e.entry_index, e.brick_index, e.raw_offset));
         let data_bricks = self.sealed_dir.len() as u64;
+        let fec_table: Option<FecTable> = if self.fec_writer.is_some() {
+            let table = {
+                let fec = self.fec_writer.as_mut().expect("FEC writer checked above");
+                fec.finish_data(data_bricks)
+                    .map_err(FecWriterError::into_stream)?
+            };
+            for entry in &table.entries {
+                let block_len = usize::try_from(entry.block_len)
+                    .map_err(|_| format_err("FEC block_len overflow"))?;
+                for _ in 0..entry.parity_count {
+                    let payload = {
+                        let fec = self.fec_writer.as_mut().expect("FEC writer checked above");
+                        fec.read_next_parity(block_len)
+                            .map_err(FecWriterError::into_stream)?
+                    };
+                    self.emit_parity_brick(&payload)?;
+                }
+            }
+            Some(table)
+        } else {
+            None
+        };
 
         let mut sums: Vec<u64> = vec![0u64; self.entries.len()];
         for extent in &self.extents {
@@ -867,7 +948,7 @@ impl<W: Write> M1StreamingArchive<W> {
         )?;
         manifest.truncate(written);
 
-        let manifest_brick = data_bricks;
+        let manifest_brick = self.sealed_dir.len() as u64;
         let mut manifest_brick_count = 0u32;
         let manifest_limit_kib = self.decoder_limit_kib();
         for chunk in manifest.chunks(self.max_raw) {
@@ -891,7 +972,7 @@ impl<W: Write> M1StreamingArchive<W> {
                 )
                 .into());
             }
-            self.emit_brick(vec![frame])?;
+            self.emit_manifest_brick(vec![frame])?;
             manifest_brick_count = manifest_brick_count
                 .checked_add(1)
                 .ok_or_else(|| err(ErrorCode::Quota, "manifest brick count overflow"))?;
@@ -911,9 +992,29 @@ impl<W: Write> M1StreamingArchive<W> {
                 return Err(format_err("directory entry length mismatch").into());
             }
         }
-        let key_slots_offset = brick_dir_offset
-            .checked_add(brick_dir.len() as u64)
-            .ok_or_else(|| format_err("key slots offset overflow"))?;
+        let brick_dir_len = brick_dir.len() as u64;
+        let (fec_table_bytes, fec_table_offset, fec_table_len, fec_table_hash, key_slots_offset) =
+            match &fec_table {
+                Some(table) => {
+                    let bytes = table.encode()?;
+                    let len = u32::try_from(bytes.len())
+                        .map_err(|_| err(ErrorCode::Quota, "FEC table length exceeds u32 field"))?;
+                    let offset = brick_dir_offset
+                        .checked_add(brick_dir_len)
+                        .ok_or_else(|| format_err("FEC table offset overflow"))?;
+                    let hash = blake3_hash(&bytes);
+                    let key_offset = offset
+                        .checked_add(u64::from(len))
+                        .ok_or_else(|| format_err("key slots offset overflow"))?;
+                    (Some(bytes), offset, len, hash, key_offset)
+                }
+                None => {
+                    let key_offset = brick_dir_offset
+                        .checked_add(brick_dir_len)
+                        .ok_or_else(|| format_err("key slots offset overflow"))?;
+                    (None, 0, 0, [0u8; 32], key_offset)
+                }
+            };
         let key_slots_end = key_slots_offset
             .checked_add(self.slots.len() as u64)
             .ok_or_else(|| format_err("superblock offset overflow"))?;
@@ -938,7 +1039,9 @@ impl<W: Write> M1StreamingArchive<W> {
         let sb_base = Superblock {
             format_version: FORMAT_VERSION,
             suite_id: SUITE_ID_XCHACHA20_POLY1305,
-            flags: self.sb_flags | if signed { SB_FLAG_SIGNED } else { 0 },
+            flags: self.sb_flags
+                | if signed { SB_FLAG_SIGNED } else { 0 }
+                | if fec_table.is_some() { SB_FLAG_FEC } else { 0 },
             total_bricks,
             manifest_brick,
             manifest_brick_count,
@@ -951,8 +1054,8 @@ impl<W: Write> M1StreamingArchive<W> {
             key_slot_count: self.key_slot_count,
             max_decoder_mem_kib: self.options.max_decoder_mem_kib,
             max_frame_raw: self.options.max_frame_raw,
-            fec_table_offset: 0,
-            fec_table_len: 0,
+            fec_table_offset,
+            fec_table_len,
             signature_offset,
             signature_len: if signed {
                 SIGNATURE_BLOCK_LEN as u32
@@ -961,7 +1064,7 @@ impl<W: Write> M1StreamingArchive<W> {
             },
             sb_crc32c: 0,
             brick_dir_hash,
-            fec_table_hash: [0u8; 32],
+            fec_table_hash,
             key_slots_hash,
             sb_mac: [0u8; 32],
         };
@@ -970,6 +1073,9 @@ impl<W: Write> M1StreamingArchive<W> {
         let final_sb = Superblock::from_bytes(&sb_bytes)?;
         final_sb.validate_offsets(file_len, self.slots.len() as u64)?;
         self.writer.write_all(&brick_dir).map_err(StreamError::Io)?;
+        if let Some(bytes) = fec_table_bytes.as_deref() {
+            self.writer.write_all(bytes).map_err(StreamError::Io)?;
+        }
         self.writer
             .write_all(&self.slots)
             .map_err(StreamError::Io)?;
@@ -2717,6 +2823,7 @@ mod tests {
         let plan = M1ArchivePlan {
             dictionary: Some(shared.clone()),
             solid_members: vec![0, 1, 2],
+            fec: None,
         };
         let mut archive = M1StreamingArchive::new_with_plan(
             Vec::new(),
@@ -2785,6 +2892,86 @@ mod tests {
         for idx in 0..4 {
             assert_eq!(full.entries[idx].data, payloads[idx]);
         }
+    }
+
+    #[test]
+    fn fec_solid_group_is_one_segment_and_excludes_dictionary_brick() {
+        let entries: Vec<M1StreamEntry> = (0..16)
+            .map(|i| M1StreamEntry {
+                path: format!("f{i:02}.bin"),
+                kind: 1,
+                size: 50,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            })
+            .collect();
+        let options = M1PackOptions {
+            codec: M1Codec::PaktLz,
+            max_frame_raw: 200,
+            ..M1PackOptions::default()
+        };
+        let zero = [0u8; 32];
+        let plan = M1ArchivePlan {
+            dictionary: Some(vec![0x41; 32]),
+            solid_members: (0..16).collect(),
+            fec: Some(FecParams::new(4, 1).unwrap()),
+        };
+        let mut archive = M1StreamingArchive::new_with_plan(
+            Vec::new(),
+            &entries,
+            &options,
+            M1StreamMeta {
+                created_ns: TS,
+                uuid: UUID,
+                salt: SALT,
+                dek: &zero,
+                secret: Secret::Plaintext,
+                signing_key: None,
+            },
+            plan,
+        )
+        .unwrap();
+        for idx in 0..16 {
+            archive.begin_file(idx).unwrap();
+            archive
+                .push_file_chunk(&[b'a' + (idx as u8 % 26); 50])
+                .unwrap();
+            archive.end_file().unwrap();
+        }
+        let (bytes, summary) = archive.finish().unwrap();
+        assert_eq!(summary.data_bricks, 5, "dictionary + four solid bricks");
+        assert_eq!(summary.manifest_brick, 6);
+        assert_eq!(
+            summary.total_bricks,
+            6 + u64::from(summary.manifest_brick_count)
+        );
+        let sb = Superblock::from_bytes(&bytes[bytes.len() - 1024..bytes.len() - 512]).unwrap();
+        assert_ne!(sb.flags & SB_FLAG_FEC, 0);
+        assert_eq!(sb.fec_table_len, 68);
+        let fec_start = sb.fec_table_offset as usize;
+        let table = pakt_spec::fec::FecTable::decode(&bytes[fec_start..fec_start + 68]).unwrap();
+        assert_eq!(table.entries.len(), 1);
+        let entry = &table.entries[0];
+        assert_eq!((entry.data_count, entry.parity_count), (4, 1));
+        assert_eq!(entry.data_start_brick, 1, "dictionary brick excluded");
+        assert_eq!(entry.parity_start_brick, 5);
+        let mut directory = Vec::new();
+        for i in 0..sb.total_bricks as usize {
+            let off = sb.brick_dir_offset as usize + i * 16;
+            directory.push(DirectoryEntry::decode(&bytes[off..off + 16]).unwrap());
+        }
+        table
+            .validate_directory_layout(
+                sb.total_bricks,
+                sb.manifest_brick,
+                sb.manifest_brick_count,
+                &directory,
+            )
+            .unwrap();
+        assert_eq!(directory[0].flags, 0);
+        assert_eq!(directory[1].flags, 0);
+        assert_eq!(directory[5].flags, BRICK_FLAG_PARITY);
+        assert_eq!(directory[6].flags, 0);
     }
 
     #[test]
@@ -3024,6 +3211,7 @@ mod tests {
             M1ArchivePlan {
                 dictionary: Some(shared),
                 solid_members: vec![0, 1, 2],
+                fec: None,
             },
         )
         .unwrap();
