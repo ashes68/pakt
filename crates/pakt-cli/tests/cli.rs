@@ -111,6 +111,14 @@ fn modified_ns(path: &Path) -> i128 {
     time.duration_since(UNIX_EPOCH).unwrap().as_nanos() as i128
 }
 
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_windows_readonly(path: &Path) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
 #[test]
 fn cli_plaintext_pack_inspect_verify_extract() {
     let dir = TestDir::new("plain");
@@ -2181,4 +2189,124 @@ fn cli_threads_validate_and_match_single_thread_outputs() {
     assert!(!par.status.success());
     assert_eq!(seq.status.code(), par.status.code());
     assert_eq!(stderr(&seq), stderr(&par));
+}
+
+#[test]
+fn cli_version_matches_package_and_help_lists_filter() {
+    let out = run(&["--version"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        format!("pakt {} (PAKT-1)", env!("CARGO_PKG_VERSION"))
+    );
+    let out = run(&["--help"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("--filter"), "{}", stdout(&out));
+}
+
+#[test]
+fn cli_extract_restores_archived_file_and_directory_modes() {
+    use pakt_cli::archive::{
+        build_m1_archive, M1PackEntry, M1PackInput, Secret, M1_DIR_MODE, M1_FILE_MODE,
+    };
+
+    let dir = TestDir::new("modes");
+    let ts = 1_700_000_000_000_000_000i64;
+    let entries = [
+        M1PackEntry {
+            path: "dir",
+            kind: 2,
+            data: b"",
+            mode: 0o750,
+            mtime_ns: ts,
+        },
+        M1PackEntry {
+            path: "dir/nested.txt",
+            kind: 1,
+            data: b"nested",
+            mode: 0o640,
+            mtime_ns: ts,
+        },
+        M1PackEntry {
+            path: "readonly.txt",
+            kind: 1,
+            data: b"read only",
+            mode: 0o444,
+            mtime_ns: ts,
+        },
+        M1PackEntry {
+            path: "run.sh",
+            kind: 1,
+            data: b"#!/bin/sh\necho ok\n",
+            mode: 0o755,
+            mtime_ns: ts,
+        },
+    ];
+    let zero_dek = [0u8; 32];
+    let input = M1PackInput {
+        entries: &entries,
+        created_ns: ts,
+        uuid: [0x11; 16],
+        salt: [0x22; 32],
+        dek: &zero_dek,
+        secret: Secret::Plaintext,
+    };
+    let archive = dir.path().join("modes.pakt");
+    fs::write(&archive, build_m1_archive(&input).unwrap()).unwrap();
+    let out_dir = dir.path().join("out");
+    let out = run(
+        &[
+            "extract",
+            archive.to_str().unwrap(),
+            "-C",
+            out_dir.to_str().unwrap(),
+            "--plaintext",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        fs::read(out_dir.join("run.sh")).unwrap(),
+        b"#!/bin/sh\necho ok\n"
+    );
+    assert_eq!(
+        fs::read(out_dir.join("dir").join("nested.txt")).unwrap(),
+        b"nested"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&out_dir.join("run.sh")), 0o755);
+        assert_eq!(mode(&out_dir.join("readonly.txt")), 0o444);
+        assert_eq!(mode(&out_dir.join("dir").join("nested.txt")), 0o640);
+        assert_eq!(mode(&out_dir.join("dir")), 0o750);
+    }
+    #[cfg(windows)]
+    {
+        assert!(!fs::metadata(out_dir.join("run.sh"))
+            .unwrap()
+            .permissions()
+            .readonly());
+        assert!(fs::metadata(out_dir.join("readonly.txt"))
+            .unwrap()
+            .permissions()
+            .readonly());
+        assert!(!fs::metadata(out_dir.join("dir").join("nested.txt"))
+            .unwrap()
+            .permissions()
+            .readonly());
+        assert!(!fs::metadata(out_dir.join("dir"))
+            .unwrap()
+            .permissions()
+            .readonly());
+        // Clear the read-only attribute so TestDir cleanup can unlink it.
+        clear_windows_readonly(&out_dir.join("readonly.txt"));
+    }
+
+    // Keep the canonical writer constants covered: the CLI packer continues
+    // to emit fixed deterministic modes rather than snapshotting source bits.
+    assert_eq!(M1_FILE_MODE, 0o644);
+    assert_eq!(M1_DIR_MODE, 0o755);
 }

@@ -238,6 +238,7 @@ M1 最终提交 `33102e3` 已于 2026-12-22 推送，用户确认 GitHub Actions
 - 向量与独立校验：`vectors/v5/` 落盘 `v500_filter_algorithms.json`（V5.00，26 个算法用例）、`v501_frame_filter_chain.json`（V5.01，5 个完整帧链：DELTA1+SHUFFLE2、五过滤器全链、8 项链最大、空链、仅 NONE）、`v502_filter_negative_headers.json`（V5.02，19 个头部负向用例）及 `MANIFEST.txt`/`README.md`；Rust `pakt-vectors check vectors/v5` → `ALL 3 VECTORS OK`；`tools/verify_vectors_v5.py` 纯标准库独立重实现五过滤器与帧头解析 → `V5.00 26 algorithm cases`、`V5.01 5 frame chains`、`V5.02 19 negative headers`、`ALL 3 V5 VECTORS OK`。
 - fuzz 与 CI：新增 `crates/pakt-fuzz/src/bin/fuzz_filters.rs`（`fuzz-filters` bin），随机变异 `FrameHeader::decode_m1`、单过滤器 ID/参数与 0..10 项随机链的应用/逆变换往返；`--profile fuzz` 运行输出 `target=filters iterations=1000000 seed=0x50414b540000000d elapsed_ms=1160 max_len=2048 status=ok`，0 panic。`.github/workflows/ci.yml` 已扩展 Rust `check vectors/v5`、独立 Python `verify_vectors_v5.py vectors/v5` 与带 `--filter delta:1 --filter shuffle:2` 的 CLI smoke，`actionlint` 通过。
 - 边界：BCJ-X86 仅识别 `E8/E9` 并跳过 5 字节字段，BCJ-ARM64 仅识别字对齐 `BL/B`（不是 xz 完整 BCJ 实现的逐项移植）；`BCJ-RISCV 0x12` 仍为预留拒绝（`E_FRAME`）；过滤器阶段临时工作内存（SHUFFLE visited 位图 ≤2 MiB/16 MiB 帧；编码端过滤后缓冲）已在 M2-S6 并入整砖解码内存预算公式与 `E_LOCAL_BUDGET` 预检（见 `docs/M2基准汇总-v1.md` §4）；`vectors/v0`、`v1`、`v2`、`v4` 与 `docs/spec-pakt-1.md` 均未改动；`f41d33f` 已推送并由 CI `51217081319` 覆盖。
+- 2026-12-23 差异核查口径：规格 v0.7 §6.2 的“按内容自动检测过滤器”**未实现且不在当前范围**。官方编码器只在显式 `--filter` 时应用过滤链，默认空链，`--compete` 不隐式猜测链（与 E-M2-04.1 一致）；因此既有无过滤归档字节不变。自动选择器若后续立项，须先冻结选择器/预算/阈值/测试向量与收益证据，已登记 `docs/backlog.md`。
 
 ### E-M2-04 帧级竞争编码与默认档
 

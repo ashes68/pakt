@@ -38,6 +38,40 @@ pub fn ns_to_system_time(ns: i64) -> Option<SystemTime> {
     }
 }
 
+/// Permission bits stored in the manifest that are meaningful on Unix.
+pub fn archive_unix_mode(mode: u16) -> u32 {
+    u32::from(mode) & 0o777
+}
+
+/// Windows has no POSIX mode bits; archive entries without owner-write map
+/// to the read-only attribute, matching PAKT-1 §7.2.
+pub fn archive_mode_readonly(mode: u16) -> bool {
+    (mode & 0o200) == 0
+}
+
+/// Best-effort metadata restoration after extraction. On Unix this applies the
+/// stored `mode & 0o777` directly (the project has no libc/umask dependency);
+/// on Windows only the read-only bit is mapped. Directories must be applied
+/// post-order by the caller.
+pub fn apply_archive_mode(path: &Path, mode: u16) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(archive_unix_mode(mode)))
+    }
+    #[cfg(windows)]
+    {
+        let mut permissions = fs::metadata(path)?.permissions();
+        permissions.set_readonly(archive_mode_readonly(mode));
+        fs::set_permissions(path, permissions)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
 pub fn random_bytes<const N: usize>() -> Result<[u8; N], CliError> {
     let mut buf = [0u8; N];
     getrandom::getrandom(&mut buf)
@@ -188,4 +222,24 @@ where
     };
     commit_temp(file, &tmp_path, &mut guard, dest, mtime_ns)?;
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_mode_masks_to_posix_permission_bits() {
+        assert_eq!(archive_unix_mode(0o104755), 0o755);
+        assert_eq!(archive_unix_mode(0o4644), 0o644);
+        assert_eq!(archive_unix_mode(0), 0);
+    }
+
+    #[test]
+    fn archive_readonly_mapping_uses_owner_write_bit() {
+        assert!(archive_mode_readonly(0o444));
+        assert!(archive_mode_readonly(0o555));
+        assert!(!archive_mode_readonly(0o644));
+        assert!(!archive_mode_readonly(0o755));
+    }
 }

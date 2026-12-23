@@ -7,6 +7,11 @@
 //! and minimal frame/brick/directory/manifest byte codecs.
 //! Cryptographic primitives live in `pakt-crypto` and are not pulled in here.
 
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!(
+    "Pakt (PAKT-1) supports 64-bit targets only; 32-bit targets including wasm32 are unsupported"
+);
+
 extern crate alloc;
 
 #[cfg(test)]

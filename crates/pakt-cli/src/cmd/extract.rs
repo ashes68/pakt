@@ -7,7 +7,7 @@
 
 use crate::cmd::{parse_read_options, resolve_secret, set_once};
 use crate::error::CliError;
-use crate::fsutil::{ns_to_system_time, write_new_atomic_stream};
+use crate::fsutil::{apply_archive_mode, ns_to_system_time, write_new_atomic_stream};
 use crate::stream::{
     open_archive_source, verify_archive_source_with_options, ArchiveReader, ManifestFileMeta,
 };
@@ -144,7 +144,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     // any further `.`/`..` normalization (already rejected upstream).
     let root =
         fs::canonicalize(dir_path).map_err(|e| CliError::io("resolve output directory", e))?;
-    let mut dir_mtimes: Vec<(PathBuf, i64, usize)> = Vec::new();
+    let mut dir_entries: Vec<(PathBuf, i64, usize, u16)> = Vec::new();
 
     for &entry_index in &selected {
         let entry = &reader.entries()[entry_index];
@@ -164,7 +164,12 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 }
                 fs::create_dir_all(&dest)
                     .map_err(|e| CliError::io("create extracted directory", e))?;
-                dir_mtimes.push((dest, entry.mtime_ns, entry.path.split('/').count()));
+                dir_entries.push((
+                    dest,
+                    entry.mtime_ns,
+                    entry.path.split('/').count(),
+                    entry.mode,
+                ));
                 println!("extracted {}/ (directory)", entry.path);
             }
             1 => {
@@ -177,6 +182,12 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                         reader.stream_file_with_options(entry_index, file, read_options)?;
                     Ok(written)
                 })?;
+                if let Err(err) = apply_archive_mode(&dest, entry.mode) {
+                    eprintln!(
+                        "warning: failed to restore file mode for {}: {err}",
+                        entry.path
+                    );
+                }
                 println!("extracted {} ({} bytes)", entry.path, written);
             }
             _ => {
@@ -188,12 +199,19 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         }
     }
 
-    // Post-order directory timestamp restoration: children first, parents last.
-    dir_mtimes.sort_by_key(|entry| std::cmp::Reverse(entry.2));
-    for (path, mtime_ns, _) in dir_mtimes {
+    // Post-order metadata restoration: children first, parents last. Mtime is
+    // applied before mode so a restrictive directory mode cannot block it.
+    dir_entries.sort_by_key(|entry| std::cmp::Reverse(entry.2));
+    for (path, mtime_ns, _, mode) in dir_entries {
         if let Err(err) = set_directory_mtime(&path, mtime_ns) {
             eprintln!(
                 "warning: failed to restore directory mtime for {}: {err}",
+                path.display()
+            );
+        }
+        if let Err(err) = apply_archive_mode(&path, mode) {
+            eprintln!(
+                "warning: failed to restore directory mode for {}: {err}",
                 path.display()
             );
         }

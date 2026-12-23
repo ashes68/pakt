@@ -4,6 +4,15 @@
 
 ## M3（2026-12-23 ~ ）— 安全能力首批：签名 / FEC·repair / rekey
 
+### 规划—实现差异核查与收口（2026-12-23，本地提交）
+
+- P0 权限映射：解包按清单 `mode` best-effort 映射——Unix `chmod(mode & 0o777)`（不查询 umask）、Windows 仅只读位（无 `0o200`），目录在子项完成且 mtime 设置后后序应用，失败逐条告警；官方打包端保持固定 `0o644/0o755` 规范缺省，不采集源权限位，以保持 v0–v7 归档字节与跨平台确定性。见 `docs/Pakt-M1-勘误-v0.1.md` E06.6、`docs/规划实现差异核查与处置-v1.md`。
+- P0 64 位守卫：`pakt-spec/src/lib.rs` 新增 `compile_error!(...)`，所有 workspace crate 依赖它；实测 `cargo check -p pakt-spec --target wasm32-unknown-unknown` exit 101 并提示仅支持 64 位。
+- P0 许可：新增 `LICENSE-CC-BY-4.0`、`LICENSE-APACHE`、`LICENSE-MIT`、`NOTICE`，README 补充许可章节。
+- P1 版本：workspace 版本 `0.0.0-m3`，`pakt --version` 改为读取 `CARGO_PKG_VERSION`，输出 `pakt 0.0.0-m3 (PAKT-1)`；`Cargo.lock` 内部包版本同步；新增版本与帮助测试。
+- 测试/门禁：Windows workspace **255 passed, 0 failed**（251→255：+2 fsutil 单测、+2 CLI 集成测试）；WSL Ubuntu-26.04 workspace **259 passed, 0 failed**（含 Unix `chmod` 权限断言）；fmt/clippy（`-D warnings`）/release/向量 v0–v7 全过；`wasm32-unknown-unknown` 编译按预期失败并打印 64 位提示；`cargo-deny check` 四类 ok（重复依赖仅 warning）、`cargo audit --deny warnings` 86 依赖 0 漏洞、`actionlint` 通过；无新增依赖、无冻结字节变更。尚未推送远程。
+- P1/P2 口径留痕：过滤器按内容自动检测明确不实现（仅显式 `--filter`，`--compete` 不猜链）；`--allow-links`、私有实验槽 `slot_kind 16..255`/`--allow-private` 登记 backlog；修正 backlog M3-S1“未推送”陈旧文案；顶层 `pakt --help` 补 `--filter`。未改冻结规范/向量/22 错误码，未开始 M3-S2/S3。
+
 ### M3-S1 SignatureBlock 与双算法签名（Ed25519 + ML-DSA-65）（2026-12-23，Windows 本地 + WSL/云主机 Linux 完成；已推送，CI run 51231463344 全绿）
 
 - 先冻结后实现：按 `docs/Pakt-M3-勘误-v0.3.md` E-M3-03 落地 5405 B `SignatureBlock`（Ed25519 `[4,106)`、ML-DSA-65 `[106,5373)`、`BLAKE3(pk_ed‖pk_mldsa65)` 指纹 `[5373,5405)`；签名消息为选定超块 `[0,272)`；双签必须都通过）与 80 B `PAKSIGN1` 签名密钥文件；`sign-keygen`（不覆盖、Unix 0600/0644、拒符号链接、stdout 仅指纹）、`pack --sign-key`、`sign`（输出新文件原子落盘、同路径 `E_ARG`、重复签名逐字节一致、支持 generation≥1 无 FEC）、`verify --trust`（有签名输出 `key_fingerprint`/`signature_trusted`；`--trust` 仅身份信任判定）；`list`/`extract` 验签但输出不变，`inspect` 不验签；带 FEC 标志归档仍 `E_SUITE_UNSUPPORTED`（exit 7）。

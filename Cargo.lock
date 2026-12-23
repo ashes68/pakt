@@ -476,7 +476,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "pakt-cli"
-version = "0.0.0"
+version = "0.0.0-m3"
 dependencies = [
  "getrandom",
  "lzma-rust2",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "pakt-conformance"
-version = "0.0.0"
+version = "0.0.0-m3"
 dependencies = [
  "pakt-cli",
  "pakt-crypto",
@@ -501,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "pakt-crypto"
-version = "0.0.0"
+version = "0.0.0-m3"
 dependencies = [
  "argon2",
  "bech32",
@@ -521,14 +521,14 @@ dependencies = [
 
 [[package]]
 name = "pakt-filters"
-version = "0.0.0"
+version = "0.0.0-m3"
 dependencies = [
  "pakt-spec",
 ]
 
 [[package]]
 name = "pakt-fuzz"
-version = "0.0.0"
+version = "0.0.0-m3"
 dependencies = [
  "pakt-cli",
  "pakt-crypto",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "pakt-spec"
-version = "0.0.0"
+version = "0.0.0-m3"
 dependencies = [
  "caseless",
  "unicode-normalization",

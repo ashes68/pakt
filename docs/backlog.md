@@ -4,7 +4,7 @@
 
 > 2026-12-23 M3-S0 刷新：M3 首批范围已由 `docs/M3范围冻结-v1.md` 冻结为 **M3-S1 双算法签名（SignatureBlock）+ M3-S2 FEC/repair + M3-S3 rekey（含 `--shred-old-slot`）**，字节/CLI/错误映射分别待 E-M3-03/04/05 在实现前冻结。M2 已签核并关闭（`main@3dd4fcd` 已推送；`f41d33f` 的 CI run `51217081319` 与 `3dd4fcd` 的 CI run `51218341102` 三作业全绿）。下表未列入 M3 首批的项目均为**暂缓/后续里程碑**，不阻塞 M3 首批签核，不把旧候选草案当已批准范围。
 >
-> 2026-12-23 M3-S1 更新：**M3-S1 已按 E-M3-03 冻结并在本地完成/全门禁通过（未推送）**——SignatureBlock 5405 B、`PAKSIGN1`、`sign-keygen`/`pack --sign-key`/`sign`/`verify --trust`、`vectors/v7` + 独立 Python + 负向 + `fuzz-signature-block`、`E_SIGNATURE` 22/22 运行时覆盖；M3-S2（FEC/repair，E-M3-04、`vectors/v8`）与 M3-S3（rekey，E-M3-05、`vectors/v9`）尚未开始，下表暂缓项不变。
+> 2026-12-23 M3-S1 更新：**M3-S1 已按 E-M3-03 冻结并完成实现/推送**（`19c800b` + `d6324db`）——SignatureBlock 5405 B、`PAKSIGN1`、`sign-keygen`/`pack --sign-key`/`sign`/`verify --trust`、`vectors/v7` + 独立 Python + 负向 + `fuzz-signature-block`、`E_SIGNATURE` 22/22 运行时覆盖；CI run `51231463344` 三作业全绿，文档闭合提交 `39b4710` 的 CI run `51235744354` 三作业全绿；M3-S2（FEC/repair，E-M3-04、`vectors/v8`）与 M3-S3（rekey，E-M3-05、`vectors/v9`）尚未开始，下表暂缓项不变。
 
 | 项 | 来源 / 决定 | 归属 | 备注 |
 |---|---|---|---|
@@ -26,5 +26,9 @@
 | 10 GiB 全 codec 回归 / 默认 BALANCED/XZ/PaktLZ 大归档 | M2 10 GiB 仅明文 STORE 默认哈希 + S6 off/on A/B | M3 后 / 1.0 前按风险补测 | 不把 STORE 结果外推到其他 codec；M3 首批仍以既有基线回归为主 |
 | `zstd` C 绑定/XZ liblzma 回退 | M1 勘误 E09 回退路径 | 已评估保留现有 Rust 实现 | 若未来出现容器/性能阻断再评估；当前 `--locked` 依赖不回退 |
 | 清单 `content_hash` 构造型负向 / KDF 默认档 | M1-S5/S6a 历史缺口 | **已关闭** | S6a 已补 `E_HASH_MISMATCH` 三条读取路径负向；S6 已把 desktop/`pack` 默认 KDF 调为 256 MiB/t4/p2 中位 669.161 ms；保留此行使旧引用可追溯 |
+| 文件源权限采集与 umask 查询（规格 §7.2/T17） | 2026-12-23 差异核查：解包已按清单 mode best-effort 映射；打包端保持固定 `0o644/0o755` 规范缺省，不采集源权限位/不查 umask | 当前决定保持固定缺省 | 保持 v0–v7 字节、跨平台确定性与无 libc/unsafe 依赖；解包 Unix `chmod(mode & 0o777)`，Windows 仅只读位；若将来保留源权限须走格式默认变更（勘误 + 升 vector_set） |
+| 过滤器按内容自动检测（规格 v0.7 §6.2） | 2026-12-23 差异核查：当前官方编码器仅显式 `--filter`，默认空链，`--compete` 不隐式猜链 | 后续里程碑（当前明确不实现） | 保持无过滤默认字节；若恢复自动检测，需单独冻结选择器/阈值/预算/测试向量与收益证据，不静默改默认行为 |
+| 符号链接/硬链接/设备与 `--allow-links` | 规格 v0.7 §7.2 可选开关；当前清单仅 kind 1/2，打包拒绝符号链接与非普通文件 | 暂缓 | 链接语义、清单 kind、安全策略与目标平台映射未冻结前不打开该口子；当前不提供 `--allow-links` |
+| 私有实验 KeySlot `slot_kind=16..255` / `--allow-private` | 规格草案提到；`docs/spec-pakt-1.md` 冻结枚举仅 0–4 | 不排期 | 当前解码器拒绝所有 `>4` 的 kind，不提供 `--allow-private`；若后续引入需先升勘误/向量，不混入正式路径 |
 
 > M3 首批已立项（不在 backlog 重复）：签名（`M3-S1`，`E-M3-03`、`vectors/v7`）、FEC 表/RS 条带/原地 `repair`（`M3-S2`，`E-M3-04`、`vectors/v8`）、`rekey`/`--shred-old-slot`（`M3-S3`，`E-M3-05`、`vectors/v9`）。
