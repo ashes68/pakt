@@ -310,6 +310,13 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
 - Windows workspace 316 tests、WSL Ubuntu-26.04 workspace 321 tests；两端 fmt、Clippy `-D warnings`、release、Rust v0–v8 通过。Windows 独立 Python v2/v5 通过；WSL Python 校验未运行，解释器缺少 `argon2`。远端 CI 未运行。
 - 新增 I/O 错误区分：来源 EOF 仍为 `E_TRUNCATED`，真实文件源 OS I/O 错误保留 CLI I/O exit 2，测试 `brick_source_io_errors_keep_io_exit_mapping`。未增加错误码。以上为 S3b 本地阶段记录，不代表 E-M3-05 全部验收；S3c–S3e 仍待完成。
 
+#### E-M3-05.7 S3c CLI 与无覆盖发布（2026-12-23）
+
+- `pakt rekey` 接入现有追加核心；只接受显式旧/新凭据，不读取 `PAKT_PASSWORD`，不支持 argv 口令。签名归档要求重签或显式丢弃新代签名；FEC 保留。源文件以只读方式打开，要求操作期间不被其他进程修改。
+- 同目录独占临时文件写出并 `sync_all`，仅通过硬链接原子创建 OUT；不支持硬链接时失败，不回退为可能覆盖目标的 `rename`。现有目标（含输入的路径别名）与发布竞争映射 `E_ARG`；普通 I/O 为 exit 2。常规失败清理临时文件；强制终止或文件系统拒绝清理时仍可能留临时文件，不会以未完成文件发布 OUT。
+- `tests/rekey.rs` 覆盖凭据组合、`E_ARG`/`E_UNLOCK_FAILED`/`E_TRUNCATED`、签名/FEC、源前缀与既存目标不变；`fsutil` 的 `no_replace_publish_*` 覆盖发布竞争和写入故障。S3d shred 与 S3e v9、独立复验和 fuzz 不在本步。
+- Windows/WSL Ubuntu-26.04 分别通过 322/327 项 workspace tests，两端 fmt、Clippy `-D warnings`、release 和 Rust v0–v8 通过；`actionlint` 与 `git diff --check` 通过。本轮独立 Python 未跑完（已探测解释器缺 `argon2`），远端 CI 未运行。
+
 ### E-M3-06 依赖、错误码、测试与 fuzz 实施约定
 
 - **依赖**：M3-S0 不新增依赖。M3-S1 若引入签名库，必须在 E-M3-03 记录候选版本、许可证、维护状态、MSRV/平台/`no_std`/unsafe 评估、`cargo deny check` 与 `cargo audit --deny warnings` 结果，精确 pin 并同步 `Cargo.toml`/`Cargo.lock`；不通过则停止该步回 S0 决策，不得手写密码原语或其他绕过。

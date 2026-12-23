@@ -101,6 +101,15 @@ jobs:
           "$BIN" sign ci-smoke/hello.pakt -o ci-smoke/hello-signed2.pakt --plaintext --sign-key ci-smoke/sign.key
           "$BIN" verify ci-smoke/hello-signed2.pakt --plaintext --trust "$(cat ci-smoke/sign.fp)" | grep -q '^signature_trusted: true$'
 
+      - name: Deterministic FEC fuzz smoke (100k each)
+        run: |
+          cargo build --profile fuzz --locked -p pakt-fuzz --bin fuzz-fec-table --bin fuzz-fec-repair
+          FUZZ_BIN=target/fuzz
+          FUZZ_SUFFIX=
+          if [ "$RUNNER_OS" = "Windows" ]; then FUZZ_SUFFIX=.exe; fi
+          "$FUZZ_BIN/fuzz-fec-table$FUZZ_SUFFIX" 100000 0x50414B540000000D
+          "$FUZZ_BIN/fuzz-fec-repair$FUZZ_SUFFIX" 100000 0x50414B540000000E
+
       - name: Setup Python
         uses: actions/setup-python@v7.1.0
         with:
@@ -127,6 +136,24 @@ jobs:
           touch ci-smoke/hash-input/empty.bin
           "$BIN" pack -o ci-smoke/hashed.pakt --plaintext --codec store ci-smoke/hash-input
           "$PY" tools/verify_content_hash.py ci-smoke/hashed.pakt --input-root ci-smoke
+
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install pinned Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: 1.26.1
+
+      - name: Install pinned actionlint
+        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
+      - name: Lint GitHub Actions workflow
+        run: actionlint .github/workflows/ci.yml
 
   supply-chain:
     name: supply-chain

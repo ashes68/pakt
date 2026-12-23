@@ -6,6 +6,7 @@ pub mod inspect;
 pub mod keygen;
 pub mod list;
 pub mod pack;
+pub mod rekey;
 pub mod repair;
 pub mod sign;
 pub mod sign_keygen;

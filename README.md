@@ -22,6 +22,8 @@ Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：
 
 **M3-S3a rekey 设计冻结；S3b 追加世代核心已实现并通过 Windows/WSL 本地 Rust 门禁。** 核心先完整验证，再追加新代元数据并保留 DEK、砖、UUID 和清单，复制目录/FEC，写新槽、可选签名与双超块。`rekey` CLI、无覆盖文件发布、`--shred-old-slot`、v9/Python/fuzz 留在 S3c–S3e。Linux Python v0–v8 校验未运行，WSL 缺少 `argon2` 模块；远端 CI 未运行。详见 [E-M3-05](docs/Pakt-M3-勘误-v0.3.md)。
 
+**M3-S3c：`pakt rekey` CLI 与无覆盖发布已实现。** 只接受显式旧/新凭据，口令从文件读取，不读取 `PAKT_PASSWORD`。签名归档须重签或显式丢弃新代签名，FEC 保留。输出须为新文件，目标文件系统须支持硬链接；操作期间不要修改源归档。此步不撤销旧世代凭据；`--shred-old-slot` 与 v9 仍待 S3d–S3e。
+
 ## M0 已实现
 
 - `pakt-spec`（`no_std` + `#![forbid(unsafe_code)]`）：常量/22 个错误码、规范 varint、CRC32C、Superblock 512 B 双副本选择、KeySlot、BrickHeader/FrameHeader、BrickDirectory、最小清单（META/FILES/EXTENTS）、Merkle、名称策略 M0 子集。
@@ -119,6 +121,9 @@ target\release\pakt.exe verify resilient.pakt --plaintext
 target\release\pakt.exe repair resilient.pakt --missing 2
 # 或对明文归档显式使用 --plaintext，自动定位损坏并在修复后完整校验
 target\release\pakt.exe repair resilient.pakt --plaintext
+
+# rekey 写出新文件，不覆盖源或既有目标；旧世代仍保留
+target\release\pakt.exe rekey hello.pakt -o rotated.pakt --old-plaintext --new-plaintext
 
 # KDF 档位实测（--json 输出原始样本与中位；desktop 档 256 MiB/t4/p2，目标区间 500–1000 ms）
 target\release\pakt.exe bench kdf --tier desktop --runs 5 --json
