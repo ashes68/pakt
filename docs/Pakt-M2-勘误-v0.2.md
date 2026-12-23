@@ -1,7 +1,7 @@
 # Pakt — M2 勘误与实施约定 v0.2
 
 日期：2026-12-23
-状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1；M2-S3 冻结并本地实现五个必选过滤器与帧头过滤链；M2-S4 落地 PaktLZ 0x01 FAST 编码器、CLI `--codec paktlz`/`bench codec` 与 G1 基准证据；M2-S5 落地 DICTS/SOLID、帧 `dict_ref`/原始字典、`--dict auto`/`--isolate`/`--dedupe` 与 `vectors/v3`；M2-S6 落地帧级竞争编码、`content_hash` 默认开启与 `--no-content-hash`、整砖解码内存预算、KDF 默认重标定与 `vectors/v6`；M2-S7 设计冻结多线程读取与可移植性约束并完成审查定调，S7a/S7b 已实现，S7c 完成 54.6 MB 多砖派生语料本地证据、fuzz 与全量门禁；`m1-10gib` 10 GiB 回归待补，S7 不宣称完整签核）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
+状态：持续更新（M2-S0 建立；M2-S1 冻结并本地实现 PZL1；M2-S2 落地收件人路径与 PAKTKEY1；M2-S3 冻结并本地实现五个必选过滤器与帧头过滤链；M2-S4 落地 PaktLZ 0x01 FAST 编码器、CLI `--codec paktlz`/`bench codec` 与 G1 基准证据；M2-S5 落地 DICTS/SOLID、帧 `dict_ref`/原始字典、`--dict auto`/`--isolate`/`--dedupe` 与 `vectors/v3`；M2-S6 落地帧级竞争编码、`content_hash` 默认开启与 `--no-content-hash`、整砖解码内存预算、KDF 默认重标定与 `vectors/v6`；M2-S7 设计冻结多线程读取与可移植性约束并完成审查定调，S7a/S7b/S7c 本地实现与证据闭合：54.6 MB 多砖派生语料 + `m1-10gib` 10 GiB 五轮回归均已落盘；未推送、远程 CI 待闭合，Android/macOS/iOS 仍未验证）；未注明的 v0/v1 冻结字节不变，M2 新增字节以本文件后续冻结条目为准
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M2范围冻结-v1.md`、`docs/M1签核记录-v1.md`、`docs/Pakt-M1-勘误-v0.1.md`
 
 ## 0. 变更记录
@@ -16,6 +16,7 @@
 - 2026-12-22 M2-S7 设计冻结（纯文档）：新增 `docs/M2-S7多线程设计-v1.md`，扩展 E-M2-07 冻结按砖有序滑窗、运行期 `ReadOptions { threads, max_inflight_mem_kib }`、桌面 CLI 显式多线程 96 MiB 窗口预算、确定性错误顺序与 Windows/Linux/Android/macOS/iOS 可移植性约束；未实现代码、未改规范/向量/依赖，Android/macOS/iOS 仍为未验证目标。
 - 2026-12-22 M2-S7 设计审查定调（纯文档）：新增 `docs/M2-S7多线程设计审查与定调报告-v1.md`，修正设计中的错误优先级泛化、取消/异常回收协议、窗口内存与 RSS 口径、提取预取范围、内容哈希串行风险、fuzz/worker 资源与可移植性验证边界；设计总体有条件通过，按报告修订后进入 S7a，未改代码/规范/向量/依赖。
 - 2026-12-23 M2-S7 实现与本地证据（未推送）：按 E-M2-07 落地 `pipeline.rs` 有序槽位窗口/运行期预算/取消与异常回收，`verify`/`list`/`extract` 接入 `--threads`，`ArchiveReader` 按连续同砖 decode run 预取；新增顺序/并发/panic/创建失败/取消/非砖号 extent 测试与 CLI 端到端测试，工作区测试 239 通过；新增探针与基准脚本，落盘 54.6 MB 多砖派生语料三组 1/2/4/8 线程五轮原始 JSON；`fuzz-manifest-multibrick` 单线程 10^6 与 threads=2/4 各 10^5 通过；fmt/clippy/向量 v0–v6（Rust+Python）/cargo deny/cargo audit/actionlint 通过。`m1-10gib` 10 GiB 五轮回归本轮未重跑，Android/macOS/iOS 仍未验证；落实细节见 `docs/M2-S7实现与证据记录-v1.md`。
+- 2026-12-23 M2-S7 10 GiB 回归补证（未推送）：重生成冻结 `m1-10gib` 语料（743 文件、10,737,745,920 B、aggregate SHA-256 `77abad6f…487d8`）并打包默认哈希明文 STORE 归档（10,743,121,055 B、749 entries、1,282 砖），以回退 F5 后由 `6a11118` 构建的 release 完成 `tools/bench_m2_s7_threads.py` 1/2/4/8 线程 × 5 对 × 4 操作共 80 个新进程样本，原始 JSON `docs/bench-results/m2/m2-s7-threads-10gib-20261223.json`。t4/t1 probe verify 中位 10,437.6/31,602.5 ms（约 3.03×）、CLI verify 10,285.3/31,568.2 ms（约 3.07×）、全量 extract 74,597.9/106,112.9 ms（约 1.42×，写盘单线程与共享 VM 波动）；t4 峰值 RSS 中位 72,208.0 KiB/堆 74,208.6 KiB（均低于 98,304 KiB 窗口上界，但预算非 RSS 上限）；一次 t4 全量提取逐文件聚合 SHA-256 与冻结语料一致。S7c 本地证据闭合，仍待推送 CI；Android/macOS/iOS 未验证状态不变。另：F5 并行内容哈希实验已按要求回退并落盘 `docs/M2-S7-F5并行内容哈希攻关记录-v1.md`。
 
 ## 1. 基线与适用范围
 
@@ -292,7 +293,7 @@ M1 最终提交 `33102e3` 已于 2026-12-22 推送，用户确认 GitHub Actions
     - **路径**：`stream.rs` 新增 `verify_archive_source_with_options`，前置清单/DICTS 保持顺序，砖扫描按砖号递增消费，post Merkle→extent/SOLID→`content_hash`→`--expect-root` 顺序不变；`ArchiveReader::stream_file_with_options` 以成员内最大连续同砖 decode run 预取，按 extents/run 顺序写盘与报错；`verify_archive_source_full`/`verify_archive_source_observed`/`stream_file` 保持单线程包装。
     - **CLI**：`verify`/`list`/`extract` 接受 `--threads N`（缺省 1；仅非空纯数字且 `>=1`，缺值/重复/非法均 `E_ARG`），其余命令拒绝；`extract` 无成员走多线程全档校验后顺序落盘，指定成员走流式预取。
     - **证据**：`docs/bench-results/m2/m2-s7-threads-local-20261223.json`（54,611,144 B 派生语料；`paktlz`/`paktlz-nohash` 22,677,263 B/15 砖，`xz` 21,120,447 B/8 砖；1/2/4/8 线程 × 5 对 × 4 操作新进程；t=1/2/4/8 有效槽为 1/2/4/4，worker 为 0/2/4/4；PaktLZ t4 vs t1 probe verify 73.0 vs 178.6 ms、CLI verify 97.9 vs 198.8 ms；XZ t4 vs t1 184.8 vs 506.1 ms；最大 RSS/堆样本均低于 98,304 KiB 窗口预留上界，但该上界不是 RSS 上限，XZ t4 堆峰值 80,559.8 KiB 接近预算）。fuzz：单线程 10^6 `ok`，threads=2/4 各 10^5 `ok`（`docs/fuzz记录-m2-s7.md`）。
-    - **门禁与未闭合**：工作区测试 239 通过、Rust/Python 向量 v0–v6、fmt/clippy/release/deny/audit/actionlint 通过；`m1-10gib` 10 GiB 回归本轮未重跑（无保留语料，24 组新进程五轮超出本地收口窗口），S7c 的 10 GiB 项待补，不能表述为 S7 完整签核；Android/macOS/iOS 仍未编译未实机验证。
+    - **门禁与未闭合（2026-12-23 补证后更新）**：工作区测试 239 通过、Rust/Python 向量 v0–v6、fmt/clippy/release/deny/audit/actionlint 通过；`m1-10gib` 10 GiB 五轮回归已于后续补跑并落盘 `docs/bench-results/m2/m2-s7-threads-10gib-20261223.json`（80 新进程样本，详见 `docs/M2-S7实现与证据记录-v1.md` §2.4），S7c 本地证据闭合；仍仅本地未推送、远程 CI 待闭合，Android/macOS/iOS 仍未编译未实机验证。
 
 ### E-M2-08 `content_hash` 默认与预算/默认档收口
 
