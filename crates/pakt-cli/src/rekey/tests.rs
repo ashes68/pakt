@@ -92,6 +92,7 @@ fn rotate(
             new_secret: new,
             signing_key: signer,
             drop_signature,
+            shred_old_slots: false,
         },
         &mut out,
     )
@@ -122,6 +123,7 @@ fn fails(
             new_secret: new,
             signing_key: signer,
             drop_signature,
+            shred_old_slots: false,
         },
         &mut out,
     );
@@ -592,6 +594,7 @@ fn writer_and_copy_source_failures_propagate_and_source_bytes_stay_intact() {
                 new_secret: Secret::Plaintext,
                 signing_key: None,
                 drop_signature: false,
+                shred_old_slots: false,
             },
             &mut FailingWriter { remaining: limit },
         )
@@ -628,6 +631,7 @@ fn writer_and_copy_source_failures_propagate_and_source_bytes_stay_intact() {
             new_secret: Secret::Plaintext,
             signing_key: None,
             drop_signature: false,
+            shred_old_slots: false,
         },
         &mut out,
     )
@@ -642,4 +646,185 @@ fn writer_and_copy_source_failures_propagate_and_source_bytes_stay_intact() {
     assert!(source.copied.load(Ordering::Relaxed));
     assert!(out.is_empty());
     assert_eq!(first, before);
+}
+
+fn shred(
+    bytes: &[u8],
+    old: Secret<'_>,
+    new: Secret<'_>,
+    signing_key: Option<&SigningKeyPair>,
+    drop_signature: bool,
+    out: &mut Vec<u8>,
+) -> Result<RekeySummary, StreamError> {
+    write_rekey_archive(
+        &MemorySource::new(bytes),
+        bytes.len() as u64,
+        old,
+        RekeyOptions {
+            new_secret: new,
+            signing_key,
+            drop_signature,
+            shred_old_slots: true,
+        },
+        out,
+    )
+}
+
+fn zero_fixture_slots(prefix: &mut [u8], len: usize, sb: Superblock) {
+    let end = if sb.flags & SB_FLAG_SIGNED == 0 {
+        len - SUPERBLOCK_TAIL_LEN
+    } else {
+        sb.signature_offset as usize
+    };
+    let slots = &mut prefix[sb.key_slots_offset as usize..end];
+    assert!(!slots.is_empty());
+    assert_eq!(blake3_hash(slots), sb.key_slots_hash);
+    slots.fill(0);
+    assert_ne!(blake3_hash(slots), sb.key_slots_hash);
+}
+
+#[test]
+fn shred_zeroes_all_ancestor_slots_and_only_those_bytes() {
+    let old = Secret::Password("test first credential");
+    let signer = SigningKeyPair::from_seeds(&[10; 32], &[11; 32]);
+    let first = fixture(old, Some(&signer), true);
+    let first_sb = verify(&first, old).unwrap().0.superblock;
+    let identity = Identity::from_seeds(&[12; 32], &[13; 64]).unwrap();
+    let key = [identity.public_key_bytes().unwrap()];
+    let middle = Secret::Identity(&identity);
+    let (second, info) = rotate(
+        &first,
+        old,
+        Secret::RecipientPublicKeys(&key),
+        Some(&signer),
+        false,
+    );
+    let newest = Secret::Password("test third credential");
+    let (plain_copy, _) = rotate(&second, middle, newest, None, true);
+    verify(&plain_copy[..first.len()], old).unwrap();
+    verify(&plain_copy[..second.len()], middle).unwrap();
+
+    let mut expected = second.clone();
+    zero_fixture_slots(&mut expected, first.len(), first_sb);
+    zero_fixture_slots(&mut expected, second.len(), info.superblock);
+    let mut out = Vec::new();
+    let result = shred(&second, middle, newest, None, true, &mut out).unwrap();
+    let (verified, dek) = verify(&out, newest).unwrap();
+    assert_eq!(result.superblock, verified.superblock);
+    assert_eq!(result.archive_len, out.len() as u64);
+    assert_eq!(result.superblock.generation, 3);
+    assert_eq!(*dek, [0x53; 32]);
+    assert_eq!(result.superblock.flags, SB_FLAG_FEC);
+    let new_fec = result.superblock.fec_table_offset as usize;
+    let old_fec = first_sb.fec_table_offset as usize;
+    let fec_len = first_sb.fec_table_len as usize;
+    assert_eq!(
+        &out[new_fec..new_fec + fec_len],
+        &first[old_fec..old_fec + fec_len]
+    );
+    assert_eq!(&out[..second.len()], expected);
+    for (len, credential) in [(first.len(), old), (second.len(), middle)] {
+        assert_eq!(
+            verify(&out[..len], credential).unwrap_err().code,
+            ErrorCode::Format
+        );
+    }
+    verify(&first, old).unwrap();
+    verify(&second, middle).unwrap();
+}
+
+#[test]
+fn shred_accepts_mirror_only_ancestors_and_already_zeroed_slots() {
+    let signer = SigningKeyPair::from_seeds(&[10; 32], &[11; 32]);
+    let plain = Secret::Plaintext;
+    let mut first = fixture(plain, None, false);
+    let primary = first.len() - SUPERBLOCK_TAIL_LEN;
+    first[primary + 504] ^= 1;
+    let summary = verify(&first, plain).unwrap().0;
+    assert!(summary.used_mirror);
+    let mut expected = first.clone();
+    zero_fixture_slots(&mut expected, first.len(), summary.superblock);
+    let mut second = Vec::new();
+    let info = shred(&first, plain, plain, Some(&signer), false, &mut second).unwrap();
+    assert_eq!(&second[..first.len()], expected);
+    assert_eq!(
+        verify(&second, plain).unwrap().0.signature_fingerprint,
+        Some(signer.fingerprint())
+    );
+    let mut expected = second.clone();
+    zero_fixture_slots(&mut expected, second.len(), info.superblock);
+    let mut third = Vec::new();
+    shred(&second, plain, plain, Some(&signer), false, &mut third).unwrap();
+    assert_eq!(&third[..second.len()], expected);
+    verify(&third, plain).unwrap();
+}
+
+#[test]
+fn shred_rejects_deep_ancestor_damage_before_the_first_write() {
+    let plain = Secret::Plaintext;
+    let signer = SigningKeyPair::from_seeds(&[10; 32], &[11; 32]);
+    let first = fixture(plain, Some(&signer), false);
+    let sb = verify(&first, plain).unwrap().0.superblock;
+    let (second, _) = rotate(&first, plain, plain, None, true);
+    let (third, _) = rotate(&second, plain, plain, None, false);
+    let primary = first.len() - SUPERBLOCK_TAIL_LEN;
+    for (offset, both, code) in [
+        (primary + 504, true, ErrorCode::Magic),
+        (primary + 8, true, ErrorCode::Version),
+        (primary + 48, true, ErrorCode::Format),
+        (sb.key_slots_offset as usize, false, ErrorCode::HashMismatch),
+        (sb.brick_dir_offset as usize, false, ErrorCode::HashMismatch),
+        (
+            sb.signature_offset as usize + 42,
+            false,
+            ErrorCode::Signature,
+        ),
+    ] {
+        let mut damaged = third.clone();
+        damaged[offset] ^= 1;
+        if both {
+            damaged[offset + 512] ^= 1;
+        }
+        verify(&damaged, plain).unwrap();
+        let mut out = b"sentinel".to_vec();
+        let error = shred(&damaged, plain, plain, None, false, &mut out).unwrap_err();
+        assert!(
+            matches!(error, StreamError::Pakt(error) if error.code == code),
+            "{error:?}"
+        );
+        assert_eq!(out, b"sentinel");
+    }
+}
+
+#[test]
+fn shred_rejects_invalid_historical_slot_bounds_count_and_mac() {
+    let plain = Secret::Plaintext;
+    let first = fixture(plain, None, false);
+    let sb = verify(&first, plain).unwrap().0.superblock;
+    let (second, _) = rotate(&first, plain, plain, None, false);
+    let mut bad_offset = sb;
+    bad_offset.key_slots_offset = bad_offset.brick_dir_offset;
+    let mut bad_count = sb;
+    bad_count.key_slot_count = 2;
+    let mut bad_mac = sb;
+    bad_mac.sb_mac[0] ^= 1;
+    let primary = first.len() - SUPERBLOCK_TAIL_LEN;
+    for (damaged_sb, code) in [
+        (bad_offset, ErrorCode::Format),
+        (bad_count, ErrorCode::Format),
+        (bad_mac, ErrorCode::SbMac),
+    ] {
+        let bytes = damaged_sb.to_bytes().unwrap();
+        let mut damaged = second.clone();
+        damaged[primary..primary + 512].copy_from_slice(&bytes);
+        damaged[primary + 512..first.len()].copy_from_slice(&bytes);
+        verify(&damaged, plain).unwrap();
+        let mut out = Vec::new();
+        let error = shred(&damaged, plain, plain, None, false, &mut out).unwrap_err();
+        assert!(
+            matches!(error, StreamError::Pakt(error) if error.code == code),
+            "{error:?}"
+        );
+        assert!(out.is_empty());
+    }
 }

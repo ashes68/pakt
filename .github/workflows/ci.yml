@@ -52,7 +52,7 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --locked
 
-      - name: Golden vectors (Rust, v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8)
+      - name: Golden vectors (Rust, v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9)
         run: |
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v0
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v1
@@ -63,6 +63,7 @@ jobs:
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v6
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v7
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v8
+          cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v9
 
       - name: Build release CLI
         run: cargo build --release --locked -p pakt-cli
@@ -101,21 +102,22 @@ jobs:
           "$BIN" sign ci-smoke/hello.pakt -o ci-smoke/hello-signed2.pakt --plaintext --sign-key ci-smoke/sign.key
           "$BIN" verify ci-smoke/hello-signed2.pakt --plaintext --trust "$(cat ci-smoke/sign.fp)" | grep -q '^signature_trusted: true$'
 
-      - name: Deterministic FEC fuzz smoke (100k each)
+      - name: Deterministic FEC and rekey fuzz smoke (100k each)
         run: |
-          cargo build --profile fuzz --locked -p pakt-fuzz --bin fuzz-fec-table --bin fuzz-fec-repair
+          cargo build --profile fuzz --locked -p pakt-fuzz --bin fuzz-fec-table --bin fuzz-fec-repair --bin fuzz-rekey-history
           FUZZ_BIN=target/fuzz
           FUZZ_SUFFIX=
           if [ "$RUNNER_OS" = "Windows" ]; then FUZZ_SUFFIX=.exe; fi
           "$FUZZ_BIN/fuzz-fec-table$FUZZ_SUFFIX" 100000 0x50414B540000000D
           "$FUZZ_BIN/fuzz-fec-repair$FUZZ_SUFFIX" 100000 0x50414B540000000E
+          "$FUZZ_BIN/fuzz-rekey-history$FUZZ_SUFFIX" 100000 0x50414B540000000F
 
       - name: Setup Python
         uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Independent Python verification (clean venv, v0–v8 and content hashes)
+      - name: Independent Python verification (clean venv, v0–v9 and content hashes)
         run: |
           python -m venv .venv-verify
           if [ "$RUNNER_OS" = "Windows" ]; then PY=".venv-verify/Scripts/python.exe"; else PY=".venv-verify/bin/python"; fi
@@ -129,6 +131,7 @@ jobs:
           "$PY" tools/verify_vectors_v6.py vectors/v6
           "$PY" tools/verify_vectors_v7.py vectors/v7
           "$PY" tools/verify_vectors_v8.py vectors/v8
+          "$PY" tools/verify_vectors_v9.py vectors/v9
           BIN=target/release/pakt
           if [ "$RUNNER_OS" = "Windows" ]; then BIN=target/release/pakt.exe; fi
           mkdir -p ci-smoke/hash-input

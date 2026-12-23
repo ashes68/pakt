@@ -1,7 +1,7 @@
 # Pakt — M3 勘误与实施约定 v0.3
 
 日期：2026-12-23
-状态：M3-S0 建立；M3-S1 已按 E-M3-03 冻结并完成实现/验证/推送；**E-M3-04 已冻结，M3-S2a–S2f 已完成本地实现与双平台验收**（未提交/未推送，远端 CI 未运行）；**E-M3-05 已按 M3-S3a 设计审查冻结**，尚未实现 rekey；不修改任何既有冻结字节。
+状态：E-M3-03、E-M3-04 和 E-M3-05 已冻结。M3-S2a–S2f 和 S3a–S3c 已随 `7d02f34` 推送；S3d 历史槽清零已在本地实现；S3e 待办。不修改任何既有冻结字节。
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M3范围冻结-v1.md`、`docs/M2签核记录-v1.md`、`docs/Pakt-M2-勘误-v0.2.md`、`docs/M3交接清单-v1.md`
 
 规则：本文件只记录 M3 首批（签名、FEC/repair、rekey）的口径、字节冻结草案与实测结论；不修改 `docs/spec-pakt-1.md`、`vectors/v0..v6` 或 22 个冻结错误码。每个子步必须先冻结对应 E-M3 条目，再实现并生成新 `vector_set`。
@@ -316,6 +316,21 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
 - 同目录独占临时文件写出并 `sync_all`，仅通过硬链接原子创建 OUT；不支持硬链接时失败，不回退为可能覆盖目标的 `rename`。现有目标（含输入的路径别名）与发布竞争映射 `E_ARG`；普通 I/O 为 exit 2。常规失败清理临时文件；强制终止或文件系统拒绝清理时仍可能留临时文件，不会以未完成文件发布 OUT。
 - `tests/rekey.rs` 覆盖凭据组合、`E_ARG`/`E_UNLOCK_FAILED`/`E_TRUNCATED`、签名/FEC、源前缀与既存目标不变；`fsutil` 的 `no_replace_publish_*` 覆盖发布竞争和写入故障。S3d shred 与 S3e v9、独立复验和 fuzz 不在本步。
 - Windows/WSL Ubuntu-26.04 分别通过 322/327 项 workspace tests，两端 fmt、Clippy `-D warnings`、release 和 Rust v0–v8 通过；`actionlint` 与 `git diff --check` 通过。本轮独立 Python 未跑完（已探测解释器缺 `argon2`），远端 CI 未运行。
+
+#### E-M3-05.8 S3d 历史槽清零（2026-12-23）
+
+- 双开关默认关闭，开启后只改变新 OUT 的祖先槽区。创建临时文件前完整枚举祖先，验证超块、槽范围/记录与摘要、历史目录和砖范围，沿用既有验签与 `sb_mac` 校验；支持合法镜像及全零的已清理祖先槽。写出时直接填零，之后沿用同目录 `sync_all` 和无覆盖发布。
+- 回归覆盖旧口令和收件人无法打开清零后的对应历史代、新凭据能打开新代、范围外历史字节逐字节不变、签名/FEC 组合、双开关负向以及深层祖先损坏不发布。实际 sync 故障、系统强制终止及不支持硬链接的文件系统未实测。
+- 本地 Windows / WSL Ubuntu-26.04 分别通过 328 / 333 项 workspace 测试；两端 fmt、Clippy `-D warnings`、release、Rust 和独立 Python v0–v8 均通过。Windows `actionlint`、离线 deny、使用本地公告库的 audit 通过；deny 仍报既有重复依赖警告。未核查远端 CI。独立 Python v0–v8 是既有格式回归，不是对新 rekey 格式输出的独立复验。
+- 清零不擦输入、备份和快照，不保证物理擦除或防回滚；若 DEK 已泄露，须用新 DEK 重打包。S3e 再补 v9、独立 rekey 复验和新入口 fuzz。
+
+#### E-M3-05.9 S3e v9、独立复验与确定性 fuzz（2026-12-23）
+
+- `vectors/v9` 落盘 V9.00–V9.06 与 SHA-256 清单；Rust 逐字节生成并回读，独立 Python 不执行 Rust/CLI，复核多代链接和元数据区间、目录/FEC/槽摘要、CRC/`sb_mac`、双签、砖字节/Merkle/AEAD、清单内容和保留 FEC/PARITY。V9.06 记录 5 个固定负向，区分格式码和 CLI exit；CLI 参数行为以 Rust 实际入口为准。
+- 生产 rekey 仍用原有随机数路径。为保持向量可复现，Rust 生成器先验证真实随机收件人输出，再仅替换公开测试槽及依赖该槽的摘要/MAC/双尾，并重新验证。旧向量、冻结规范、依赖与错误码不变。
+- Windows `fuzz-rekey-history` 以种子 `0x50414b540000000f` 运行 1,000,000 次，0 panic，覆盖小型明文整档与定向祖先槽/尾部变异；原始记录见 `docs/fuzz-raw-m3-s3e.txt`。CI 配置新增 v9 双实现校验及 100,000 轮 rekey 冒烟，本地 `actionlint` 通过；远端 CI 未核查。不是 coverage-guided/24h fuzz 或外部安全审计。
+
+- 双平台本地门禁：Windows / WSL Ubuntu-26.04 分别 328 / 333 项 workspace 测试通过；两端 fmt、Clippy `-D warnings`、release、Rust 和独立 Python v0–v9 均通过。离线 deny（既有重复依赖警告）和本地公告库 audit 通过。M3 签核及远端 CI 证据留 S4。
 
 ### E-M3-06 依赖、错误码、测试与 fuzz 实施约定
 

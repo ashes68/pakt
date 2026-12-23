@@ -11,6 +11,7 @@ use pakt_conformance::vectors_v5::{build_v5_vector_files, manifest_text_v5};
 use pakt_conformance::vectors_v6::{build_v6_vector_files, manifest_text_v6};
 use pakt_conformance::vectors_v7::{build_v7_vector_files, manifest_text_v7};
 use pakt_conformance::vectors_v8::{build_v8_vector_files, manifest_text_v8};
+use pakt_conformance::vectors_v9::build_v9_vector_files;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -80,6 +81,11 @@ fn run() -> Result<(), String> {
             let files = build_v8_vector_files().map_err(|e| e.to_string())?;
             let manifest = manifest_text_v8(&files);
             (files, manifest, README_V8)
+        }
+        Some("v9") => {
+            let files = build_v9_vector_files().map_err(|e| e.to_string())?;
+            let manifest = manifest_text(&files);
+            (files, manifest, include_str!("../vector_readmes/v9.md"))
         }
         _ => {
             let files = build_vector_files().map_err(|e| e.to_string())?;

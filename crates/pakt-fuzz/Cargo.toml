@@ -67,3 +67,8 @@ path = "src/bin/fuzz_fec_table.rs"
 [[bin]]
 name = "fuzz-fec-repair"
 path = "src/bin/fuzz_fec_repair.rs"
+
+
+[[bin]]
+name = "fuzz-rekey-history"
+path = "src/bin/fuzz_rekey_history.rs"

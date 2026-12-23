@@ -1,15 +1,15 @@
-//! CLI adapter for the append-only rekey core (M3-S3c).
+//! CLI adapter for the append-only rekey core (E-M3-05).
 
 use super::{read_identity_file, read_password_file, read_signing_key, ParsedSecret};
 use crate::error::CliError;
 use crate::fsutil::{ensure_new_output, write_no_replace_stream};
-use crate::rekey::{write_rekey_archive, RekeyOptions};
+use crate::rekey::{prepare_rekey, RekeyOptions};
 use crate::stream::open_archive_source;
 use pakt_crypto::identity::decode_public_key_bech32;
 use std::path::Path;
 use zeroize::Zeroizing;
 
-pub(crate) const SYNOPSIS: &str = "pakt rekey ARCHIVE -o OUT (--old-plaintext | --old-password-file FILE | --old-identity KEYFILE) (--new-plaintext | --new-password-file FILE | --new-recipient PAKT1... [--new-recipient PAKT1...]) [--sign-key FILE | --drop-signature]";
+pub(crate) const SYNOPSIS: &str = "pakt rekey ARCHIVE -o OUT (--old-plaintext | --old-password-file FILE | --old-identity KEYFILE) (--new-plaintext | --new-password-file FILE | --new-recipient PAKT1... [--new-recipient PAKT1...]) [--sign-key FILE | --drop-signature] [--shred-old-slot --confirm-shred-old-slot]";
 
 #[derive(Clone, Copy)]
 enum Credential<'a> {
@@ -44,6 +44,7 @@ struct Args<'a> {
     recipients: Vec<&'a str>,
     sign_key: Option<&'a str>,
     drop_signature: bool,
+    shred_old_slots: bool,
 }
 
 fn set<T>(slot: &mut Option<T>, value: T, error: &'static str) -> Result<(), CliError> {
@@ -62,6 +63,8 @@ fn parse(args: &[String]) -> Result<Args<'_>, CliError> {
     let mut recipients = Vec::new();
     let mut sign_key = None;
     let mut drop_signature = false;
+    let mut shred_old_slots = false;
+    let mut confirm_shred_old_slots = false;
     let mut args = args.iter().map(String::as_str);
     const OLD: &str = "choose exactly one of --old-plaintext, --old-password-file, --old-identity";
     const NEW: &str = "choose exactly one of --new-plaintext, --new-password-file, --new-recipient";
@@ -82,8 +85,13 @@ fn parse(args: &[String]) -> Result<Args<'_>, CliError> {
             "--sign-key" => set(&mut sign_key, value()?, "duplicate --sign-key")?,
             "--drop-signature" if !drop_signature => drop_signature = true,
             "--drop-signature" => return Err(CliError::arg("duplicate --drop-signature")),
-            "--shred-old-slot" | "--confirm-shred-old-slot" => {
-                return Err(CliError::arg("old-slot shredding is not supported yet"));
+            "--shred-old-slot" if !shred_old_slots => shred_old_slots = true,
+            "--shred-old-slot" => return Err(CliError::arg("duplicate --shred-old-slot")),
+            "--confirm-shred-old-slot" if !confirm_shred_old_slots => {
+                confirm_shred_old_slots = true
+            }
+            "--confirm-shred-old-slot" => {
+                return Err(CliError::arg("duplicate --confirm-shred-old-slot"));
             }
             // Don't echo unrecognized options or unexpected arguments: they
             // could contain a password provided with a non-supported flag.
@@ -101,6 +109,11 @@ fn parse(args: &[String]) -> Result<Args<'_>, CliError> {
     if sign_key.is_some() && drop_signature {
         return Err(CliError::arg("--sign-key conflicts with --drop-signature"));
     }
+    if shred_old_slots != confirm_shred_old_slots {
+        return Err(CliError::arg(
+            "--shred-old-slot and --confirm-shred-old-slot must be used together",
+        ));
+    }
     Ok(Args {
         archive,
         output,
@@ -109,13 +122,15 @@ fn parse(args: &[String]) -> Result<Args<'_>, CliError> {
         recipients,
         sign_key,
         drop_signature,
+        shred_old_slots,
     })
 }
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
     if matches!(args, [flag] if flag == "-h" || flag == "--help") {
         println!("usage: {SYNOPSIS}");
-        println!("Passwords must come from files; PAKT_PASSWORD is not used. Prior generations remain accessible with their own credentials.");
+        println!("Passwords must come from files; PAKT_PASSWORD is not used. Prior slots are kept unless both shred flags are set.");
+        println!("Shredding only zeroes historical key slots in OUT; it is not physical erasure and does not prevent rollback.");
         return Ok(());
     }
     let args = parse(args)?;
@@ -137,23 +152,23 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     };
     let signing_key = args.sign_key.map(read_signing_key).transpose()?;
     let source = open_archive_source(args.archive)?;
-    let summary = write_no_replace_stream(args.output, |file| {
-        Ok(write_rekey_archive(
-            &source,
-            source.len(),
-            old.as_secret(),
-            RekeyOptions {
-                new_secret: new.as_secret(),
-                signing_key: signing_key.as_ref(),
-                drop_signature: args.drop_signature,
-            },
-            file,
-        )?)
-    })?;
+    let prepared = prepare_rekey(
+        &source,
+        source.len(),
+        old.as_secret(),
+        RekeyOptions {
+            new_secret: new.as_secret(),
+            signing_key: signing_key.as_ref(),
+            drop_signature: args.drop_signature,
+            shred_old_slots: args.shred_old_slots,
+        },
+    )?;
+    if args.shred_old_slots {
+        eprintln!("warning: irreversible in OUT: zeroing all historical key slots only; the input, backups, snapshots and SSD/COW remnants are not erased. This is not physical erasure and does not prevent rollback to an unshredded copy.");
+    }
+    let summary = write_no_replace_stream(args.output, |file| Ok(prepared.write_to(file)?))?;
     if args.drop_signature {
-        eprintln!(
-            "warning: signature dropped from the new generation; prior generations are unchanged"
-        );
+        eprintln!("warning: signature dropped from the new generation");
     }
     println!(
         "rekeyed {} (generation {}, {} bytes)",

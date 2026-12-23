@@ -1,7 +1,8 @@
-//! Append-only credential rotation (M3-S3b, E-M3-05).
+//! Append-only credential rotation (E-M3-05).
 //!
-//! The source is fully verified before the first output write. All historical
-//! bytes, brick ciphertext and the DEK are preserved. The caller supplies a
+//! The source is fully verified before the first output write. Brick ciphertext
+//! and the DEK are preserved; explicitly requested shredding only changes
+//! historical slot bytes in the destination. The caller supplies a
 //! stable source and an empty destination distinct from it, and owns temporary
 //! output cleanup and atomic publication if copying or writing fails.
 
@@ -21,7 +22,10 @@ use pakt_spec::keyslot::{KeySlot, KEYSLOT_RECIPIENT_PAYLOAD_LEN};
 use pakt_spec::signature::SIGNATURE_BLOCK_LEN;
 use pakt_spec::superblock::{Superblock, SB_FLAG_FEC, SB_FLAG_PLAINTEXT, SB_FLAG_SIGNED};
 use std::io::Write;
+use std::ops::Range;
 use zeroize::Zeroizing;
+
+mod history;
 
 const COPY_CHUNK_LEN: usize = 65_536;
 
@@ -29,6 +33,7 @@ pub struct RekeyOptions<'a> {
     pub new_secret: Secret<'a>,
     pub signing_key: Option<&'a SigningKeyPair>,
     pub drop_signature: bool,
+    pub shred_old_slots: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -45,7 +50,8 @@ fn arg_err(message: &'static str) -> PaktError {
     PaktError::new(ErrorCode::Arg, message)
 }
 
-/// Write the complete old archive followed by a new metadata generation.
+/// Copy the archive and append a new metadata generation. Optional shredding
+/// replaces validated historical KeySlot bytes with zeroes in the copy.
 ///
 /// Input validation, credential generation, slot readback and offset checks
 /// finish before writing. A writer/source failure during copying can leave a
@@ -57,6 +63,26 @@ pub fn write_rekey_archive<S: BrickSource + ?Sized, W: Write>(
     options: RekeyOptions<'_>,
     writer: &mut W,
 ) -> Result<RekeySummary, StreamError> {
+    prepare_rekey(source, file_len, old_secret, options)?.write_to(writer)
+}
+
+pub(crate) struct PreparedRekey<'a, S: ?Sized> {
+    source: &'a S,
+    file_len: u64,
+    old: Superblock,
+    shredded_slots: Vec<Range<u64>>,
+    slots: Vec<u8>,
+    sb_bytes: [u8; pakt_spec::consts::SUPERBLOCK_LEN],
+    signature: Option<Vec<u8>>,
+    summary: RekeySummary,
+}
+
+pub(crate) fn prepare_rekey<'a, S: BrickSource + ?Sized>(
+    source: &'a S,
+    file_len: u64,
+    old_secret: Secret<'_>,
+    options: RekeyOptions<'_>,
+) -> Result<PreparedRekey<'a, S>, StreamError> {
     let (summary, dek) = verify_archive_source_with_options_unlocked(
         source,
         file_len,
@@ -78,6 +104,11 @@ pub fn write_rekey_archive<S: BrickSource + ?Sized, W: Write>(
     if new_plaintext != (old.flags & SB_FLAG_PLAINTEXT != 0) {
         return Err(arg_err("changing plaintext protection mode requires repacking").into());
     }
+    let shredded_slots = if options.shred_old_slots {
+        history::enumerate(source, file_len, old, &dek)?
+    } else {
+        Vec::new()
+    };
     // Bound recipient work before invoking the existing public-key wrapper.
     if let Secret::RecipientPublicKeys(keys) = options.new_secret {
         let slot_len =
@@ -116,32 +147,64 @@ pub fn write_rekey_archive<S: BrickSource + ?Sized, W: Write>(
     let (sb_bytes, signature) = seal_superblock(sb, &dek, options.signing_key)?;
     let final_sb = Superblock::from_bytes(&sb_bytes)?;
 
-    let mut buffer = [0u8; COPY_CHUNK_LEN];
-    copy_region(source, writer, 0, file_len, &mut buffer)?;
-    let dir_len = old
-        .total_bricks
-        .checked_mul(BRICK_DIR_ENTRY_LEN as u64)
-        .ok_or_else(|| format_err("directory length overflow"))?;
-    copy_region(source, writer, old.brick_dir_offset, dir_len, &mut buffer)?;
-    if old.flags & SB_FLAG_FEC != 0 {
+    Ok(PreparedRekey {
+        source,
+        file_len,
+        old,
+        shredded_slots,
+        slots: material.slots,
+        sb_bytes,
+        signature,
+        summary: RekeySummary {
+            superblock: final_sb,
+            archive_len,
+        },
+    })
+}
+
+impl<S: BrickSource + ?Sized> PreparedRekey<'_, S> {
+    pub(crate) fn write_to<W: Write>(self, writer: &mut W) -> Result<RekeySummary, StreamError> {
+        let mut buffer = [0u8; COPY_CHUNK_LEN];
+        let mut cursor = 0;
+        for range in self.shredded_slots {
+            copy_region(
+                self.source,
+                writer,
+                cursor,
+                range.start - cursor,
+                &mut buffer,
+            )?;
+            // The planner checked the length against the 64 KiB slot cap.
+            // Never copy these historical slot bytes into the temporary file.
+            let zeroes = &mut buffer[..(range.end - range.start) as usize];
+            zeroes.fill(0);
+            writer.write_all(zeroes)?;
+            cursor = range.end;
+        }
         copy_region(
-            source,
+            self.source,
             writer,
-            old.fec_table_offset,
-            u64::from(old.fec_table_len),
+            cursor,
+            self.file_len - cursor,
             &mut buffer,
         )?;
+        // Validated layout places the old directory and optional FEC table
+        // immediately before the old slot region.
+        copy_region(
+            self.source,
+            writer,
+            self.old.brick_dir_offset,
+            self.old.key_slots_offset - self.old.brick_dir_offset,
+            &mut buffer,
+        )?;
+        writer.write_all(&self.slots)?;
+        if let Some(signature) = self.signature {
+            writer.write_all(&signature)?;
+        }
+        writer.write_all(&self.sb_bytes)?;
+        writer.write_all(&self.sb_bytes)?;
+        Ok(self.summary)
     }
-    writer.write_all(&material.slots)?;
-    if let Some(signature) = signature {
-        writer.write_all(&signature)?;
-    }
-    writer.write_all(&sb_bytes)?;
-    writer.write_all(&sb_bytes)?;
-    Ok(RekeySummary {
-        superblock: final_sb,
-        archive_len,
-    })
 }
 
 fn validate_new_slots(

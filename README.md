@@ -22,7 +22,11 @@ Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：
 
 **M3-S3a rekey 设计冻结；S3b 追加世代核心已实现并通过 Windows/WSL 本地 Rust 门禁。** 核心先完整验证，再追加新代元数据并保留 DEK、砖、UUID 和清单，复制目录/FEC，写新槽、可选签名与双超块。`rekey` CLI、无覆盖文件发布、`--shred-old-slot`、v9/Python/fuzz 留在 S3c–S3e。Linux Python v0–v8 校验未运行，WSL 缺少 `argon2` 模块；远端 CI 未运行。详见 [E-M3-05](docs/Pakt-M3-勘误-v0.3.md)。
 
-**M3-S3c：`pakt rekey` CLI 与无覆盖发布已实现。** 只接受显式旧/新凭据，口令从文件读取，不读取 `PAKT_PASSWORD`。签名归档须重签或显式丢弃新代签名，FEC 保留。输出须为新文件，目标文件系统须支持硬链接；操作期间不要修改源归档。此步不撤销旧世代凭据；`--shred-old-slot` 与 v9 仍待 S3d–S3e。
+**M3-S3d：历史槽清零已实现。** 同时传入 `--shred-old-slot --confirm-shred-old-slot`，仅将新 OUT 内经验证的历史槽区清零。源、备份、快照及已泄露的 DEK 不受影响；不保证物理擦除，不防回滚。详见 [M3 勘误](docs/Pakt-M3-勘误-v0.3.md) E-M3-05.8。
+
+**M3-S3e：新增 v9 互操作向量。** [V9.00–V9.06](vectors/v9/README.md) 覆盖多代凭据轮换、历史槽清零、重签和丢弃新代签名、FEC/PARITY 保留及负向错误映射。`pakt-vectors check vectors/v9` 与 `python tools/verify_vectors_v9.py vectors/v9` 可分别执行 Rust 和独立 Python 校验；CI 配置另接入 `fuzz-rekey-history` 的 100,000 轮冒烟。
+
+**M3-S3c：`pakt rekey` CLI 与无覆盖发布已实现。** 只接受显式旧/新凭据，口令从文件读取，不读取 `PAKT_PASSWORD`。签名归档须重签或显式丢弃新代签名，FEC 保留。输出须为新文件，目标文件系统须支持硬链接；操作期间不要修改源归档。默认保留历史槽，旧凭据仍可打开对应历史代。
 
 ## M0 已实现
 
@@ -122,8 +126,10 @@ target\release\pakt.exe repair resilient.pakt --missing 2
 # 或对明文归档显式使用 --plaintext，自动定位损坏并在修复后完整校验
 target\release\pakt.exe repair resilient.pakt --plaintext
 
-# rekey 写出新文件，不覆盖源或既有目标；旧世代仍保留
+# rekey 写出新文件，不覆盖源或既有目标；默认保留历史槽
 target\release\pakt.exe rekey hello.pakt -o rotated.pakt --old-plaintext --new-plaintext
+# 显式清零新输出的历史槽；不擦源或其他副本
+target\release\pakt.exe rekey protected.pakt -o retired-slots.pakt --old-password-file old.txt --new-password-file new.txt --shred-old-slot --confirm-shred-old-slot
 
 # KDF 档位实测（--json 输出原始样本与中位；desktop 档 256 MiB/t4/p2，目标区间 500–1000 ms）
 target\release\pakt.exe bench kdf --tier desktop --runs 5 --json

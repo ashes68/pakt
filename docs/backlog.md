@@ -8,7 +8,7 @@
 >
 > 2026-12-23 M3-S2 更新：**E-M3-04 已冻结；S2a–S2f 已完成本地验收**（Windows/WSL workspace 304/309 tests，Rust 与独立 Python v0–v8 均通过；FEC/repair 两入口各 10^6 次确定性 fuzz `status=ok`；远端 CI 未运行，本次收口改动未提交/未推送）。下表暂缓项不变。
 >
-> M3-S3a–S3b：E-M3-05 已冻结；S3b 内部追加世代核心已完成本地 Windows/WSL Rust 门禁，保留 DEK/砖/清单并复制目录/FEC。Windows 316 tests、WSL 321 tests、Rust v0–v8 通过；WSL Python 缺少 `argon2`，远端 CI 未运行。S3c 已接入 CLI 与无覆盖发布；shred、v9/Python/fuzz 仍待 S3d–S3e；下表暂缓项维持既定范围。
+> M3-S3a–S3b：E-M3-05 已冻结；S3b 内部追加世代核心已完成本地 Windows/WSL Rust 门禁，保留 DEK/砖/清单并复制目录/FEC。Windows 316 tests、WSL 321 tests、Rust v0–v8 通过；WSL Python 缺少 `argon2`，远端 CI 未运行。S3c 已接入 CLI 与无覆盖发布；S3d 已实现新 OUT 的祖先槽清零。S3e 已完成 v9、独立 rekey Python 与百万轮确定性 fuzz，本地 Windows/WSL 门禁通过；下一步 S4a 证据矩阵，S4b 签核及远端 CI 另记。下表暂缓项维持既定范围。
 
 | 项 | 来源 / 决定 | 归属 | 备注 |
 |---|---|---|---|

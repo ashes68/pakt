@@ -106,6 +106,14 @@ fn cli_rekey_validates_options_without_argv_password_or_env_fallback() {
             "--new-plaintext",
             "--shred-old-slot",
             "--confirm-shred-old-slot",
+            "--shred-old-slot",
+        ],
+        &[
+            "--old-plaintext",
+            "--new-plaintext",
+            "--shred-old-slot",
+            "--confirm-shred-old-slot",
+            "--confirm-shred-old-slot",
         ],
         &["--old-plaintext", "--new-recipient", "bad"],
     ] {
@@ -332,5 +340,91 @@ fn cli_rekey_rotates_between_password_and_multiple_recipients() {
     assert!(after.starts_with(&before));
     assert_eq!(superblock(&after).key_slot_count, 2);
     assert_eq!(dir.read("input.pakt"), before);
+    dir.no_temp();
+}
+
+#[test]
+fn cli_shred_changes_only_output_slots_and_warns_about_rollback() {
+    let dir = TestDir::new();
+    for args in [&["--help"][..], &["rekey", "--help"][..]] {
+        let output = success(dir.run(args));
+        let help = std::str::from_utf8(&output.stdout).unwrap();
+        assert!(help.contains("[--shred-old-slot --confirm-shred-old-slot]"));
+    }
+    success(dir.run(&["pack", "-o", "input.pakt", "--plaintext", "data.txt"]));
+    let before = dir.read("input.pakt");
+    let run = success(dir.run(&[
+        "rekey",
+        "input.pakt",
+        "-o",
+        "out.pakt",
+        "--old-plaintext",
+        "--new-plaintext",
+        "--shred-old-slot",
+        "--confirm-shred-old-slot",
+    ]));
+    let warning = std::str::from_utf8(&run.stderr).unwrap();
+    for phrase in [
+        "irreversible in OUT",
+        "backups, snapshots",
+        "SSD/COW",
+        "not physical erasure",
+        "rollback",
+    ] {
+        assert!(warning.contains(phrase), "{warning}");
+    }
+    let after = dir.read("out.pakt");
+    let mut expected = before.clone();
+    let tail = expected.len() - 1024;
+    expected[superblock(&before).key_slots_offset as usize..tail].fill(0);
+    assert_eq!(&after[..before.len()], expected);
+    assert_eq!(superblock(&after).generation, 2);
+    success(dir.run(&["verify", "out.pakt", "--plaintext"]));
+    assert_eq!(dir.read("input.pakt"), before);
+    dir.no_temp();
+}
+
+#[test]
+fn cli_shred_rejects_a_broken_deep_ancestor_without_publishing() {
+    let dir = TestDir::new();
+    success(dir.run(&["pack", "-o", "first.pakt", "--plaintext", "data.txt"]));
+    let first_len = dir.read("first.pakt").len();
+    success(dir.run(&[
+        "rekey",
+        "first.pakt",
+        "-o",
+        "second.pakt",
+        "--old-plaintext",
+        "--new-plaintext",
+    ]));
+    success(dir.run(&[
+        "rekey",
+        "second.pakt",
+        "-o",
+        "third.pakt",
+        "--old-plaintext",
+        "--new-plaintext",
+    ]));
+    let mut before = dir.read("third.pakt");
+    before[first_len - 1024 + 504] ^= 1;
+    before[first_len - 512 + 504] ^= 1;
+    fs::write(dir.0.join("third.pakt"), &before).unwrap();
+    success(dir.run(&["verify", "third.pakt", "--plaintext"]));
+    failure(
+        dir.run(&[
+            "rekey",
+            "third.pakt",
+            "-o",
+            "blocked.pakt",
+            "--old-plaintext",
+            "--new-plaintext",
+            "--shred-old-slot",
+            "--confirm-shred-old-slot",
+        ]),
+        3,
+        "E_MAGIC",
+    );
+    assert!(!dir.0.join("blocked.pakt").exists());
+    assert_eq!(dir.read("third.pakt"), before);
     dir.no_temp();
 }

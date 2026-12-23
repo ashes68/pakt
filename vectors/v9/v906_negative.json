@@ -1,0 +1,10 @@
+{
+  "vector": "V9.06",
+  "cases": [
+    {"case": "missing_confirmation", "error": "E_ARG", "code": 20, "exit": 2, "xor_one_offsets": []},
+    {"case": "protection_mode_change", "error": "E_ARG", "code": 20, "exit": 2, "xor_one_offsets": []},
+    {"case": "wrong_password", "error": "E_UNLOCK_FAILED", "code": 9, "exit": 9, "xor_one_offsets": []},
+    {"case": "deep_trailer_magic", "error": "E_MAGIC", "code": 3, "exit": 3, "xor_one_offsets": [3786, 4298]},
+    {"case": "deep_slot_hash", "error": "E_HASH_MISMATCH", "code": 10, "exit": 10, "xor_one_offsets": [3228]}
+  ]
+}
