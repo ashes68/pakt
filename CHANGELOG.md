@@ -2,6 +2,15 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## M3（2026-12-23 ~ ）— 安全能力首批：签名 / FEC·repair / rekey
+
+### M3-S0 范围冻结、设计审查、勘误 v0.3 草案与 backlog 刷新（2026-12-23，本地完成；未推送）
+
+- 范围冻结：新增 `docs/M3范围冻结-v1.md`（D-M3-01..08、M3-A1..A6、M3-S0..S4、字节冻结边界、非目标、设计审查发现、R-M3-01..10 风险、交付物）；新增 `docs/Pakt-M3-勘误-v0.3.md`（草案，E-M3-01..07）。M3 首批冻结为 **M3-S1 双算法签名（SignatureBlock）**、**M3-S2 FEC 表/RS 条带/原地 repair**、**M3-S3 rekey（含 `--shred-old-slot`）**，M3-S4 全量回归/签核；Shamir、硬件槽 `slot_kind=5`、CHUNKS/`--dedupe`、增量快照/历史世代视图、COVER、0x02 HC、suite 2、拆 crate、Android/JNI/SAF、coverage-guided fuzz/外部审计等全部暂缓并刷新 `docs/backlog.md`。M3 签核只覆盖本冻结首批，不宣称实现规格 v0.7 M3 全部功能。
+- 设计审查关键边界：无密钥 FEC **不能检测静默密文位翻转**，只能修已知擦除（显式缺失/不可读），有密钥才用 AEAD 定位并验 `parity_mac`，无密钥修复不提供真实性；SignatureBlock 固定 5405 B（Ed25519+ML-DSA-65 双签、`BLAKE3(pk_ed‖pk_mldsa65)`、签名消息超块 `[0,272)`），签名私钥格式/`pakt sign`/`--trust`/错误映射待 E-M3-03 先冻结；rekey 无新数据砖时 `brick_dir_offset = prev_superblock+1024 = 旧文件末尾`，需新增 generation 写入器，`--shred-old-slot` 显式破坏旧槽且不可恢复，签名归档 rekey 不得沿用旧签名；签名新依赖须先 spike + 精确 pin + 许可证/deny/audit/MSRV，不通过即停码，禁止自研密码原语；22 个错误码不加不改，`E_SIGNATURE` 在 S1 补运行时触发。
+- 文档同步：`docs/M3交接清单-v1.md` 基线更新并勾选 M3-S0、`docs/backlog.md` 重排、`README.md` 新增 M3 进展与当前状态、`docs/开发进度.md` 新增 M3-S0 记录、`docs/错误码负向覆盖表-v2.md` 追加 M3-S0 复核说明、本文件。补记纯文档提交 `3dd4fcd` 的 CI run `51218341102`（创建 01:26:19Z、完成 01:32:12Z）三作业全绿（supply-chain 01:26:56Z、ubuntu 01:30:17Z、windows 01:32:12Z）。
+- 边界：M3-S0 **仅文档**，未改源码、`Cargo.toml`/`Cargo.lock`、`docs/spec-pakt-1.md`、`vectors/v0..v6` 或 22 个错误码集合；M3 新字节尚未冻结，不生成 v7–v9 向量、不提前实现；未推送（本地为主，远程推送须用户确认）。
+
 ## M2（2026-12-22 ~ ）— 压缩竞争力 + 收件人路径
 
 ### M2-S8 全量回归、基准汇总、M2 签核与 M3 交接（2026-12-23，已推送 `f41d33f`；CI run `51217081319` 全绿，M2 关闭）
