@@ -52,7 +52,7 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --locked
 
-      - name: Golden vectors (Rust, v0 + v1 + v2 + v3 + v4 + v5)
+      - name: Golden vectors (Rust, v0 + v1 + v2 + v3 + v4 + v5 + v6)
         run: |
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v0
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v1
@@ -76,6 +76,7 @@ jobs:
           "$BIN" inspect ci-smoke/hello.pakt --all-fields > ci-smoke/inspect.txt
           grep -q '^magic: PAKTARCH$' ci-smoke/inspect.txt
           "$BIN" verify ci-smoke/hello.pakt --plaintext
+          "$BIN" verify ci-smoke/hello.pakt --plaintext --threads 2
           "$BIN" extract ci-smoke/hello.pakt -C ci-smoke/out --plaintext
           cmp ci-smoke/hello.txt ci-smoke/out/hello.txt
           "$BIN" pack -o ci-smoke/hello-filter.pakt --plaintext --filter delta:1 --filter shuffle:2 ci-smoke/hello.txt
