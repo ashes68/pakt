@@ -4,6 +4,13 @@
 
 ## M3（2026-12-23 ~ ）— 安全能力首批：签名 / FEC·repair / rekey
 
+### M3-S2d FEC 读取/校验路径（2026-12-23，本地完成，未推送）
+
+- 读取路径：`verify`/`list`/无 `MEMBER` 的 `extract`/`sign` 识别 FEC 标志、FEC 表与 PARITY 砖；`unlock_source` 校验目录→FEC 表/槽区邻接与 `fec_table_hash`（无 FEC 非零 hash 仍 `E_HASH_MISMATCH`）、`key_slots_hash`、静态目录、`FecTable::decode`/`validate_directory_layout`，并在清单解码后执行 `validate_manifest_fec_cross_fields`（EXTENTS/DICTS 不得引用 PARITY，SOLID 组不得覆盖 PARITY，条带数据区间不得部分/跨 SOLID 组）。
+- PARITY 校验：`pakt-crypto::merkle` 新增公开流式 `LeafHasher`；PARITY 砖不加密、不打开 AEAD、不计入 `max_decoder_mem_kib`，以 `FEC_STREAM_CHUNK=65,536 B` 分块读取并校验砖头/目录与计算叶哈希；`verify_fec_parity_macs` 按条带流式校验 `parity_mac`（不符 `E_BRICK_AUTH`）并在 Merkle 根/`--expect-root` 前执行；`layout::validate_static_directory` 移除 FEC 标志 `E_SUITE_UNSUPPORTED` 占位，未知 flags `E_FORMAT`、无 FEC 时拒绝 PARITY 条目（`E_BRICK_HEADER`）；legacy `verify_and_open_source` 的 FEC 分支委托流式完整校验；`pakt sign` 对无签名/有签名 FEC 归档保留前缀（含 FEC 表）重签，口令/签名兼容。
+- 测试：新增 `crates/pakt-cli/tests/fec_verify.rs` 2 项（FEC `verify`/`list`/全量及成员 `extract`/`sign` 重签/`--trust`/口令/`--threads` 1/2/4 正向；PARITY payload/砖头、FEC 表 hash、数据 payload 篡改的 `E_BRICK_AUTH`/`E_BRICK_HEADER`/`E_HASH_MISMATCH` 映射及无输出/临时文件）；`stream::tests` 新增 2 项（多线程正向+篡改；表 `E_CANON`/`block_len` `E_FORMAT`/跨字段负向）及 `LeafHasher` 1 项；`fec_pack.rs` 补齐 FEC `verify` 正向（签名/口令/尾砖/`--dict auto`）；`signature.rs` 历史 FEC 占位改断言 `E_FORMAT` exit 1。
+- 门禁/边界：Windows workspace **284 tests**（279→284，新增 5）；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、`cargo build --release --workspace --locked --offline`、`python tools\verify_vectors_v7.py`、`git diff --check` 通过；未改 `docs/spec-pakt-1.md`/`vectors/v0..v7`/22 错误码/依赖/默认无 FEC 字节；PARITY payload 完整校验分两遍 64 KiB 流式读取；`extract MEMBER` 沿用 M1-E10 局部校验；`inspect` 不解析 FEC 表；`vectors/v8` 未生成，未跑 WSL/云主机/CI，未推送；下一步 S2e `repair`。
+
 ### M3-S2c `pack --fec` 写出（2026-12-23，本地完成，未推送）
 
 - CLI：`pakt pack`/`pakt --help` 新增 `--fec`（bare 默认 `16,2`）与 `--fec=K,R`；`k∈[4,64]`、`r∈[1,8]`、`k+r≤255`，恰好一个逗号/纯 ASCII 十进制无符号且不允许空格/正负号；重复（bare/value/混用）、非法或无完整条带返回 `E_ARG`（exit 2），失败不留输出/临时文件；`--fec` 不消费下一独立参数；默认关闭。

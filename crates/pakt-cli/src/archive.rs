@@ -1257,10 +1257,10 @@ pub fn verify_and_open_source<S: BrickSource + ?Sized>(
     };
 
     if sb.flags & SB_FLAG_FEC != 0 {
-        return Err(err(
-            ErrorCode::SuiteUnsupported,
-            "FEC archives are not supported before M3-S2",
-        ));
+        // FEC archives (including full-stream Merkle/parity_mac checks and
+        // PARITY brick streaming) go through the streaming verifier; the
+        // legacy single-file path below stays byte-for-byte unchanged.
+        return verify_and_open_dict_source(source, file_len, secret, expect_root);
     }
     validate_generation_chain(source, &sb)?;
 

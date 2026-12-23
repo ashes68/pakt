@@ -436,9 +436,26 @@ fn pack_fec_4_2_layout_parity_mac_signature_and_password_combos() {
         SB_FLAG_FEC | SB_FLAG_SIGNED | SB_FLAG_PLAINTEXT
     );
     assert_eq!(parsed_signed.table, parsed.table);
+    let verify_signed = run(&[
+        "verify",
+        signed.to_str().unwrap(),
+        "--plaintext",
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        verify_signed.status.success(),
+        "stderr: {}",
+        stderr(&verify_signed)
+    );
+    assert!(
+        stdout(&verify_signed).contains("OK"),
+        "{}",
+        stdout(&verify_signed)
+    );
 
     // Password mode uses an archive DEK; structure is identical and parity_mac
-    // is still present (payload verification with the unlocked DEK belongs to M3-S2d).
+    // is verified through the S2d read path above.
     let password = dir.path().join("password.pakt");
     let out = run(&[
         "pack",
@@ -458,15 +475,36 @@ fn pack_fec_4_2_layout_parity_mac_signature_and_password_combos() {
     assert_eq!(parsed_password.table.entries.len(), 1);
     assert_eq!(parsed_password.sb.flags & SB_FLAG_SIGNED, 0);
     assert_eq!(parsed_password.sb.flags & SB_FLAG_PLAINTEXT, 0);
-
-    // The M3-S2c write step does not yet open the FEC read path (M3-S2d).
-    let verify = run(&["verify", unsigned.to_str().unwrap(), "--plaintext"]);
-    assert_eq!(verify.status.code(), Some(7), "{}", stderr(&verify));
+    let verify_password = run(&[
+        "verify",
+        password.to_str().unwrap(),
+        "-p",
+        "pakt-fec-password",
+        "--threads",
+        "2",
+    ]);
     assert!(
-        stderr(&verify).contains("E_SUITE_UNSUPPORTED"),
-        "{}",
-        stderr(&verify)
+        verify_password.status.success(),
+        "stderr: {}",
+        stderr(&verify_password)
     );
+    let bad_password = run(&["verify", password.to_str().unwrap(), "-p", "wrong-password"]);
+    assert_eq!(
+        bad_password.status.code(),
+        Some(9),
+        "stderr: {}",
+        stderr(&bad_password)
+    );
+    assert!(
+        stderr(&bad_password).contains("E_UNLOCK_FAILED"),
+        "{}",
+        stderr(&bad_password)
+    );
+
+    // M3-S2d opens the FEC read path: plaintext verify succeeds.
+    let verify = run(&["verify", unsigned.to_str().unwrap(), "--plaintext"]);
+    assert!(verify.status.success(), "stderr: {}", stderr(&verify));
+    assert!(stdout(&verify).contains("OK"), "{}", stdout(&verify));
 }
 
 #[test]
@@ -547,4 +585,28 @@ fn pack_fec_tail_uncovered_and_dict_auto_segment_boundaries() {
     assert_eq!(parsed.directory[18].flags, BRICK_FLAG_PARITY);
     assert_eq!(parsed.directory[19].flags, BRICK_FLAG_PARITY);
     assert_eq!(parsed.directory[20].flags, 0);
+    let verify_dict = run(&[
+        "verify",
+        dict_archive.to_str().unwrap(),
+        "--plaintext",
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        verify_dict.status.success(),
+        "stderr: {}",
+        stderr(&verify_dict)
+    );
+    let verify_tail = run(&[
+        "verify",
+        tail_archive.to_str().unwrap(),
+        "--plaintext",
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        verify_tail.status.success(),
+        "stderr: {}",
+        stderr(&verify_tail)
+    );
 }

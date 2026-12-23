@@ -751,9 +751,8 @@ fn cli_signed_tamper_and_error_order() {
     assert_eq!(out.status.code(), Some(11), "stderr: {}", stderr(&out));
     assert!(stderr(&out).contains("E_SB_MAC"), "{}", stderr(&out));
 
-    // FEC archives remain rejected before M3-S2 for verify/sign.
-    // Use a structurally valid 4+64N table length (68) so the historical
-    // E_SUITE_UNSUPPORTED placeholder still wins over format rejection.
+    // M3-S2d removes the historical E_SUITE_UNSUPPORTED placeholder: an
+    // inconsistent FEC superblock is now rejected by structural validation.
     let mut raw = unsigned_bytes.clone();
     let mut sb = superblock_primary(&raw).to_vec();
     let old_flags = u32::from_le_bytes(sb[12..16].try_into().unwrap());
@@ -765,12 +764,8 @@ fn cli_signed_tamper_and_error_order() {
     let fec = dir.path().join("fec.pakt");
     fs::write(&fec, &raw).unwrap();
     let out = run(&["verify", fec.to_str().unwrap(), "--plaintext"]);
-    assert_eq!(out.status.code(), Some(7), "stderr: {}", stderr(&out));
-    assert!(
-        stderr(&out).contains("E_SUITE_UNSUPPORTED"),
-        "{}",
-        stderr(&out)
-    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("E_FORMAT"), "{}", stderr(&out));
     let fec_out = dir.path().join("fec-signed.pakt");
     let out = run(&[
         "sign",
@@ -781,12 +776,8 @@ fn cli_signed_tamper_and_error_order() {
         "--sign-key",
         key.to_str().unwrap(),
     ]);
-    assert_eq!(out.status.code(), Some(7), "stderr: {}", stderr(&out));
-    assert!(
-        stderr(&out).contains("E_SUITE_UNSUPPORTED"),
-        "{}",
-        stderr(&out)
-    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("E_FORMAT"), "{}", stderr(&out));
     assert!(!fec_out.exists());
     assert_no_temp_files(dir.path());
 

@@ -229,10 +229,15 @@ pub fn validate_static_directory(
     file_len: u64,
     dir_bytes: &[u8],
 ) -> Result<Vec<DirectoryEntry>, PaktError> {
-    if sb.flags & SB_FLAG_FEC != 0 {
+    if sb.flags
+        & !(pakt_spec::superblock::SB_FLAG_SIGNED
+            | pakt_spec::superblock::SB_FLAG_FEC
+            | pakt_spec::superblock::SB_FLAG_PLAINTEXT)
+        != 0
+    {
         return Err(err(
-            ErrorCode::SuiteUnsupported,
-            "FEC archives are not supported before M3-S2",
+            ErrorCode::Format,
+            "unknown superblock flags in static directory validation",
         ));
     }
     if file_len < SUPERBLOCK_TAIL_LEN as u64 {
@@ -288,10 +293,10 @@ pub fn validate_static_directory(
             .get(start..start + BRICK_DIR_ENTRY_LEN)
             .ok_or_else(|| format_err("directory entry out of range"))?;
         let entry = DirectoryEntry::decode(chunk)?;
-        if entry.flags & BRICK_FLAG_PARITY != 0 {
+        if entry.flags & BRICK_FLAG_PARITY != 0 && sb.flags & SB_FLAG_FEC == 0 {
             return Err(err(
                 ErrorCode::BrickHeader,
-                "PARITY bricks are not supported without FEC",
+                "PARITY bricks are not allowed without FEC",
             ));
         }
         let stored = u64::from(entry.stored_len);
@@ -1091,7 +1096,8 @@ mod tests {
             ErrorCode::Format
         );
 
-        // PARITY without FEC -> E_BRICK_HEADER; with FEC flag -> E_SUITE_UNSUPPORTED.
+        // PARITY without FEC -> E_BRICK_HEADER; with FEC flag static directory
+        // validation allows PARITY entries (FEC table layout checks follow).
         let parity_dir = encode_entries(&[
             entry(0, 4112, BRICK_FLAG_PARITY),
             entry(4128, 4112, 0),
@@ -1105,12 +1111,9 @@ mod tests {
         );
         let mut fec_sb = sb;
         fec_sb.flags |= SB_FLAG_FEC;
-        assert_eq!(
-            validate_static_directory(&fec_sb, fixture.file_len, &parity_dir)
-                .unwrap_err()
-                .code,
-            ErrorCode::SuiteUnsupported
-        );
+        let fec_entries = validate_static_directory(&fec_sb, fixture.file_len, &parity_dir)
+            .expect("PARITY entries allowed when FEC is flagged");
+        assert_eq!(fec_entries[0].flags, BRICK_FLAG_PARITY);
 
         // Manifest range out of bounds -> E_FORMAT.
         let mut bad_sb = sb;

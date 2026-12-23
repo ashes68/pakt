@@ -17,15 +17,16 @@ use crate::fec_writer::{FecParams, FecWriter, FecWriterError};
 use crate::layout::{
     brick_mem_need_kib_for_encoded_frames, decode_dictionary_frame, decode_single_frame_raw,
     parse_brick_frames_observed, parse_brick_frames_with_dicts, read_brick_budgeted,
-    read_manifest_bytes, validate_generation_chain, validate_static_directory, FrameSpan,
-    ParsedBrick,
+    read_brick_header, read_manifest_bytes, validate_generation_chain, validate_static_directory,
+    FrameSpan, ParsedBrick,
 };
 use crate::pipeline::{self, ReadOptions};
 use crate::source::{BrickSource, FileSource};
 use pakt_crypto::brick::{open_brick, seal_brick};
 use pakt_crypto::derive;
+use pakt_crypto::fec::ParityMacHasher;
 use pakt_crypto::hash::{blake3_hash, sb_mac, KeyedHasher};
-use pakt_crypto::merkle::{leaf_hash, merkle_root};
+use pakt_crypto::merkle::{leaf_hash, merkle_root, LeafHasher};
 use pakt_crypto::signature::SigningKeyPair;
 use pakt_spec::brick::{BrickHeader, BRICK_FLAG_PARITY};
 use pakt_spec::consts::{
@@ -1110,8 +1111,11 @@ struct UnlockedArchive {
     used_mirror: bool,
     dek: Zeroizing<[u8; 32]>,
     directory: Vec<DirectoryEntry>,
+    fec_table: Option<FecTable>,
     signature_fingerprint: Option<[u8; 32]>,
 }
+
+const FEC_STREAM_CHUNK: usize = 65_536;
 
 fn unlock_source<S: BrickSource + ?Sized>(
     source: &S,
@@ -1140,12 +1144,6 @@ fn unlock_source<S: BrickSource + ?Sized>(
     } else {
         &tail[..SUPERBLOCK_LEN]
     };
-    if sb.flags & SB_FLAG_FEC != 0 {
-        return Err(err(
-            ErrorCode::SuiteUnsupported,
-            "FEC archives are not supported before M3-S2",
-        ));
-    }
     validate_generation_chain(source, &sb)?;
     let superblock_offset = file_len - SUPERBLOCK_TAIL_LEN as u64;
     let signed = sb.flags & SB_FLAG_SIGNED != 0;
@@ -1182,8 +1180,16 @@ fn unlock_source<S: BrickSource + ?Sized>(
         .brick_dir_offset
         .checked_add(dir_len_u64)
         .ok_or_else(|| format_err("directory end overflow"))?;
-    if dir_end_u64 != sb.key_slots_offset {
-        return Err(format_err("brick directory does not abut key slot region"));
+    let has_fec = sb.flags & SB_FLAG_FEC != 0;
+    let after_dir_u64 = if has_fec {
+        sb.fec_table_offset
+    } else {
+        sb.key_slots_offset
+    };
+    if dir_end_u64 != after_dir_u64 {
+        return Err(format_err(
+            "brick directory must abut FEC table or key slot region",
+        ));
     }
     let dir_len = to_usize(dir_len_u64, "directory length overflow")?;
     let mut brick_dir = vec![0u8; dir_len];
@@ -1194,12 +1200,23 @@ fn unlock_source<S: BrickSource + ?Sized>(
             "brick directory hash mismatch",
         ));
     }
-    if sb.fec_table_hash != [0u8; 32] {
-        return Err(err(
-            ErrorCode::HashMismatch,
-            "fec table hash must be zero in M1",
-        ));
-    }
+    let fec_table_bytes = if has_fec {
+        let fec_len = to_usize(u64::from(sb.fec_table_len), "fec table length overflow")?;
+        let mut fec_bytes = vec![0u8; fec_len];
+        source.read_at(sb.fec_table_offset, &mut fec_bytes)?;
+        if blake3_hash(&fec_bytes) != sb.fec_table_hash {
+            return Err(err(ErrorCode::HashMismatch, "fec table hash mismatch"));
+        }
+        Some(fec_bytes)
+    } else {
+        if sb.fec_table_hash != [0u8; 32] {
+            return Err(err(
+                ErrorCode::HashMismatch,
+                "fec table hash must be zero without FEC",
+            ));
+        }
+        None
+    };
     if blake3_hash(&slot_region) != sb.key_slots_hash {
         return Err(err(
             ErrorCode::HashMismatch,
@@ -1211,11 +1228,25 @@ fn unlock_source<S: BrickSource + ?Sized>(
         return Err(format_err("plaintext flag and key slot kind disagree"));
     }
     let directory = validate_static_directory(&sb, file_len, &brick_dir)?;
+    let fec_table = match fec_table_bytes {
+        Some(bytes) => {
+            let table = FecTable::decode(&bytes)?;
+            table.validate_directory_layout(
+                sb.total_bricks,
+                sb.manifest_brick,
+                sb.manifest_brick_count,
+                &directory,
+            )?;
+            Some(table)
+        }
+        None => None,
+    };
     Ok(UnlockedArchive {
         sb,
         used_mirror,
         dek,
         directory,
+        fec_table,
         signature_fingerprint,
     })
 }
@@ -1449,6 +1480,72 @@ fn parse_owned_manifest(manifest_raw: &[u8], sb: &Superblock) -> Result<OwnedMan
     })
 }
 
+fn validate_manifest_fec_cross_fields(
+    directory: &[DirectoryEntry],
+    fec_table: Option<&FecTable>,
+    manifest: &OwnedManifest,
+) -> Result<(), PaktError> {
+    let Some(table) = fec_table else {
+        return Ok(());
+    };
+    let is_parity = |brick_index: u64| -> bool {
+        usize::try_from(brick_index)
+            .ok()
+            .and_then(|index| directory.get(index))
+            .is_some_and(|entry| entry.flags & BRICK_FLAG_PARITY != 0)
+    };
+    for extent in &manifest.extents {
+        if is_parity(extent.brick_index) {
+            return Err(format_err("EXTENTS must not reference a PARITY brick"));
+        }
+    }
+    for dict in &manifest.dicts {
+        if is_parity(dict.brick_index) {
+            return Err(format_err("DICTS must not reference a PARITY brick"));
+        }
+    }
+    for group in &manifest.solid_groups {
+        let first = to_usize(group.first_brick, "SOLID first_brick overflow")?;
+        let end_u64 = group
+            .first_brick
+            .checked_add(group.brick_count)
+            .ok_or_else(|| format_err("SOLID brick range overflow"))?;
+        let end = to_usize(end_u64, "SOLID brick range overflow")?;
+        let range = directory
+            .get(first..end)
+            .ok_or_else(|| format_err("SOLID brick range out of directory"))?;
+        if range
+            .iter()
+            .any(|entry| entry.flags & BRICK_FLAG_PARITY != 0)
+        {
+            return Err(format_err(
+                "SOLID brick range must not reference PARITY bricks",
+            ));
+        }
+    }
+    for stripe in &table.entries {
+        let data_end = stripe
+            .data_start_brick
+            .checked_add(u64::from(stripe.data_count))
+            .ok_or_else(|| format_err("FEC data range overflow"))?;
+        for group in &manifest.solid_groups {
+            let group_end = group
+                .first_brick
+                .checked_add(group.brick_count)
+                .ok_or_else(|| format_err("SOLID brick range overflow"))?;
+            if stripe.data_start_brick < group_end
+                && group.first_brick < data_end
+                && (stripe.data_start_brick < group.first_brick || data_end > group_end)
+            {
+                return Err(format_err(
+                    "FEC stripe data range must not partially cross a SOLID group",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn brick_opened_exact_len(
     handle_header_len: u32,
     opened: &[u8],
@@ -1669,9 +1766,98 @@ struct BrickVerifyContext<'a, S: BrickSource + ?Sized> {
     source: &'a S,
     sb: &'a Superblock,
     dek: &'a [u8; 32],
+    directory: &'a [DirectoryEntry],
     dicts: &'a [(u8, Vec<u8>)],
     dict_table_bytes: u64,
     manifest_end: u64,
+}
+
+/// Compute a PARITY brick's Merkle leaf while streaming its raw payload in
+/// 64 KiB chunks. PARITY payloads are never AEAD-opened and do not consume
+/// `max_decoder_mem_kib` whole-brick budget.
+fn read_parity_brick_leaf<S: BrickSource + ?Sized>(
+    source: &S,
+    sb: &Superblock,
+    index: u64,
+) -> Result<[u8; 32], PaktError> {
+    if sb.flags & SB_FLAG_FEC == 0 {
+        return Err(err(
+            ErrorCode::BrickHeader,
+            "PARITY brick is not allowed when FEC is absent",
+        ));
+    }
+    let handle = read_brick_header(source, sb, index)?;
+    if handle.header.flags & BRICK_FLAG_PARITY == 0 {
+        return Err(err(
+            ErrorCode::BrickHeader,
+            "PARITY brick header is missing the PARITY flag",
+        ));
+    }
+    let mut leaf = LeafHasher::new(&handle.header)?;
+    let mut offset = handle
+        .entry
+        .brick_offset
+        .checked_add(BRICK_HEADER_LEN as u64)
+        .ok_or_else(|| format_err("PARITY brick payload offset overflow"))?;
+    let mut remaining = u64::from(handle.entry.stored_len);
+    let mut buf = [0u8; FEC_STREAM_CHUNK];
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(FEC_STREAM_CHUNK as u64))
+            .map_err(|_| format_err("PARITY chunk length overflow"))?;
+        source.read_at(offset, &mut buf[..want])?;
+        leaf.update(&buf[..want]);
+        offset = offset
+            .checked_add(want as u64)
+            .ok_or_else(|| format_err("PARITY payload offset overflow"))?;
+        remaining -= want as u64;
+    }
+    Ok(leaf.finalize())
+}
+
+fn verify_fec_parity_macs<S: BrickSource + ?Sized>(
+    source: &S,
+    directory: &[DirectoryEntry],
+    fec_table: Option<&FecTable>,
+    dek: &[u8; 32],
+) -> Result<(), PaktError> {
+    let Some(table) = fec_table else {
+        return Ok(());
+    };
+    for stripe in &table.entries {
+        let mut hasher = ParityMacHasher::new(dek, stripe.stripe_id)?;
+        for parity_pos in 0..stripe.parity_count {
+            let brick_index = stripe
+                .parity_start_brick
+                .checked_add(u64::from(parity_pos))
+                .ok_or_else(|| format_err("FEC parity brick index overflow"))?;
+            let entry = directory
+                .get(to_usize(brick_index, "FEC parity brick index overflow")?)
+                .ok_or_else(|| format_err("FEC parity brick missing from directory"))?;
+            if entry.flags & BRICK_FLAG_PARITY == 0 || entry.stored_len != stripe.block_len {
+                return Err(format_err(
+                    "PARITY brick disagrees with FEC table during parity_mac check",
+                ));
+            }
+            let mut offset = entry
+                .brick_offset
+                .checked_add(BRICK_HEADER_LEN as u64)
+                .ok_or_else(|| format_err("PARITY payload offset overflow"))?;
+            let mut remaining = u64::from(stripe.block_len);
+            let mut buf = [0u8; FEC_STREAM_CHUNK];
+            while remaining > 0 {
+                let want = usize::try_from(remaining.min(FEC_STREAM_CHUNK as u64))
+                    .map_err(|_| format_err("PARITY chunk length overflow"))?;
+                source.read_at(offset, &mut buf[..want])?;
+                hasher.update(&buf[..want]);
+                offset = offset
+                    .checked_add(want as u64)
+                    .ok_or_else(|| format_err("PARITY payload offset overflow"))?;
+                remaining -= want as u64;
+            }
+        }
+        hasher.verify(&stripe.parity_mac)?;
+    }
+    Ok(())
 }
 
 fn decode_brick_verified<S: BrickSource + ?Sized>(
@@ -1685,6 +1871,23 @@ fn decode_brick_verified<S: BrickSource + ?Sized>(
     let sb = context.sb;
     let dek = context.dek;
     let dicts = context.dicts;
+    let is_parity = context
+        .directory
+        .get(to_usize(index, "brick index overflow")?)
+        .is_some_and(|entry| entry.flags & BRICK_FLAG_PARITY != 0);
+    if is_parity {
+        observe(VerifyPhase::Read);
+        let leaf = read_parity_brick_leaf(source, sb, index)?;
+        observe(VerifyPhase::Other);
+        return Ok(BrickJobOutput {
+            leaf,
+            shape: BrickShape {
+                logical_len: 0,
+                frames: Vec::new(),
+            },
+            logical: Vec::new(),
+        });
+    }
     observe(VerifyPhase::Read);
     let (handle, payload) = read_brick_budgeted(source, sb, index, context.dict_table_bytes)?;
     let leaf = leaf_hash(&handle.header, &payload)?;
@@ -1749,9 +1952,12 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
     let unlocked = unlock_source(source, file_len, secret)?;
     let signature_fingerprint = unlocked.signature_fingerprint;
     let sb = unlocked.sb;
+    let directory = unlocked.directory;
+    let fec_table = unlocked.fec_table;
     let dek = unlocked.dek;
     let manifest_raw = read_manifest_bytes(source, &sb, &dek)?;
     let manifest = parse_owned_manifest(&manifest_raw, &sb)?;
+    validate_manifest_fec_cross_fields(&directory, fec_table.as_ref(), &manifest)?;
     let dicts = load_dictionary_table(source, &sb, &dek, &manifest.dicts)?;
     let dict_table_bytes = dicts.iter().try_fold(0u64, |acc, (_, bytes)| {
         acc.checked_add(u64::try_from(bytes.len()).map_err(|_| format_err("dict table overflow"))?)
@@ -1805,6 +2011,7 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
         source,
         sb: &sb,
         dek: &dek,
+        directory: &directory,
         dicts: &dicts,
         dict_table_bytes,
         manifest_end,
@@ -1829,6 +2036,7 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
         )?;
     }
     let (shapes, leaves, mut hash_mismatch) = scan.finish();
+    verify_fec_parity_macs(source, &directory, fec_table.as_ref(), &dek)?;
     let root = merkle_root(&leaves)?;
     if root != sb.merkle_root {
         return Err(err(ErrorCode::Merkle, "Merkle root mismatch"));
@@ -2024,6 +2232,11 @@ impl<S: BrickSource> ArchiveReader<S> {
         let unlocked = unlock_source(&source, file_len, secret)?;
         let manifest_raw = read_manifest_bytes(&source, &unlocked.sb, &unlocked.dek)?;
         let manifest = parse_owned_manifest(&manifest_raw, &unlocked.sb)?;
+        validate_manifest_fec_cross_fields(
+            &unlocked.directory,
+            unlocked.fec_table.as_ref(),
+            &manifest,
+        )?;
         let dicts = load_dictionary_table(&source, &unlocked.sb, &unlocked.dek, &manifest.dicts)?;
         Ok(Self {
             source,
@@ -2320,6 +2533,46 @@ mod tests {
                 dek: &DEK,
                 secret,
                 signing_key: None,
+            },
+        )
+        .unwrap();
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.kind == 1 {
+                archive.begin_file(idx).unwrap();
+                if let Some(payload) = payloads.get(idx) {
+                    archive.push_file_chunk(payload).unwrap();
+                }
+                archive.end_file().unwrap();
+            }
+        }
+        let (bytes, _) = archive.finish().unwrap();
+        bytes
+    }
+
+    fn stream_build_fec(
+        entries: &[M1StreamEntry],
+        payloads: &[&[u8]],
+        options: &M1PackOptions,
+        fec: FecParams,
+    ) -> Vec<u8> {
+        let mut archive = M1StreamingArchive::new_with_plan(
+            Vec::new(),
+            entries,
+            options,
+            M1StreamMeta {
+                created_ns: TS,
+                uuid: UUID,
+                salt: SALT,
+                dek: &DEK,
+                secret: Secret::Plaintext,
+                signing_key: None,
+            },
+            M1ArchivePlan {
+                dictionary: Some(vec![0x41; 32]),
+                solid_members: (0..entries.len())
+                    .filter(|&idx| entries[idx].kind == 1)
+                    .collect(),
+                fec: Some(fec),
             },
         )
         .unwrap();
@@ -2972,6 +3225,283 @@ mod tests {
         assert_eq!(directory[1].flags, 0);
         assert_eq!(directory[5].flags, BRICK_FLAG_PARITY);
         assert_eq!(directory[6].flags, 0);
+    }
+
+    fn rewrite_plain_superblock(bytes: &mut [u8], mut sb: Superblock) {
+        let first = sb.to_bytes().expect("encode superblock");
+        sb.sb_mac = pakt_crypto::hash::sb_mac(&[0u8; 32], &first[..240]).unwrap();
+        let encoded = sb.to_bytes().expect("encode signed superblock");
+        let n = bytes.len();
+        bytes[n - 1024..n - 512].copy_from_slice(&encoded);
+        bytes[n - 512..n].copy_from_slice(&encoded);
+    }
+
+    fn decode_fec_parts(bytes: &[u8]) -> (Superblock, Vec<DirectoryEntry>, FecTable) {
+        let n = bytes.len();
+        let sb = Superblock::from_bytes(&bytes[n - 1024..n - 512]).unwrap();
+        let mut directory = Vec::new();
+        for i in 0..sb.total_bricks as usize {
+            let off = sb.brick_dir_offset as usize + i * 16;
+            directory.push(DirectoryEntry::decode(&bytes[off..off + 16]).unwrap());
+        }
+        let table_start = sb.fec_table_offset as usize;
+        let table_end = table_start + sb.fec_table_len as usize;
+        let table = FecTable::decode(&bytes[table_start..table_end]).unwrap();
+        (sb, directory, table)
+    }
+
+    #[test]
+    fn fec_verify_tiny_archive_positive_threads_and_tamper() {
+        let payloads: Vec<Vec<u8>> = (0..4).map(|i| vec![b'A' + i as u8; 50]).collect();
+        let entries: Vec<M1StreamEntry> = (0..4)
+            .map(|i| M1StreamEntry {
+                path: format!("f{i:02}.bin"),
+                kind: 1,
+                size: 50,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            })
+            .collect();
+        let options = M1PackOptions {
+            codec: M1Codec::PaktLz,
+            max_frame_raw: 60,
+            ..M1PackOptions::default()
+        };
+        let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let bytes = stream_build_fec(&entries, &refs, &options, FecParams::new(4, 1).unwrap());
+        let (sb, directory, table) = decode_fec_parts(&bytes);
+        assert_ne!(sb.flags & SB_FLAG_FEC, 0);
+        assert_eq!(table.entries.len(), 1);
+        assert_eq!(
+            directory[sb.manifest_brick as usize].flags & BRICK_FLAG_PARITY,
+            0
+        );
+
+        let source = MemorySource::new(&bytes);
+        let len = bytes.len() as u64;
+        let seq = verify_archive_source_full(&source, len, Secret::Plaintext, None).unwrap();
+        for threads in [2usize, 4] {
+            let parallel = verify_archive_source_with_options(
+                &source,
+                len,
+                Secret::Plaintext,
+                Some(seq.merkle_root),
+                ReadOptions::new(threads, 98_304),
+            )
+            .unwrap();
+            assert_summary_eq(&seq, &parallel);
+        }
+        let reader =
+            ArchiveReader::open(MemorySource::new(&bytes), len, Secret::Plaintext).unwrap();
+        for (idx, payload) in payloads.iter().enumerate() {
+            let mut out = Vec::new();
+            reader.stream_file(idx, &mut out).unwrap();
+            assert_eq!(&out, payload);
+        }
+        let legacy = crate::archive::verify_and_open(&bytes, Secret::Plaintext, None).unwrap();
+        assert_eq!(legacy.entries.len(), 4);
+        for (idx, payload) in payloads.iter().enumerate() {
+            assert_eq!(&legacy.entries[idx].data, payload);
+        }
+
+        let parity_idx = directory
+            .iter()
+            .position(|entry| entry.flags & BRICK_FLAG_PARITY != 0)
+            .unwrap();
+        let parity_entry = directory[parity_idx];
+        let parity_payload = parity_entry.brick_offset as usize + 16;
+        let parity_tamper = {
+            let mut bad = bytes.clone();
+            bad[parity_payload + parity_entry.stored_len as usize - 1] ^= 0x80;
+            bad
+        };
+        let bad_source = MemorySource::new(&parity_tamper);
+        let bad_len = parity_tamper.len() as u64;
+        assert_eq!(
+            verify_archive_source_full(&bad_source, bad_len, Secret::Plaintext, None)
+                .unwrap_err()
+                .code,
+            ErrorCode::BrickAuth
+        );
+        assert_eq!(
+            verify_archive_source_with_options(
+                &bad_source,
+                bad_len,
+                Secret::Plaintext,
+                None,
+                ReadOptions::new(2, 98_304),
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::BrickAuth
+        );
+
+        let header_tamper = {
+            let mut bad = bytes.clone();
+            bad[parity_entry.brick_offset as usize + 8] ^= 0x01;
+            bad
+        };
+        assert_eq!(
+            verify_archive_source_full(
+                &MemorySource::new(&header_tamper),
+                len,
+                Secret::Plaintext,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::BrickHeader
+        );
+
+        let table_tamper = {
+            let mut bad = bytes.clone();
+            let table_start = sb.fec_table_offset as usize;
+            bad[table_start] ^= 0x01;
+            bad
+        };
+        assert_eq!(
+            verify_archive_source_full(
+                &MemorySource::new(&table_tamper),
+                len,
+                Secret::Plaintext,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::HashMismatch
+        );
+    }
+
+    #[test]
+    fn fec_verify_rejects_table_canon_and_manifest_cross_field_refs() {
+        let payloads: Vec<Vec<u8>> = (0..8).map(|i| vec![b'a' + i as u8; 50]).collect();
+        let entries: Vec<M1StreamEntry> = (0..8)
+            .map(|i| M1StreamEntry {
+                path: format!("f{i:02}.bin"),
+                kind: 1,
+                size: 50,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            })
+            .collect();
+        let options = M1PackOptions {
+            codec: M1Codec::PaktLz,
+            max_frame_raw: 60,
+            ..M1PackOptions::default()
+        };
+        let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let bytes = stream_build_fec(&entries, &refs, &options, FecParams::new(4, 1).unwrap());
+        let (sb, directory, table) = decode_fec_parts(&bytes);
+        assert_eq!(table.entries.len(), 2, "8 data bricks -> 2 stripes");
+
+        // Duplicate stripe_id in the second entry -> E_CANON after recomputing
+        // the FEC table hash and sb_mac so the table decoder is reached.
+        let mut canon = bytes.clone();
+        let table_start = sb.fec_table_offset as usize;
+        let second_entry = table_start + 4 + 64;
+        canon[second_entry..second_entry + 4].copy_from_slice(&0u32.to_le_bytes());
+        let mut canon_sb = sb;
+        let table_len = sb.fec_table_len as usize;
+        canon_sb.fec_table_hash = blake3_hash(&canon[table_start..table_start + table_len]);
+        rewrite_plain_superblock(&mut canon, canon_sb);
+        assert_eq!(
+            verify_archive_source_full(
+                &MemorySource::new(&canon),
+                canon.len() as u64,
+                Secret::Plaintext,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::Canon
+        );
+
+        // block_len mismatch (valid value 4096 < data stored_len) -> E_FORMAT.
+        let mut len_bad = bytes.clone();
+        len_bad[table_start + 4 + 24..table_start + 4 + 28].copy_from_slice(&4096u32.to_le_bytes());
+        let mut len_sb = sb;
+        len_sb.fec_table_hash = blake3_hash(&len_bad[table_start..table_start + table_len]);
+        rewrite_plain_superblock(&mut len_bad, len_sb);
+        assert_eq!(
+            verify_archive_source_full(
+                &MemorySource::new(&len_bad),
+                len_bad.len() as u64,
+                Secret::Plaintext,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::Format
+        );
+
+        let base_manifest = OwnedManifest {
+            name_policy: 0,
+            files: Vec::new(),
+            extents: Vec::new(),
+            extents_by_file: Vec::new(),
+            solid_groups: Vec::new(),
+            dicts: Vec::new(),
+        };
+        let parity_brick = directory
+            .iter()
+            .position(|entry| entry.flags & BRICK_FLAG_PARITY != 0)
+            .unwrap() as u64;
+        let mut extents_bad = base_manifest.clone();
+        extents_bad.extents.push(Extent {
+            entry_index: 0,
+            brick_index: parity_brick,
+            raw_offset: 0,
+            length: 1,
+        });
+        assert_eq!(
+            validate_manifest_fec_cross_fields(&directory, Some(&table), &extents_bad)
+                .unwrap_err()
+                .code,
+            ErrorCode::Format
+        );
+        let mut dicts_bad = base_manifest.clone();
+        dicts_bad.dicts.push(DictEntry {
+            codec_id: 0x01,
+            brick_index: parity_brick,
+        });
+        assert_eq!(
+            validate_manifest_fec_cross_fields(&directory, Some(&table), &dicts_bad)
+                .unwrap_err()
+                .code,
+            ErrorCode::Format
+        );
+        let mut solid_parity = base_manifest.clone();
+        solid_parity.solid_groups.push(SolidGroup {
+            members: vec![0],
+            first_brick: parity_brick,
+            brick_count: 1,
+        });
+        assert_eq!(
+            validate_manifest_fec_cross_fields(&directory, Some(&table), &solid_parity)
+                .unwrap_err()
+                .code,
+            ErrorCode::Format
+        );
+        let mut solid_cross = base_manifest.clone();
+        solid_cross.solid_groups.push(SolidGroup {
+            members: vec![0],
+            first_brick: 1,
+            brick_count: 1,
+        });
+        assert_eq!(
+            validate_manifest_fec_cross_fields(&directory, Some(&table), &solid_cross)
+                .unwrap_err()
+                .code,
+            ErrorCode::Format
+        );
+        let mut solid_ok = base_manifest;
+        solid_ok.solid_groups.push(SolidGroup {
+            members: vec![0],
+            first_brick: 1,
+            brick_count: 4,
+        });
+        validate_manifest_fec_cross_fields(&directory, Some(&table), &solid_ok)
+            .expect("stripe fully contained in one SOLID group");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # Pakt — M3 勘误与实施约定 v0.3
 
 日期：2026-12-23
-状态：草案（M3-S0 建立；M3-S1 已按 E-M3-03 冻结并完成实现/验证/推送；**M3-S2a 已按 E-M3-04 冻结 FEC/repair 字节、CLI、预算与错误映射**；E-M3-05 的字节/CLI/错误映射待 M3-S3 实现前冻结；不修改任何既有冻结字节）
+状态：草案（M3-S0 建立；M3-S1 已按 E-M3-03 冻结并完成实现/验证/推送；**M3-S2a 已按 E-M3-04 冻结 FEC/repair 字节、CLI、预算与错误映射**，S2b/S2c/S2d 已实现并本地完成；E-M3-05 的字节/CLI/错误映射待 M3-S3 实现前冻结；不修改任何既有冻结字节）
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M3范围冻结-v1.md`、`docs/M2签核记录-v1.md`、`docs/Pakt-M2-勘误-v0.2.md`、`docs/M3交接清单-v1.md`
 
 规则：本文件只记录 M3 首批（签名、FEC/repair、rekey）的口径、字节冻结草案与实测结论；不修改 `docs/spec-pakt-1.md`、`vectors/v0..v6` 或 22 个冻结错误码。每个子步必须先冻结对应 E-M3 条目，再实现并生成新 `vector_set`。
@@ -95,7 +95,7 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
   - 对已有签名归档（重新签名/换钥）：保留 `ARCHIVE[0, old signature_offset)`，丢弃旧签名块与旧超块对，写新签名块与新超块对；新长度 = 旧长度（`signature_offset` 不变）。
   - 超块仅修改：`flags |= bit0`、`signature_offset = prefix_end`（槽区末尾）、`signature_len = 5405`，并重算 `sb_crc32c`、`sb_mac`；其余字段（`generation`、`prev_superblock`、`merkle_root`、`total_bricks`、`manifest_*`、`pad_unit`、`brick_dir_offset`、`key_slots_offset`、`key_slot_count`、`max_*`、`fec_table_*`、`brick_dir_hash`、`fec_table_hash`、`key_slots_hash`）原样保留。不改写砖/目录/槽区/历史世代。
   - 签名确定性：同一归档 + 同一 `PAKSIGN1` 重复执行 `sign` 输出逐字节相同；Ed25519/ML-DSA-65 均为确定性签名，故重复运行可逐字节回归。
-  - 适用范围：S1 支持 generation ≥ 1 的无 FEC 归档（含已有签名归档重签）；带 FEC 归档（`flags.bit1=1`）在 M3-S2 完成前仍按 `E_SUITE_UNSUPPORTED` 拒绝，S2 再冻结签名+FEC 交互；rekey 与签名交互留 S3（E-M3-05）。
+  - 适用范围：S1 支持 generation ≥ 1 的无 FEC 归档（含已有签名归档重签）；带 FEC 归档（`flags.bit1=1`）在 M3-S2 完成前仍按 `E_SUITE_UNSUPPORTED` 拒绝，S2 再冻结签名+FEC 交互；rekey 与签名交互留 S3（E-M3-05）。（M3-S2d 已实现读取/验签/重签对 FEC 归档的支持，历史 `E_SUITE_UNSUPPORTED` 占位已移除，见 E-M3-04.6。）
 - `pakt verify ARCHIVE ... [--trust HEX]`
   - 必须验签（签名块存在时）；无 `--trust` 输出自洽结果但 `signature_trusted: false`；`--trust HEX` 与归档 `key_fingerprint` 逐字节相等才输出 `signature_trusted: true`，否则 `E_SIGNATURE`。对无签名归档提供 `--trust` 亦返回 `E_SIGNATURE`（不得把无签名归档当作受信签名归档）。
   - 有签名归档在 `used_mirror:` 之后新增两行：`key_fingerprint: <64 lowercase hex>`、`signature_trusted: true|false`；无签名归档输出保持既有格式不变。
@@ -138,7 +138,7 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
 
 ### E-M3-04 FEC 表、RS(2^8) 条带与原地 repair（M3-S2 冻结）
 
-状态：**2026-12-23 M3-S2a 冻结**。实现按 M3-S2b–S2f 分步落地；未冻结前不写 FEC 实现、不生成 `vectors/v8`；不改变任何既有冻结字节、`vectors/v0..v7` 与 22 个错误码。S2b/S2c 已完成（2026-12-23 本地，未推送）。
+状态：**2026-12-23 M3-S2a 冻结**。实现按 M3-S2b–S2f 分步落地；未冻结前不写 FEC 实现、不生成 `vectors/v8`；不改变任何既有冻结字节、`vectors/v0..v7` 与 22 个错误码。S2b/S2c/S2d 已完成（2026-12-23 本地，未推送）。
 
 #### E-M3-04.1 数学、FEC 表字节布局与规范冲突处置
 
@@ -190,7 +190,7 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
 
 #### E-M3-04.4 校验顺序、预算与错误映射（全部沿用既有 22 码）
 
-- **校验顺序**：尾部超块选择 → 基础字段/布局 `validate_offsets`（含新 `fec_table_len` 规则）→ 世代链 → 解锁 KeySlot（错误秘密 `E_UNLOCK_FAILED`）→ 签名（如有；结构 `E_FORMAT`、验签 `E_SIGNATURE`）→ `sb_mac`（`E_SB_MAC`）→ `brick_dir_hash` → `fec_table_hash`（无 FEC 时非零 hash 仍按现有 `E_HASH_MISMATCH`）→ `key_slots_hash` → 静态目录（PARITY 规则）→ FEC 表解析/跨字段（含尚未解密的目录/表区间检查）→ 清单解码与 META 复核 → 扩展表引用检查（EXTENTS/SOLID/DICTS 不得引用 PARITY 砖；FEC 条带数据区间不得部分/跨固实组）→ 逐砖读取：非 PARITY 按现有预算/AEAD/帧解码，PARITY 校验砖头与目录/表一致并流式计算 Merkle 叶 → 每条带 `parity_mac` 校验（有 DEK 的所有完整校验路径）→ Merkle 根 → `--expect-root`/`--trust`。`verify`/`list`/`extract`/`sign` 均走完整校验，故有密钥时都校验 `parity_mac`；`inspect` 保持只读超块字段不解析 FEC 表。
+- **校验顺序**：尾部超块选择 → 基础字段/布局 `validate_offsets`（含新 `fec_table_len` 规则）→ 世代链 → 解锁 KeySlot（错误秘密 `E_UNLOCK_FAILED`）→ 签名（如有；结构 `E_FORMAT`、验签 `E_SIGNATURE`）→ `sb_mac`（`E_SB_MAC`）→ `brick_dir_hash` → `fec_table_hash`（无 FEC 时非零 hash 仍按现有 `E_HASH_MISMATCH`）→ `key_slots_hash` → 静态目录（PARITY 规则）→ FEC 表解析/跨字段（含尚未解密的目录/表区间检查）→ 清单解码与 META 复核 → 扩展表引用检查（EXTENTS/SOLID/DICTS 不得引用 PARITY 砖；FEC 条带数据区间不得部分/跨固实组）→ 逐砖读取：非 PARITY 按现有预算/AEAD/帧解码，PARITY 校验砖头与目录/表一致并流式计算 Merkle 叶 → 每条带 `parity_mac` 校验（有 DEK 的所有完整校验路径）→ Merkle 根 → `--expect-root`/`--trust`。`verify`/`list`/`extract`/`sign` 均走完整校验，故有密钥时都校验 `parity_mac`；`inspect` 保持只读超块字段不解析 FEC 表。（S2d 实现边界：`extract` 未指定 `MEMBER` 时走完整校验；指定 `MEMBER` 时沿用 M1-E10 只校验静态目录/清单/目标砖，不运行全量 `verify_archive_core`，不校验全部条带 `parity_mac` 与整档 Merkle 根。）
 - **PARITY 与预算**：`max_decoder_mem_kib` 定义不变（任意单个非 PARITY 砖解码峰值工作内存上界）；PARITY 砖不加密不打开 AEAD，完整校验以 `FecStreamChunk = 65,536 B` 分块读取并更新 Merkle/`parity_mac`，该 64 KiB 缓冲不计入 `max_decoder_mem_kib`。`repair` 单线程、按列分块 `FEC_REPAIR_CHUNK_LEN = 65,536 B` 处理每条带，修复工作内存上界 = 已解析 FEC 表 `fec_table_len` 字节 + `(k+r)×65,536` 字节（`k+r≤72`，≤4,608 KiB）+ 固定小结构/64 KiB 读写缓冲；不计入 `max_decoder_mem_kib`，不新增 CLI 预算开关；分配失败经 `try_reserve` 返回 `E_LOCAL_BUDGET`。无密钥修复与有密钥修复均遵守该分块口径。
 - **错误映射表（触发条件 → 错误码；S2b–S2f 逐条断言测试名）**：
 
@@ -244,7 +244,14 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
   - `crates/pakt-cli/src/cmd/pack.rs` / `cli.rs`：新增 `--fec`（bare 默认 `16,2`）与 `--fec=K,R`，重复/语法/范围非法或无完整条带返回 `E_ARG`（失败不留输出/临时文件）；`--fec` 不消费下一个独立参数；`pakt --help`/`pakt pack --help` 同步列出两种形式；`M1ArchivePlan` 字面量（`stream.rs` 测试、`vectors_v3.rs`、`examples/content_hash_probe.rs`）补 `fec: None`。
   - 测试与验证：新增 `crates/pakt-cli/tests/fec_pack.rs` 4 项（帮助列出两种形式；非法选项/重复/无完整条带/不消费下一参数均 `E_ARG` exit 2 且无输出；4×4 MiB 零文件 `--fec=4,2` 独立解析超块偏移/目录/FEC 表/槽区 hash/全部砖头/Merkle/`encode_parity`/`parity_mac` 并通过 `--sign-key` 与口令组合；5 文件尾砖不覆盖与 `--dict auto --fec` 段边界/bare 默认 16,2）；新增 `fec_writer` 单测 2 项（增量奇偶与一次性对齐、分段重置/尾段丢弃）与 `stream` 固实组段边界单测 1 项。Windows workspace **279 tests**（272→279，全部通过），`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、`cargo build --release --workspace --locked --offline`、`python tools\verify_vectors_v7.py`（v0–v7 冻结回归）、`git diff --check` 通过；未改 `docs/spec-pakt-1.md`、`vectors/v0..v7`、22 错误码、依赖或默认打包字节；未生成 `vectors/v8`；未重跑 WSL/云主机/CI，未推送。
   - 边界：本步仅写出；读取/校验路径仍识别 `flags.bit1` 即返回 `E_SUITE_UNSUPPORTED`（exit 7），`verify/list/extract/sign` 的 FEC 正/负向支持留 S2d；新测试中的 `parse_fec_archive` 是独立测试解析辅助，不进入库 API。S2c 计划的“带 `--fec` 归档可通过自身解析/校验”以该独立结构解析与 `encode_parity`/`parity_mac` 重算证据闭合，不改变 `pakt verify` 当前拒绝行为。
-- **M3-S2d–S2f**：待实现并回填。
+- **2026-12-23 M3-S2d（FEC 读取/校验路径，已完成；本地提交，未推送）**：
+  - `crates/pakt-crypto/src/merkle.rs`：新增公开流式 `LeafHasher`（`new(&BrickHeader)`/`update(&[u8])`/`finalize() -> [u8;32]`），`leaf_hash` 改为委托它并新增单测 `leaf_hasher_streaming_matches_one_shot`。
+  - `crates/pakt-cli/src/layout.rs`：`validate_static_directory` 移除对 `SB_FLAG_FEC` 的直接 `E_SUITE_UNSUPPORTED` 拒绝，新增未知 superblock flags 的 `E_FORMAT` 检查；仅无 FEC 时拒绝 PARITY 目录条目（`E_BRICK_HEADER`），有 FEC 时允许 PARITY 条目；更新静态目录单测覆盖该规则。
+  - `crates/pakt-cli/src/stream.rs`：`UnlockedArchive` 增 `fec_table: Option<FecTable>`；`unlock_source` 校验目录后紧接 FEC 表/槽区邻接关系，有 FEC 时读取 `fec_table_len` 字节校验 `fec_table_hash`（不符 `E_HASH_MISMATCH`），无 FEC 时要求 `fec_table_hash == 0³²`，随后校验 `key_slots_hash`、静态目录、`FecTable::decode` 与 `validate_directory_layout`；新增 `validate_manifest_fec_cross_fields`（EXTENTS/DICTS 不得引用 PARITY；SOLID 组不得覆盖 PARITY；FEC 条带数据区间不得部分/跨固实组）并在清单解码后调用。完整校验中 PARITY 砖不走 AEAD/整砖预算，以 `FEC_STREAM_CHUNK = 65_536 B` 分块校验砖头与目录/表一致并计算叶哈希；`verify_fec_parity_macs` 按 FEC 表顺序逐条带流式计算 `ParityMacHasher` 并校验 `parity_mac`（不符 `E_BRICK_AUTH`），在 `scan.finish()` 后、Merkle 根/`--expect-root` 前执行；顺序与 `--threads` 路径共用同一校验逻辑。新增 `stream::tests` 的 FEC 夹具辅助与 2 项单测（正向多线程/篡改错误码；表 `E_CANON`/`block_len` `E_FORMAT`/清单跨字段负向）。
+  - `crates/pakt-cli/src/archive.rs`：legacy `verify_and_open_source` 检测到 `SB_FLAG_FEC` 时委托 `verify_and_open_dict_source`（流式完整校验 + `ArchiveReader`），无 FEC 路径保持字节/行为不变。
+  - 测试：新增 `crates/pakt-cli/tests/fec_verify.rs` 2 项（`verify`/`list`/全量 `extract`/成员 `extract`/`sign` 重签/`--trust`/口令正确与错误/`--threads` 1/2/4 正向；PARITY payload、PARITY 砖头、FEC 表 hash、数据 payload 篡改的 `E_BRICK_AUTH`/`E_BRICK_HEADER`/`E_HASH_MISMATCH` 映射及无输出/无临时文件）；更新 `crates/pakt-cli/tests/fec_pack.rs`（FEC `verify` 正向、签名/口令组合、尾砖与 `--dict auto` 校验正向）与 `crates/pakt-cli/tests/signature.rs`（历史 FEC 占位改断言 `E_FORMAT` exit 1）。Windows workspace **284 tests**（279→284，新增 5）全部通过；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、`cargo build --release --workspace --locked --offline`、`python tools\verify_vectors_v7.py`（v0–v7 回归）、`git diff --check` 通过；未改 `docs/spec-pakt-1.md`、`vectors/v0..v7`、22 错误码、依赖或默认打包字节；未生成 `vectors/v8`；未重跑 WSL/云主机/CI，未推送。
+  - 边界：PARITY payload 在完整校验中分两遍 64 KiB 流式读取（先算 Merkle 叶、再算 `parity_mac`）以保持并行管线与内存上界；`extract` 指定 `MEMBER` 沿用 M1-E10 局部校验，不覆盖全部 `parity_mac`；`inspect` 不解析 FEC 表；`vectors/v8`、`repair`、独立 Python/fuzz 留 S2f/S2e。
+- **M3-S2e–S2f**：待实现并回填。
 ### E-M3-05 rekey、追加世代与 `--shred-old-slot`（待 M3-S3 冻结精确字节/CLI）
 
 M3-S0 已确认的边界（设计参考规格 v0.7 §4.1/§4.4/§4.10/§5.1）：

@@ -17,18 +17,40 @@ fn format_err(msg: &'static str) -> PaktError {
     PaktError::new(ErrorCode::Format, msg)
 }
 
+/// Incremental leaf hasher for 64 KiB streaming of large PARITY payloads.
+/// Produces exactly `leaf_hash(header, payload)` when fed the payload bytes in
+/// order.
+pub struct LeafHasher {
+    hasher: blake3::Hasher,
+}
+
+impl LeafHasher {
+    pub fn new(header: &BrickHeader) -> Result<Self, PaktError> {
+        let mut hdr = [0u8; BRICK_HEADER_LEN];
+        let written = header.encode(&mut hdr)?;
+        if written != BRICK_HEADER_LEN {
+            return Err(format_err("brick header length mismatch"));
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&[LEAF_PREFIX]);
+        hasher.update(&hdr);
+        Ok(Self { hasher })
+    }
+
+    pub fn update(&mut self, payload: &[u8]) {
+        self.hasher.update(payload);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        *self.hasher.finalize().as_bytes()
+    }
+}
+
 /// `leaf_i = BLAKE3(0x00 || BrickHeader_i || payload_i)`.
 pub fn leaf_hash(header: &BrickHeader, payload: &[u8]) -> Result<[u8; 32], PaktError> {
-    let mut hdr = [0u8; BRICK_HEADER_LEN];
-    let written = header.encode(&mut hdr)?;
-    if written != BRICK_HEADER_LEN {
-        return Err(format_err("brick header length mismatch"));
-    }
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&[LEAF_PREFIX]);
-    hasher.update(&hdr);
+    let mut hasher = LeafHasher::new(header)?;
     hasher.update(payload);
-    Ok(*hasher.finalize().as_bytes())
+    Ok(hasher.finalize())
 }
 
 /// `node = BLAKE3(0x01 || left || right)`.
@@ -99,6 +121,23 @@ mod tests {
             leaf_hash(&header, b"abc").unwrap(),
             h("9d6e8c3c5b53730d5107bdd44ba41cb47d2da02ac9001f0c77e0695abfe676ee")
         );
+    }
+
+    #[test]
+    fn leaf_hasher_streaming_matches_one_shot() {
+        let header = BrickHeader {
+            brick_index: 7,
+            stored_len: 4112,
+            flags: 1,
+            reserved: 0,
+        };
+        let payload: Vec<u8> = (0..4112).map(|i| (i * 31) as u8).collect();
+        let one_shot = leaf_hash(&header, &payload).unwrap();
+        let mut streaming = LeafHasher::new(&header).unwrap();
+        for chunk in payload.chunks(777) {
+            streaming.update(chunk);
+        }
+        assert_eq!(streaming.finalize(), one_shot);
     }
 
     #[test]
