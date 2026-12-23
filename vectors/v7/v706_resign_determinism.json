@@ -1,0 +1,14 @@
+{
+  "vector_set": "v7",
+  "id": "V7.06",
+  "description": "Deterministic re-sign check: sealing the V7.00 superblock again with the same key reproduces the exact superblock and SignatureBlock bytes",
+  "source": "V7.00",
+  "source_archive_sha256": "ba0898551648e4021a6c317a7ca57b0c296368e333c78f06f7468928936c837a",
+  "resigned_archive_sha256": "ba0898551648e4021a6c317a7ca57b0c296368e333c78f06f7468928936c837a",
+  "byte_identical": true,
+  "ed25519_seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "ml_dsa_65_seed_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+  "key_fingerprint_hex": "6ac4905da04206a0cd5fd240f00aa6e5a605829d89f13f7e95a8b445e33f6605",
+  "superblock_sha256": "537db4dbbf7b239f297ebfd541258e3027954078a15a94e5b79ec93940aa2844",
+  "signature_block_sha256": "9fd0697947c94a583a1176ca03085dd3528b3a981031e364c68662dcacc4aaaa"
+}

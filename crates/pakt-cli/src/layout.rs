@@ -229,10 +229,10 @@ pub fn validate_static_directory(
     file_len: u64,
     dir_bytes: &[u8],
 ) -> Result<Vec<DirectoryEntry>, PaktError> {
-    if sb.flags & (SB_FLAG_SIGNED | SB_FLAG_FEC) != 0 {
+    if sb.flags & SB_FLAG_FEC != 0 {
         return Err(err(
             ErrorCode::SuiteUnsupported,
-            "signed/FEC archives are not supported in M1",
+            "FEC archives are not supported before M3-S2",
         ));
     }
     if file_len < SUPERBLOCK_TAIL_LEN as u64 {
@@ -253,8 +253,15 @@ pub fn validate_static_directory(
         .checked_add(dir_len)
         .ok_or_else(|| format_err("directory end overflow"))?;
     let superblock_offset = file_len - SUPERBLOCK_TAIL_LEN as u64;
-    if dir_end > sb.key_slots_offset
-        || sb.key_slots_offset > superblock_offset
+    let signed = sb.flags & SB_FLAG_SIGNED != 0;
+    let region_end = if signed {
+        sb.signature_offset
+    } else {
+        superblock_offset
+    };
+    if sb.key_slots_offset > region_end
+        || region_end > superblock_offset
+        || dir_end > sb.key_slots_offset
         || sb.brick_dir_offset > sb.key_slots_offset
     {
         return Err(format_err(

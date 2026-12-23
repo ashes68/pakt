@@ -55,3 +55,7 @@ path = "src/bin/fuzz_filters.rs"
 [[bin]]
 name = "fuzz-dict-solid"
 path = "src/bin/fuzz_dict_solid.rs"
+
+[[bin]]
+name = "fuzz-signature-block"
+path = "src/bin/fuzz_signature_block.rs"

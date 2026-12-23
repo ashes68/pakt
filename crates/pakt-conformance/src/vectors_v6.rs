@@ -113,6 +113,7 @@ fn build_archive(
             salt: V6_SALT,
             dek: &V6_DEK,
             secret: Secret::Plaintext,
+            signing_key: None,
         },
         M1ArchivePlan::default(),
     )?;

@@ -21,6 +21,7 @@ pub mod frame;
 pub mod keyslot;
 pub mod manifest;
 pub mod name_policy;
+pub mod signature;
 pub mod superblock;
 pub mod varint;
 

@@ -1256,19 +1256,25 @@ pub fn verify_and_open_source<S: BrickSource + ?Sized>(
         &tail[..SUPERBLOCK_LEN]
     };
 
-    if sb.flags & (SB_FLAG_SIGNED | SB_FLAG_FEC) != 0 {
+    if sb.flags & SB_FLAG_FEC != 0 {
         return Err(err(
             ErrorCode::SuiteUnsupported,
-            "signed/FEC archives are not supported by the M1 CLI",
+            "FEC archives are not supported before M3-S2",
         ));
     }
     validate_generation_chain(source, &sb)?;
 
     let superblock_offset = file_len - SUPERBLOCK_TAIL_LEN as u64;
-    if sb.key_slots_offset > superblock_offset {
+    let signed = sb.flags & SB_FLAG_SIGNED != 0;
+    let region_end = if signed {
+        sb.signature_offset
+    } else {
+        superblock_offset
+    };
+    if sb.key_slots_offset > region_end || region_end > superblock_offset {
         return Err(format_err("key slots offset points past superblock"));
     }
-    let slot_region_len_u64 = superblock_offset - sb.key_slots_offset;
+    let slot_region_len_u64 = region_end - sb.key_slots_offset;
     sb.validate_offsets(file_len, slot_region_len_u64)?;
     let slot_region_len = to_usize(slot_region_len_u64, "key slot region overflow")?;
     let mut slot_region = vec![0u8; slot_region_len];
@@ -1278,6 +1284,8 @@ pub fn verify_and_open_source<S: BrickSource + ?Sized>(
     }
     let (dek, plain_only) = unlock_slots(&slot_region, sb.key_slot_count, &secret)?;
 
+    let _signature_fingerprint =
+        crate::signature::verify_signed_superblock(source, &sb, sb_bytes, superblock_offset)?;
     let computed_mac = sb_mac(&dek, &sb_bytes[..240])?;
     if computed_mac != sb.sb_mac {
         return Err(err(ErrorCode::SbMac, "superblock sb_mac mismatch"));

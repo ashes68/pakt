@@ -1,7 +1,7 @@
 # Pakt — M3 勘误与实施约定 v0.3
 
 日期：2026-12-23
-状态：草案（M3-S0 建立；**M3 新字节尚未最终冻结**，各子步在实现前把对应条目冻结为逐字节定义并生成向量；M3-S0 不改任何既有冻结字节）
+状态：草案（M3-S0 建立；**M3-S1 已按 E-M3-03 冻结并本地实现/验证**；E-M3-04/05 的字节/CLI/错误映射待 M3-S2/S3 实现前冻结；不修改任何既有冻结字节）
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M3范围冻结-v1.md`、`docs/M2签核记录-v1.md`、`docs/Pakt-M2-勘误-v0.2.md`、`docs/M3交接清单-v1.md`
 
 规则：本文件只记录 M3 首批（签名、FEC/repair、rekey）的口径、字节冻结草案与实测结论；不修改 `docs/spec-pakt-1.md`、`vectors/v0..v6` 或 22 个冻结错误码。每个子步必须先冻结对应 E-M3 条目，再实现并生成新 `vector_set`。
@@ -9,6 +9,8 @@
 ## 0. 变更记录
 
 - 2026-12-23 M3-S0：建立本文件；登记 M3 首批范围边界（E-M3-01..07）；SignatureBlock、FEC/repair、rekey 的精确字节/CLI/错误映射分别列为 **待 M3-S1/S2/S3 冻结**；M3-S0 不写实现代码、不改依赖/规范/向量/错误码集合。
+- 2026-12-23 M3-S1 前置：**冻结 E-M3-03**（SignatureBlock 校验、`PAKSIGN1` 签名密钥文件、`sign-keygen`/`pack --sign-key`/`sign`/`verify --trust` 语义、签名写入顺序与错误映射）；实现与 `vectors/v7` 以本节为准。E-M3-04/05 仍未冻结。
+- 2026-12-23 M3-S1 落实：按 E-M3-03 实现 SignatureBlock/`PAKSIGN1`/双签验签/CLI 接入，落盘 `vectors/v7` 与独立 Python、CLI 负向测试与 `fuzz-signature-block`（10^6），错误码覆盖表更新为 22/22；本地门禁全过（251 tests）、`cargo deny` 四类 ok、`cargo audit` 86 deps 0 漏洞；`cfg(unix)` 符号链接用例留 Linux CI；未推送。详见 E-M3-03.6。
 
 ## 1. 基线与适用范围
 
@@ -37,16 +39,100 @@
 - 性能/体积/内存声明一律原始 JSON + 5 次中位、新进程、区分共享 VM 噪声；不把库调用/CLI/热缓存/持久存储/单线程/多线程混写；无实测不宣称。G1（解码 583.480 MB/s、1.072553×7z）、KDF desktop 669.161 ms、整砖 24,576 KiB 预算与 M2 10 GiB/54.6 MB 线程证据作为回归对照，任何新默认或新特性不得静默回退。
 - 新解析面（签名块、FEC 表/条带、rekey 世代链/槽区）各补确定性 fuzz 入口，每入口 ≥10^6 无 panic；不冒充 coverage-guided/24h。新路径逐条补 `docs/错误码负向覆盖表-v2.md`，断言具体错误码而非仅“失败”。
 
-### E-M3-03 SignatureBlock 与双签名（待 M3-S1 冻结精确字节/CLI）
+### E-M3-03 SignatureBlock 与双签名（M3-S1 冻结）
 
-M3-S0 已确认的边界（设计参考规格 v0.7 §4.8/§4.10）：
+#### E-M3-03.1 SignatureBlock 字节布局与签名原语
 
-- **布局**：SignatureBlock 固定 5405 B：`u16 alg_count (=2)`、`u16 reserved (=0)`、Ed25519 条目（`alg_id=1`，`pk_len=32`，`sig_len=64`）、ML-DSA-65 条目（`alg_id=2`，`pk_len=1952`，`sig_len=3309`），固定按 `alg_id` 升序，之后 `key_fingerprint[32] = BLAKE3(pk_ed25519 ‖ pk_mldsa65)`；总长校验 `signature_len == 5405`。校验必须拒绝 `alg_count`/`reserved`/`alg_id` 顺序/长度/指纹不符/尾随字节等结构错误（精确错误码映射与 `E_FORMAT`/`E_SIGNATURE` 分界在 S1 冻结）。
-- **签名消息**：选定超块的 `superblock[0..272)`（包含 `[0,240)` 字段、CRC32C、三个结构 hash 与 `sb_mac` 240..272）；主/镜像逐字节相同时任一份等价。签名覆盖 `signature_offset`/`signature_len`/`flags.bit0` 等最终超块字段，写入签名必须先解锁算 `sb_mac`，按“改超块字段 → 重算 CRC → 重算 `sb_mac` → 双签”顺序生成，再写签名块与主/镜像超块。
-- **验证语义**：签名块存在即必须验签（`verify`/全档校验路径）；Ed25519 与 ML-DSA-65 **两者均通过**才有效；任一失败/被篡改/公钥指纹不符声明的失败返回 `E_SIGNATURE`。`verify` 默认只检查自洽并打印 `key_fingerprint`；`--trust <fingerprint>` 只决定身份是否受信，不改变完整性验签；无 `--trust` 不宣称受信身份。签名字段结构错误与验签失败的具体错误码映射、`--trust` 不匹配/缺失签名的退出码在 S1 冻结并写测试。
-- **签名密钥与写入 CLI**：规格未定义签名私钥文件格式与签名命令。S1 必须先在 E-M3-03 冻结：签名密钥文件格式（建议 `PAKTSIGN1` 魔数 + 版本/类型 + Ed25519 seed + ML-DSA-65 seed 或展开密钥，需独立 Python 可复算）、密钥生成/导出、`pakt sign`/`pack --sign` 与 `verify --trust` 参数、对已有签名归档的替换/拒绝语义、对 generation≥2/带 FEC 归档的写入顺序与输出文件策略；实现须复用成熟纯 Rust 签名库并精确 pin（候选 `ed25519-dalek`/`ml-dsa` 类，精确版本在 S1 依赖 spike 后决定），禁止自研原语。
-- **能力边界**：签名只证明当前超块来源与完整性；**不防整档回滚到旧已签版本**（需外部单调记录/`--expect-root` 类锚定，`--expect-root` 自身语义不变），也不防整段截断后攻击者用旧版替换；文档/输出不得夸大。
-- **验收关联**：`vectors/v7`（至少：合法双签归档、单签/双签篡改、指纹不符、结构负向、签名覆盖 `sb_mac` 的 T22 相关负向）；独立 Python 验签（不调用 Rust，可使用锁定 Python 依赖或独立实现 Ed25519/ML-DSA 验证）；fuzz 入口解析签名块不 panic；M3-A2。
+- **布局（固定 5405 B，逐字节）**：
+  - `[0,2)` `u16_le alg_count = 2`；`[2,4)` `u16_le reserved = 0`。
+  - 条目 1（Ed25519，`[4,106)`）：`u16_le alg_id = 1`、`u16_le pk_len = 32`、`pk_ed25519[32]`、`u16_le sig_len = 64`、`sig_ed25519[64]`。
+  - 条目 2（ML-DSA-65，`[106,5373)`）：`u16_le alg_id = 2`、`u16_le pk_len = 1952`、`pk_mldsa65[1952]`、`u16_le sig_len = 3309`、`sig_mldsa65[3309]`。
+  - `[5373,5405)` `key_fingerprint[32] = BLAKE3(pk_ed25519 ‖ pk_mldsa65)`。
+  - 解析必须严格按上述偏移与长度，任何其它 `alg_count`/`reserved`/`alg_id`/长度/尾随字节都拒绝；不存在变长扩展。
+- **签名消息**：选定超块（主/镜像逐字节相同，任一份等价）的 `superblock[0..272)`（含 `[0,240)` 全部字段、CRC32C、三个结构 hash 与 `sb_mac` 240..272）。两条签名使用同一 272 B 消息，无额外域分离前缀。
+  - Ed25519：RFC 8032 纯 Ed25519（`ed25519-dalek` `Signer::sign`，确定性，无 context）。
+  - ML-DSA-65：FIPS 204 纯 ML-DSA-65 确定性签名（`ml_dsa::SigningKey::<MlDsa65>::sign_deterministic(msg, &[])`，`rnd = 0^32`，context 为空；验证用空 context）。
+  - `key_fingerprint` 使用未加 key 的标准 BLAKE3-256。
+- **验证语义**：签名块存在即必须验签；Ed25519 与 ML-DSA-65 两者均通过才有效。验签不依赖密钥/口令。验签顺序与超块 `sb_mac` 的相对优先级见 E-M3-03.5（有签名时先验签、后验 `sb_mac`，以满足 T22：翻转有签名归档的 `sb_mac` 报 `E_SIGNATURE`）。
+- **依赖冻结（M3-S1）**：
+  - `ed25519-dalek = "=3.0.0"`（BSD-3-Clause，默认 features `fast,zeroize`，rust-version 1.85）。
+  - `ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "zeroize"] }`（Apache-2.0 OR MIT，rust-version 1.87）。
+  - 二者均加入 `pakt-crypto` 精确 pin；workspace MSRV 1.89、工具链 1.100.1 满足；必须通过 `cargo deny check` 与 `cargo audit --deny warnings`，不通过则停码回退方案而不是放宽策略。禁止自写密码原语。
+
+#### E-M3-03.2 签名密钥文件 `PAKSIGN1`（80 B）
+
+```
+offset 0   8   magic = "PAKSIGN1"（ASCII）
+offset 8   2   u16_le version = 1
+offset 10  2   u16_le kind = 1（Ed25519 seed + ML-DSA-65 seed）
+offset 12  4   reserved = 0（4 个 0 字节）
+offset 16  32  ed25519_seed[32]（Ed25519 32 B 种子）
+offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
+总长 80 B
+```
+
+- 生成：`sign-keygen` 通过 OS CSPRNG（`getrandom`）分别取 32+32 B 种子；不保存展开私钥/公钥；同一对种子可独立复算出相同两把公钥与同一指纹（Ed25519 `SigningKey::from_bytes(seed)`；ML-DSA-65 `SigningKey::from_seed(&seed)`）。
+- 解析错误映射（与 `PAKTKEY1` 相同口径）：长度不符/`kind != 1`/`reserved != 0` → `E_FORMAT`；magic 不符 → `E_MAGIC`；version != 1 → `E_VERSION`。输入私钥文件拒绝符号链接；不存在/非常规文件/IO 错误走 CLI I/O 错误（退出码 2）。
+- 私钥文件写入：绝不覆盖已有文件（`create_new`）、拒绝符号链接、Unix 权限 0600；失败清理半成品。
+- 公钥导出：S1 仅以 32 B `key_fingerprint`（64 位小写十六进制）作为信任锚导出，不额外定义完整公钥文件；完整公钥内嵌在归档 SignatureBlock 中，可与指纹互相校验。
+- 指纹文本格式：小写十六进制 64 字符（`[0-9a-f]{64}`）；CLI 输入 `--trust` 接受大小写十六进制 64 字符，按字节比较。
+
+#### E-M3-03.3 CLI 冻结
+
+- `pakt sign-keygen --secret-out FILE [--fingerprint-out FILE]`
+  - `--secret-out` 必填：写 80 B `PAKSIGN1`（Unix 0600，不覆盖、拒绝符号链接）；`--fingerprint-out` 可选：写 `hex(fingerprint) + "\n"` 共 65 B ASCII（Unix 0644，不覆盖、拒绝符号链接）；两路径必须不同。
+  - 成功时 stdout 仅打印一行 64 字符小写十六进制指纹（与 `keygen` 打印公钥一致）。
+- `pakt pack ... --sign-key FILE`
+  - 可选；与现有 `--plaintext | -p | --password-file | --recipient` 任一秘密方式组合。提供时在流式打包收尾计算最终超块（含 `flags.bit0=1`、`signature_offset=key_slots_offset+Σslot_len`、`signature_len=5405`、重算 CRC 与 `sb_mac`）后双签，写出 `[bricks][dir][slots][signature 5405 B][SB][SB mirror]`；不提供时字节与 M2 完全一致。
+  - 明文归档（`--plaintext`）DEK 为 32 个 0 字节，仍按同一 `sb_mac` 规则签名，允许 `--plaintext --sign-key`。
+  - 若 `--sign-key` 文件非法，按 E-M3-03.2 映射错误；不得写出半成品归档。
+- `pakt sign ARCHIVE -o OUT (--plaintext | -p PASS | --password-file F | --identity KEYFILE) --sign-key FILE [--threads N]`
+  - 先以提供的秘密对 `ARCHIVE` 做完整校验（含既有签名若有；不含 `--trust`，只查自洽）；校验失败按既有错误码退出，不写 `OUT`。
+  - `OUT` 必须是与 `ARCHIVE` 不同的路径（否则 `E_ARG`）；通过临时同目录文件+原子替换写出 `OUT`；失败不留下半成品。`--threads N` 语义与 `verify` 相同，仅影响输入校验阶段。
+  - 对未签名归档：保留 `ARCHIVE[0, superblock_offset)`（砖/目录/槽区/历史区），在槽区后插入新的 5405 B 签名块，再写新的主/镜像超块；新长度 = 旧长度 + 5405。
+  - 对已有签名归档（重新签名/换钥）：保留 `ARCHIVE[0, old signature_offset)`，丢弃旧签名块与旧超块对，写新签名块与新超块对；新长度 = 旧长度（`signature_offset` 不变）。
+  - 超块仅修改：`flags |= bit0`、`signature_offset = prefix_end`（槽区末尾）、`signature_len = 5405`，并重算 `sb_crc32c`、`sb_mac`；其余字段（`generation`、`prev_superblock`、`merkle_root`、`total_bricks`、`manifest_*`、`pad_unit`、`brick_dir_offset`、`key_slots_offset`、`key_slot_count`、`max_*`、`fec_table_*`、`brick_dir_hash`、`fec_table_hash`、`key_slots_hash`）原样保留。不改写砖/目录/槽区/历史世代。
+  - 签名确定性：同一归档 + 同一 `PAKSIGN1` 重复执行 `sign` 输出逐字节相同；Ed25519/ML-DSA-65 均为确定性签名，故重复运行可逐字节回归。
+  - 适用范围：S1 支持 generation ≥ 1 的无 FEC 归档（含已有签名归档重签）；带 FEC 归档（`flags.bit1=1`）在 M3-S2 完成前仍按 `E_SUITE_UNSUPPORTED` 拒绝，S2 再冻结签名+FEC 交互；rekey 与签名交互留 S3（E-M3-05）。
+- `pakt verify ARCHIVE ... [--trust HEX]`
+  - 必须验签（签名块存在时）；无 `--trust` 输出自洽结果但 `signature_trusted: false`；`--trust HEX` 与归档 `key_fingerprint` 逐字节相等才输出 `signature_trusted: true`，否则 `E_SIGNATURE`。对无签名归档提供 `--trust` 亦返回 `E_SIGNATURE`（不得把无签名归档当作受信签名归档）。
+  - 有签名归档在 `used_mirror:` 之后新增两行：`key_fingerprint: <64 lowercase hex>`、`signature_trusted: true|false`；无签名归档输出保持既有格式不变。
+  - `--trust` 不替代完整性验签，也不改变 `--expect-root` 语义；签名通过但期望根不符仍按 `E_MERKLE`。
+- `pakt list` / `pakt extract`：对带签名归档同样验证签名（只查自洽/完整性，不引入 `--trust`）；验签失败按 `E_SIGNATURE` 退出，成功时输出格式不变。`pakt inspect` 仍只做超块结构/偏移展示，不验签。
+- 能力边界（与规格 §4.8/§4.10 一致，文档与输出不得夸大）：签名只证明当前超块来源与完整性；**不防整档回滚到更早的已签版本，也不防整段截断后替换成旧版**，防回滚需外部单调记录/`--expect-root` 类锚定。
+
+#### E-M3-03.4 校验顺序与错误映射（全部沿用既有错误码）
+
+有签名归档在 `validate_offsets` 通过后：先解锁 KeySlot（口令/身份错误 → `E_UNLOCK_FAILED`，不泄露签名状态）→ 读取并解析签名块结构（失败 → `E_FORMAT`）→ 校验指纹与双签（失败 → `E_SIGNATURE`）→ 校验 `sb_mac`（失败 → `E_SB_MAC`）。无签名归档仍先 `sb_mac`（`E_SB_MAC`）。
+
+| 触发条件 | 错误码 | 说明 |
+|---|---|---|
+| `flags.bit0=1` 但 `signature_offset=0`、`signature_len=0`、或槽区末尾≠`signature_offset`、或 `signature_offset+signature_len`≠`file_len-1024` | `E_FORMAT` | `Superblock::validate`/`validate_offsets` 静态拒绝 |
+| `signature_len != 5405` | `E_FORMAT` | CLI 签名层在读取前再次校验固定长度 |
+| 签名块 `alg_count != 2`、`reserved != 0`、`alg_id` 非 `1,2` 升序、`pk_len`/`sig_len` 不符、尾随/截断 | `E_FORMAT` | `SignatureBlock::decode` 严格结构拒绝 |
+| 声明的 `key_fingerprint != BLAKE3(pk_ed25519 ‖ pk_mldsa65)` | `E_SIGNATURE` | 指纹与公钥绑定失败 |
+| Ed25519 公钥/签名无效或验签失败（单签篡改、消息被改） | `E_SIGNATURE` | 两签任一失败即拒绝 |
+| ML-DSA-65 公钥/签名编码无效或验签失败（单签篡改、消息被改） | `E_SIGNATURE` | 两签任一失败即拒绝 |
+| 签名覆盖消息 `[0,272)` 任一字节被改（含 T22：两份超块同偏移翻转 `sb_mac` 并重算 CRC，或直接改超块字段后自洽） | `E_SIGNATURE` | 有签名时签名先于 `sb_mac` 判定，故 T22(a) 有签名报 `E_SIGNATURE` |
+| 无签名归档（`flags.bit0=0`）翻转 `sb_mac`（T22(a) 无签名路径） | `E_SB_MAC` | 既有行为不变 |
+| 带签名归档签名有效但 `sb_mac` 与 DEK 复算不符 | `E_SB_MAC` | 验签通过后发现 MAC 不符（例如持签名钥未持 DEK 乱签） |
+| `--trust` 指纹不等于归档指纹，或对无签名归档使用 `--trust` | `E_SIGNATURE` | 不新增错误码；不属于 `E_ARG`（参数格式合法但信任判定失败） |
+| `--trust` 非 64 位十六进制 | `E_ARG` | 参数格式错误 |
+| `PAKSIGN1` 长度/kind/reserved 非法 | `E_FORMAT` | 与身份密钥文件同名错误口径 |
+| `PAKSIGN1` magic 非法 / version != 1 | `E_MAGIC` / `E_VERSION` | 同上 |
+| `sign -o OUT` 与输入 `ARCHIVE` 同路径 | `E_ARG` | 拒绝原地覆盖输入 |
+
+#### E-M3-03.5 验收关联
+
+`vectors/v7`（合法双签归档、单签/双签篡改、指纹不符、结构负向、签名覆盖 `sb_mac` 的 T22 相关负向、重复 `sign` 逐字节一致）；独立 Python 验签（不调用 Rust，Ed25519 + ML-DSA-65 + BLAKE3 指纹）；fuzz 入口解析签名块不 panic（≥10^6）；错误码负向覆盖表更新至 22/22 运行时显式断言；M3-A2。
+
+#### E-M3-03.6 落实记录（2026-12-23，本地实现与证据；未推送）
+
+- 依赖与许可证：精确 pin `ed25519-dalek = "=3.0.0"`、`ml-dsa = "=0.1.3"`（新增传递依赖进入 `Cargo.lock`，`cargo audit` 82→86 crate、0 漏洞；`cargo-deny check` 四类 ok，`sha2 0.10.9`/`0.11.3` 重复依赖按既有 `multiple-versions = "warn"` 策略仅告警）；未手写密码原语。`pakt-crypto/src/signature.rs` 使用确定式 Ed25519 与 ML-DSA-65 签名，并实现 `PAKSIGN1` 编解码/生成/校验（Unix 新建文件 0600、同一路径 `E_ARG`、拒绝符号链接）；`pakt-spec/src/signature.rs` 实现 5405 B `SignatureBlock` 严格编解码/结构校验。
+- 运行时/CLI：`crates/pakt-cli/src/signature.rs` 统一归档签名验证（先解锁→签名块结构→指纹/双签→`sb_mac`；无签名直走 `sb_mac`）；`sign-keygen`、`sign`、`pack --sign-key`、`verify --trust` 接线；`sign` 仅支持输出到新文件原子落盘、同路径 `E_ARG`、失败不写半成品、重复对同一归档签名逐字节一致、支持 generation≥1（无 FEC）；`verify` 有签名输出追加 `key_fingerprint: <64 hex>` 与 `signature_trusted: true|false`，无签名保持旧输出；`list`/`extract` 验签但不改输出格式，`inspect` 只展示不验签；带 FEC 标志归档在 S1 仍 `E_SUITE_UNSUPPORTED`（exit 7）。
+- 向量/独立实现：`crates/pakt-conformance/src/vectors_v7.rs` 生成 `vectors/v7/`（V7.00 合法签名归档 27,212 B/`signature_offset=20783`/flags 9/指纹 `6ac4905d…f6605`；V7.01 Ed25519 签名单字节翻转；V7.02 ML-DSA-65 单字节翻转；V7.03 指纹翻转；V7.04 结构负向块与 `PAKSIGN1` 负向；V7.05 signed T22；V7.06 重签确定性）；`tools/verify_vectors_v7.py` 以纯 Python 独立实现 Ed25519（RFC 8032）与 ML-DSA-65（FIPS 204）验签及指纹/结构/负向检查（不调用 Rust/第三方密码库），`python tools/verify_vectors_v7.py vectors/v7` → `ALL 7 V7 VECTORS OK`（约 0.45 s）；`pakt-vectors check` v0–v7 全过，v0–v6 原样未改。
+- 测试/fuzz/门禁：新增 CLI 签名集成测试 7 项（Windows 本地实跑 6 项，`cfg(unix)` 符号链接用例留 Linux CI）、`pakt-spec`/`pakt-crypto` 签名单测与 v7 单测；workspace `cargo test --workspace --locked --offline` **251 passed, 0 failed**（较 M2 基线 239 +12）；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo build --release --workspace --locked --offline`、`actionlint`、`git diff --check` 通过；release CLI 手工冒烟（`pack`/`sign-keygen`/`pack --sign-key`/`sign`/`verify --trust`）通过。新增 `fuzz-signature-block` 入口（`pakt-fuzz` 新 bin），`target/fuzz/fuzz-signature-block.exe 1000000 0x50414b5400000007` → `iterations=1000000 elapsed_ms=10290 max_len=5405 status=ok`。
+- 边界：签名只证明当前超块来源/完整性，不防整档回滚/截断；`--trust` 仅身份信任判定、不替代完整性验签；`verify`/`list`/`extract` 验签依赖 DEK 解锁，因此错密码先于验签报 `E_UNLOCK_FAILED`；`pack --sign-key` 与独立 `pack` 后 `sign` 的归档字节不可直接比较（随机元数据不同），确定性口径仅“同归档同钥重复 `sign` 逐字节一致”；Android/macOS/iOS 未编译未实机；M3-S1 尚未推送。
 
 ### E-M3-04 FEC 表、RS(2^8) 条带与原地 repair（待 M3-S2 冻结精确字节/CLI）
 

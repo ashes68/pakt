@@ -6,12 +6,15 @@ pub mod inspect;
 pub mod keygen;
 pub mod list;
 pub mod pack;
+pub mod sign;
+pub mod sign_keygen;
 pub mod verify;
 
 use crate::archive::Secret;
 use crate::error::CliError;
 use crate::pipeline::ReadOptions;
 use pakt_crypto::identity::{decode_public_key_bech32, Identity, PUBLIC_KEY_LEN};
+use pakt_crypto::signature::SigningKeyPair;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -134,6 +137,21 @@ pub(crate) fn set_once(
     }
     *slot = Some(value);
     Ok(())
+}
+
+/// Read and validate a `PAKSIGN1` signing key file; symlinks and non-regular
+/// paths are rejected before reading.
+pub(crate) fn read_signing_key(path: &str) -> Result<SigningKeyPair, CliError> {
+    let path = Path::new(path);
+    let meta = fs::symlink_metadata(path).map_err(|e| CliError::io("stat signing key file", e))?;
+    if meta.file_type().is_symlink() {
+        return Err(CliError::arg("signing key file must not be a symlink"));
+    }
+    if !meta.is_file() {
+        return Err(CliError::arg("signing key path is not a regular file"));
+    }
+    let bytes = fs::read(path).map_err(|e| CliError::io("read signing key file", e))?;
+    Ok(SigningKeyPair::from_file_bytes(&bytes)?)
 }
 
 /// Parse the optional `--threads N` value into read options. Absence keeps the

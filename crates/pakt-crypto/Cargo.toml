@@ -17,6 +17,8 @@ bech32 = "=0.9.1"
 getrandom = "=0.2.17"
 ml-kem = { version = "=0.3.8", default-features = false, features = ["alloc", "zeroize"] }
 x25519-dalek = { version = "=3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
+ed25519-dalek = "=3.0.0"
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "zeroize"] }
 
 [dev-dependencies]
 hex = "=0.4.3"

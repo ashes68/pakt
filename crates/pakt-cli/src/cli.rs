@@ -5,12 +5,14 @@ use crate::error::CliError;
 
 pub const USAGE: &str = "\
 usage:
-  pakt pack    -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--loose-names] [--codec <store|paktlz|zstd|xz>] [--compete] [--content-hash | --no-content-hash] [--dict auto] [--isolate] [--dedupe] INPUT...
+  pakt pack    -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--sign-key FILE] [--loose-names] [--codec <store|paktlz|zstd|xz>] [--compete] [--content-hash | --no-content-hash] [--dict auto] [--isolate] [--dedupe] INPUT...
+  pakt sign    ARCHIVE -o OUT (--plaintext | -p PASS | --password-file F | --identity KEYFILE) --sign-key FILE [--threads N]
   pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--threads N]
   pakt inspect ARCHIVE [--all-fields]
-  pakt verify  ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--expect-root HEX] [--threads N]
+  pakt verify  ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--expect-root HEX] [--trust HEX] [--threads N]
   pakt list    ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--threads N]
   pakt keygen  --secret-out FILE [--public-out FILE]
+  pakt sign-keygen --secret-out FILE [--fingerprint-out FILE]
   pakt bench   kdf [--tier <min|android|desktop|paranoid>]... [--runs N] [--json]
   pakt bench   codec --input FILE --codec paktlz [--runs N] [--json]
   pakt --help | --version
@@ -32,11 +34,13 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             Ok(())
         }
         "pack" => cmd::pack::run(rest),
+        "sign" => cmd::sign::run(rest),
         "extract" => cmd::extract::run(rest),
         "inspect" => cmd::inspect::run(rest),
         "verify" => cmd::verify::run(rest),
         "list" => cmd::list::run(rest),
         "keygen" => cmd::keygen::run(rest),
+        "sign-keygen" => cmd::sign_keygen::run(rest),
         "bench" => match rest.first().map(String::as_str) {
             Some("kdf") => cmd::bench::run(&rest[1..]),
             Some("codec") => cmd::bench::run_codec(&rest[1..]),

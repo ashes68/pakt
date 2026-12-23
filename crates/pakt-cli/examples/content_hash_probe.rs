@@ -119,6 +119,7 @@ fn sample(
             salt: [2; 32],
             dek: &[0; 32],
             secret: Secret::Plaintext,
+            signing_key: None,
         },
         plan,
     )

@@ -665,6 +665,7 @@ fn build_v302() -> Result<VectorFile, PaktError> {
             salt: V3_SALT,
             dek: &V3_DEK,
             secret: Secret::Plaintext,
+            signing_key: None,
         },
         plan,
     )?;

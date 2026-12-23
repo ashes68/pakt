@@ -14,3 +14,4 @@ pub mod identity;
 pub mod kdf;
 pub mod keyslot;
 pub mod merkle;
+pub mod signature;

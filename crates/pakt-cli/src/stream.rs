@@ -25,6 +25,7 @@ use pakt_crypto::brick::{open_brick, seal_brick};
 use pakt_crypto::derive;
 use pakt_crypto::hash::{blake3_hash, sb_mac, KeyedHasher};
 use pakt_crypto::merkle::{leaf_hash, merkle_root};
+use pakt_crypto::signature::SigningKeyPair;
 use pakt_spec::brick::BRICK_FLAG_PARITY;
 use pakt_spec::consts::{
     BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, FORMAT_VERSION, KEYSLOT_FIXED_LEN, MAX_BRICK_STORED,
@@ -38,6 +39,7 @@ use pakt_spec::manifest::{
     SolidGroup,
 };
 use pakt_spec::name_policy::{validate_tree_paths, NAME_POLICY_PORTABLE};
+use pakt_spec::signature::SIGNATURE_BLOCK_LEN;
 use pakt_spec::superblock::{
     select_from_tail, Superblock, SB_FLAG_FEC, SB_FLAG_PLAINTEXT, SB_FLAG_SIGNED,
 };
@@ -116,6 +118,9 @@ pub struct M1StreamMeta<'a> {
     pub salt: [u8; 32],
     pub dek: &'a [u8; 32],
     pub secret: Secret<'a>,
+    /// Optional M3-S1 dual-algorithm signing key; `Some` emits a signed
+    /// archive (flags.bit0=1 + trailing 5405 B SignatureBlock).
+    pub signing_key: Option<&'a SigningKeyPair>,
 }
 
 #[derive(Debug, Clone)]
@@ -241,6 +246,7 @@ pub struct M1StreamingArchive<W: Write> {
     slots: Vec<u8>,
     key_slot_count: u16,
     sb_flags: u32,
+    signing_key: Option<SigningKeyPair>,
     pad: usize,
     max_raw: usize,
     max_raw_u64: u64,
@@ -380,6 +386,7 @@ impl<W: Write> M1StreamingArchive<W> {
             slots,
             key_slot_count,
             sb_flags,
+            signing_key: meta.signing_key.cloned(),
             pad,
             max_raw,
             max_raw_u64: u64::from(options.max_frame_raw),
@@ -907,8 +914,17 @@ impl<W: Write> M1StreamingArchive<W> {
         let key_slots_offset = brick_dir_offset
             .checked_add(brick_dir.len() as u64)
             .ok_or_else(|| format_err("key slots offset overflow"))?;
-        let superblock_offset = key_slots_offset
+        let key_slots_end = key_slots_offset
             .checked_add(self.slots.len() as u64)
+            .ok_or_else(|| format_err("superblock offset overflow"))?;
+        let signed = self.signing_key.is_some();
+        let signature_offset = if signed { key_slots_end } else { 0 };
+        let superblock_offset = key_slots_end
+            .checked_add(if signed {
+                SIGNATURE_BLOCK_LEN as u64
+            } else {
+                0
+            })
             .ok_or_else(|| format_err("superblock offset overflow"))?;
         let mirror_offset = superblock_offset
             .checked_add(SUPERBLOCK_LEN as u64)
@@ -922,7 +938,7 @@ impl<W: Write> M1StreamingArchive<W> {
         let sb_base = Superblock {
             format_version: FORMAT_VERSION,
             suite_id: SUITE_ID_XCHACHA20_POLY1305,
-            flags: self.sb_flags,
+            flags: self.sb_flags | if signed { SB_FLAG_SIGNED } else { 0 },
             total_bricks,
             manifest_brick,
             manifest_brick_count,
@@ -937,24 +953,32 @@ impl<W: Write> M1StreamingArchive<W> {
             max_frame_raw: self.options.max_frame_raw,
             fec_table_offset: 0,
             fec_table_len: 0,
-            signature_offset: 0,
-            signature_len: 0,
+            signature_offset,
+            signature_len: if signed {
+                SIGNATURE_BLOCK_LEN as u32
+            } else {
+                0
+            },
             sb_crc32c: 0,
             brick_dir_hash,
             fec_table_hash: [0u8; 32],
             key_slots_hash,
             sb_mac: [0u8; 32],
         };
-        let base_bytes = sb_base.to_bytes()?;
-        let mac = sb_mac(&self.dek, &base_bytes[..240])?;
-        let mut sb = sb_base;
-        sb.sb_mac = mac;
-        let sb_bytes = sb.to_bytes()?;
-        sb.validate_offsets(file_len, self.slots.len() as u64)?;
+        let (sb_bytes, sig_bytes) =
+            crate::signature::seal_superblock(sb_base, &self.dek, self.signing_key.as_ref())?;
+        let final_sb = Superblock::from_bytes(&sb_bytes)?;
+        final_sb.validate_offsets(file_len, self.slots.len() as u64)?;
         self.writer.write_all(&brick_dir).map_err(StreamError::Io)?;
         self.writer
             .write_all(&self.slots)
             .map_err(StreamError::Io)?;
+        if let Some(sig) = sig_bytes.as_deref() {
+            if sig.len() != SIGNATURE_BLOCK_LEN {
+                return Err(format_err("signature block length mismatch").into());
+            }
+            self.writer.write_all(sig).map_err(StreamError::Io)?;
+        }
         self.writer.write_all(&sb_bytes).map_err(StreamError::Io)?;
         self.writer.write_all(&sb_bytes).map_err(StreamError::Io)?;
         self.writer.flush().map_err(StreamError::Io)?;
@@ -980,6 +1004,7 @@ struct UnlockedArchive {
     used_mirror: bool,
     dek: Zeroizing<[u8; 32]>,
     directory: Vec<DirectoryEntry>,
+    signature_fingerprint: Option<[u8; 32]>,
 }
 
 fn unlock_source<S: BrickSource + ?Sized>(
@@ -1009,18 +1034,24 @@ fn unlock_source<S: BrickSource + ?Sized>(
     } else {
         &tail[..SUPERBLOCK_LEN]
     };
-    if sb.flags & (SB_FLAG_SIGNED | SB_FLAG_FEC) != 0 {
+    if sb.flags & SB_FLAG_FEC != 0 {
         return Err(err(
             ErrorCode::SuiteUnsupported,
-            "signed/FEC archives are not supported by the M1 CLI",
+            "FEC archives are not supported before M3-S2",
         ));
     }
     validate_generation_chain(source, &sb)?;
     let superblock_offset = file_len - SUPERBLOCK_TAIL_LEN as u64;
-    if sb.key_slots_offset > superblock_offset {
+    let signed = sb.flags & SB_FLAG_SIGNED != 0;
+    let region_end = if signed {
+        sb.signature_offset
+    } else {
+        superblock_offset
+    };
+    if sb.key_slots_offset > region_end || region_end > superblock_offset {
         return Err(format_err("key slots offset points past superblock"));
     }
-    let slot_region_len_u64 = superblock_offset - sb.key_slots_offset;
+    let slot_region_len_u64 = region_end - sb.key_slots_offset;
     sb.validate_offsets(file_len, slot_region_len_u64)?;
     let slot_region_len = to_usize(slot_region_len_u64, "key slot region overflow")?;
     let mut slot_region = vec![0u8; slot_region_len];
@@ -1029,6 +1060,10 @@ fn unlock_source<S: BrickSource + ?Sized>(
         return Err(err(ErrorCode::Truncated, "key slot region truncated"));
     }
     let (dek, plain_only) = unlock_slots(&slot_region, sb.key_slot_count, &secret)?;
+    // E-M3-03.4: for signed archives verify the signature block before
+    // sb_mac so T22 signed-owned tampering reports E_SIGNATURE.
+    let signature_fingerprint =
+        crate::signature::verify_signed_superblock(source, &sb, sb_bytes, superblock_offset)?;
     let computed_mac = sb_mac(&dek, &sb_bytes[..240])?;
     if computed_mac != sb.sb_mac {
         return Err(err(ErrorCode::SbMac, "superblock sb_mac mismatch"));
@@ -1075,6 +1110,7 @@ fn unlock_source<S: BrickSource + ?Sized>(
         used_mirror,
         dek,
         directory,
+        signature_fingerprint,
     })
 }
 
@@ -1380,6 +1416,8 @@ pub struct VerifiedSummary {
     pub merkle_root: [u8; 32],
     pub used_mirror: bool,
     pub superblock: Superblock,
+    /// Verified signature key fingerprint when the archive is signed.
+    pub signature_fingerprint: Option<[u8; 32]>,
 }
 
 struct BrickShape {
@@ -1407,6 +1445,20 @@ pub fn verify_archive_source_with_options<S: BrickSource + ?Sized>(
     options: ReadOptions,
 ) -> Result<VerifiedSummary, PaktError> {
     options.validate()?;
+    let (summary, _) = verify_archive_core(source, file_len, secret, expect_root, options, |_| {})?;
+    Ok(summary)
+}
+
+/// Verify and additionally return the unlocked DEK for `pakt sign` (crate
+/// internal only; never exposed to CLI output).
+pub(crate) fn verify_archive_source_with_options_unlocked<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+    expect_root: Option<[u8; 32]>,
+    options: ReadOptions,
+) -> Result<(VerifiedSummary, Zeroizing<[u8; 32]>), PaktError> {
+    options.validate()?;
     verify_archive_core(source, file_len, secret, expect_root, options, |_| {})
 }
 
@@ -1418,14 +1470,15 @@ pub fn verify_archive_source_observed<S: BrickSource + ?Sized>(
     expect_root: Option<[u8; 32]>,
     mut observe: impl FnMut(crate::layout::VerifyPhase),
 ) -> Result<VerifiedSummary, PaktError> {
-    verify_archive_core(
+    let (summary, _) = verify_archive_core(
         source,
         file_len,
         secret,
         expect_root,
         ReadOptions::sequential(),
         &mut observe,
-    )
+    )?;
+    Ok(summary)
 }
 
 struct BrickJobOutput {
@@ -1583,11 +1636,12 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
     expect_root: Option<[u8; 32]>,
     options: ReadOptions,
     mut observe: impl FnMut(crate::layout::VerifyPhase),
-) -> Result<VerifiedSummary, PaktError> {
+) -> Result<(VerifiedSummary, Zeroizing<[u8; 32]>), PaktError> {
     use crate::layout::VerifyPhase;
 
     observe(VerifyPhase::Other);
     let unlocked = unlock_source(source, file_len, secret)?;
+    let signature_fingerprint = unlocked.signature_fingerprint;
     let sb = unlocked.sb;
     let dek = unlocked.dek;
     let manifest_raw = read_manifest_bytes(source, &sb, &dek)?;
@@ -1818,13 +1872,15 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
             mtime_ns: file.mtime_ns,
         })
         .collect();
-    Ok(VerifiedSummary {
+    let summary = VerifiedSummary {
         entries,
         name_policy: manifest.name_policy,
         merkle_root: root,
         used_mirror: unlocked.used_mirror,
         superblock: sb,
-    })
+        signature_fingerprint,
+    };
+    Ok((summary, dek))
 }
 
 /// Open a CLI archive path with the historical metadata checks: missing or
@@ -2157,6 +2213,7 @@ mod tests {
                 salt: SALT,
                 dek: &DEK,
                 secret,
+                signing_key: None,
             },
         )
         .unwrap();
@@ -2393,6 +2450,7 @@ mod tests {
                 salt: SALT,
                 dek: &DEK,
                 secret: Secret::Plaintext,
+                signing_key: None,
             },
         )
         .unwrap();
@@ -2670,6 +2728,7 @@ mod tests {
                 salt: SALT,
                 dek: &DEK,
                 secret: Secret::Plaintext,
+                signing_key: None,
             },
             plan,
         )
@@ -2960,6 +3019,7 @@ mod tests {
                 salt: SALT,
                 dek: &DEK,
                 secret: Secret::Plaintext,
+                signing_key: None,
             },
             M1ArchivePlan {
                 dictionary: Some(shared),

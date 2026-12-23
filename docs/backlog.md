@@ -3,6 +3,8 @@
 规则：不在当前里程碑范围、但需要留痕的想法与决定先记到这里；要进入某里程碑必须在对应范围冻结文档里显式立项，并遵守“冻结字节变更同步勘误 + 升 `vector_set`”。
 
 > 2026-12-23 M3-S0 刷新：M3 首批范围已由 `docs/M3范围冻结-v1.md` 冻结为 **M3-S1 双算法签名（SignatureBlock）+ M3-S2 FEC/repair + M3-S3 rekey（含 `--shred-old-slot`）**，字节/CLI/错误映射分别待 E-M3-03/04/05 在实现前冻结。M2 已签核并关闭（`main@3dd4fcd` 已推送；`f41d33f` 的 CI run `51217081319` 与 `3dd4fcd` 的 CI run `51218341102` 三作业全绿）。下表未列入 M3 首批的项目均为**暂缓/后续里程碑**，不阻塞 M3 首批签核，不把旧候选草案当已批准范围。
+>
+> 2026-12-23 M3-S1 更新：**M3-S1 已按 E-M3-03 冻结并在本地完成/全门禁通过（未推送）**——SignatureBlock 5405 B、`PAKSIGN1`、`sign-keygen`/`pack --sign-key`/`sign`/`verify --trust`、`vectors/v7` + 独立 Python + 负向 + `fuzz-signature-block`、`E_SIGNATURE` 22/22 运行时覆盖；M3-S2（FEC/repair，E-M3-04、`vectors/v8`）与 M3-S3（rekey，E-M3-05、`vectors/v9`）尚未开始，下表暂缓项不变。
 
 | 项 | 来源 / 决定 | 归属 | 备注 |
 |---|---|---|---|

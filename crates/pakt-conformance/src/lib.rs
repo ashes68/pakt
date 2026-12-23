@@ -15,3 +15,4 @@ pub mod vectors_v3;
 pub mod vectors_v4;
 pub mod vectors_v5;
 pub mod vectors_v6;
+pub mod vectors_v7;

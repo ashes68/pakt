@@ -15,6 +15,7 @@ pub mod hexutil;
 pub mod layout;
 pub mod paktlz;
 pub mod pipeline;
+pub mod signature;
 pub mod source;
 pub mod stream;
 

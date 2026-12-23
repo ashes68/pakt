@@ -1,13 +1,14 @@
-//! `pakt verify ARCHIVE (--plaintext | -p PASS | --password-file F) [--expect-root HEX] [--threads N]`
+//! `pakt verify ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--expect-root HEX] [--trust HEX] [--threads N]`
 
 use crate::cmd::{parse_read_options, resolve_secret, set_once};
 use crate::error::CliError;
 use crate::hexutil;
 use crate::stream::{open_archive_source, verify_archive_source_with_options};
+use pakt_spec::error::{ErrorCode, PaktError};
 use std::path::Path;
 
 const USAGE: &str =
-    "usage: pakt verify ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--expect-root HEX] [--threads N]";
+    "usage: pakt verify ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--expect-root HEX] [--trust HEX] [--threads N]";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut plaintext = false;
@@ -15,6 +16,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     let mut password_file: Option<String> = None;
     let mut identity: Option<String> = None;
     let mut expect_root: Option<String> = None;
+    let mut trust: Option<String> = None;
     let mut threads: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0usize;
@@ -58,6 +60,13 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::arg("missing value for --expect-root"))?;
                 set_once(&mut expect_root, value.clone(), "--expect-root")?;
             }
+            "--trust" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --trust"))?;
+                set_once(&mut trust, value.clone(), "--trust")?;
+            }
             "--threads" => {
                 i += 1;
                 let value = args
@@ -83,6 +92,13 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         ),
         None => None,
     };
+    let trusted = match trust {
+        Some(hex) => Some(
+            hexutil::decode_32(&hex)
+                .ok_or_else(|| CliError::arg("--trust must be 64 hex characters"))?,
+        ),
+        None => None,
+    };
     let secret = resolve_secret(plaintext, password, password_file, identity, &[])?;
     let source = open_archive_source(Path::new(&positionals[0]))?;
     let verified = verify_archive_source_with_options(
@@ -92,9 +108,30 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         expected,
         read_options,
     )?;
+    let signature_trusted = match (verified.signature_fingerprint, trusted) {
+        (Some(fingerprint), Some(expected)) if fingerprint == expected => true,
+        (Some(_), Some(_)) => {
+            return Err(CliError::pakt(PaktError::new(
+                ErrorCode::Signature,
+                "signature key fingerprint does not match --trust",
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(CliError::pakt(PaktError::new(
+                ErrorCode::Signature,
+                "archive has no signature block to satisfy --trust",
+            )));
+        }
+        (Some(_), None) => false,
+        (None, None) => false,
+    };
     println!("OK");
     println!("merkle_root: {}", hexutil::encode(&verified.merkle_root));
     println!("used_mirror: {}", verified.used_mirror);
+    if let Some(fingerprint) = verified.signature_fingerprint {
+        println!("key_fingerprint: {}", hexutil::encode(&fingerprint));
+        println!("signature_trusted: {signature_trusted}");
+    }
     for entry in &verified.entries {
         match entry.kind {
             1 => println!("file: {} ({} bytes)", entry.path, entry.size),

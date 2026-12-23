@@ -91,7 +91,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-fn ensure_absent(path: &Path, label: &str) -> Result<(), CliError> {
+pub(crate) fn ensure_absent(path: &Path, label: &str) -> Result<(), CliError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(CliError::arg(format!(
             "{label} must not be a symlink: {}",
@@ -107,7 +107,12 @@ fn ensure_absent(path: &Path, label: &str) -> Result<(), CliError> {
 }
 
 #[cfg_attr(not(unix), allow(unused_variables))]
-fn write_new_file(path: &Path, data: &[u8], mode: u32, label: &str) -> Result<(), CliError> {
+pub(crate) fn write_new_file(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+    label: &str,
+) -> Result<(), CliError> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

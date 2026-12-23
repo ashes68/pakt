@@ -52,7 +52,7 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --locked
 
-      - name: Golden vectors (Rust, v0 + v1 + v2 + v3 + v4 + v5 + v6)
+      - name: Golden vectors (Rust, v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7)
         run: |
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v0
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v1
@@ -61,6 +61,7 @@ jobs:
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v4
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v5
           cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v6
+          cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v7
 
       - name: Build release CLI
         run: cargo build --release --locked -p pakt-cli
@@ -90,13 +91,21 @@ jobs:
           "$BIN" bench codec --input ci-smoke/hello.txt --codec paktlz --runs 1 --json > ci-smoke/codec.json
           grep -q '"codec":"paktlz"' ci-smoke/codec.json
           grep -q '"codec_id":1' ci-smoke/codec.json
+          "$BIN" sign-keygen --secret-out ci-smoke/sign.key --fingerprint-out ci-smoke/sign.fp > ci-smoke/sign.stdout
+          cmp ci-smoke/sign.fp ci-smoke/sign.stdout
+          "$BIN" pack -o ci-smoke/hello-signed.pakt --plaintext --sign-key ci-smoke/sign.key ci-smoke/hello.txt
+          "$BIN" verify ci-smoke/hello-signed.pakt --plaintext > ci-smoke/signed-verify.txt
+          grep -q '^key_fingerprint: ' ci-smoke/signed-verify.txt
+          grep -q '^signature_trusted: false$' ci-smoke/signed-verify.txt
+          "$BIN" sign ci-smoke/hello.pakt -o ci-smoke/hello-signed2.pakt --plaintext --sign-key ci-smoke/sign.key
+          "$BIN" verify ci-smoke/hello-signed2.pakt --plaintext --trust "$(cat ci-smoke/sign.fp)" | grep -q '^signature_trusted: true$'
 
       - name: Setup Python
         uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Independent Python verification (clean venv, v0–v6 and content hashes)
+      - name: Independent Python verification (clean venv, v0–v7 and content hashes)
         run: |
           python -m venv .venv-verify
           if [ "$RUNNER_OS" = "Windows" ]; then PY=".venv-verify/Scripts/python.exe"; else PY=".venv-verify/bin/python"; fi
@@ -108,6 +117,7 @@ jobs:
           "$PY" tools/verify_vectors_v4.py
           "$PY" tools/verify_vectors_v5.py
           "$PY" tools/verify_vectors_v6.py vectors/v6
+          "$PY" tools/verify_vectors_v7.py vectors/v7
           BIN=target/release/pakt
           if [ "$RUNNER_OS" = "Windows" ]; then BIN=target/release/pakt.exe; fi
           mkdir -p ci-smoke/hash-input

@@ -4,6 +4,16 @@
 
 ## M3（2026-12-23 ~ ）— 安全能力首批：签名 / FEC·repair / rekey
 
+### M3-S1 SignatureBlock 与双算法签名（Ed25519 + ML-DSA-65）（2026-12-23，本地完成；未推送）
+
+- 先冻结后实现：按 `docs/Pakt-M3-勘误-v0.3.md` E-M3-03 落地 5405 B `SignatureBlock`（Ed25519 `[4,106)`、ML-DSA-65 `[106,5373)`、`BLAKE3(pk_ed‖pk_mldsa65)` 指纹 `[5373,5405)`；签名消息为选定超块 `[0,272)`；双签必须都通过）与 80 B `PAKSIGN1` 签名密钥文件；`sign-keygen`（不覆盖、Unix 0600/0644、拒符号链接、stdout 仅指纹）、`pack --sign-key`、`sign`（输出新文件原子落盘、同路径 `E_ARG`、重复签名逐字节一致、支持 generation≥1 无 FEC）、`verify --trust`（有签名输出 `key_fingerprint`/`signature_trusted`；`--trust` 仅身份信任判定）；`list`/`extract` 验签但输出不变，`inspect` 不验签；带 FEC 标志归档仍 `E_SUITE_UNSUPPORTED`（exit 7）。
+- 依赖/错误映射：新增精确 pin `ed25519-dalek = "=3.0.0"`、`ml-dsa = "=0.1.3"`（`Cargo.lock` 82→86 crate；未手写密码原语）；校验顺序解锁→签名块结构→指纹/双签→`sb_mac`；`E_SIGNATURE=0x16` 进入运行时覆盖，错误码 **22/22**（有签名 T22→`E_SIGNATURE`，无签名 T22/有效签名但 MAC 错→`E_SB_MAC`；结构错→`E_FORMAT`；`PAKSIGN1` magic/version→`E_MAGIC`/`E_VERSION`）。
+- 向量/独立实现：`vectors/v7/`（V7.00 合法签名归档 27,212 B、`signature_offset=20783`、flags 9、指纹 `6ac4905d…f6605`；V7.01–V7.03 双签/指纹单字节篡改；V7.04 结构与 `PAKSIGN1` 负向；V7.05 signed T22；V7.06 重签一致）；`tools/verify_vectors_v7.py` 以纯 Python 独立实现 Ed25519 RFC 8032 与 ML-DSA-65 FIPS 204 验签/指纹/结构检查 → `ALL 7 V7 VECTORS OK`；Rust `pakt-vectors check` v0–v7 全过，v0–v6 原样未改；独立 Python v0–v7 全通过。
+- 测试/fuzz/本地门禁：新增 CLI 签名集成测试 7 项（Windows 实跑 6，`cfg(unix)` 符号链接用例留 Linux CI）、`pakt-spec`/`pakt-crypto` 签名单测、`vectors_v7` 单测；新增 `fuzz-signature-block` 入口 `10^6` 次 `status=ok`（elapsed 10,290 ms、max_len 5,405）；workspace `cargo test --workspace --locked --offline` **251 passed, 0 failed**（较 M2 基线 239 +12）；fmt/clippy（`-D warnings`）/release workspace/release CLI 手工签名冒烟/`actionlint`/`git diff --check` 通过；`cargo-deny check` 四类 ok（`sha2 0.10.9`/`0.11.3` 重复依赖 warning，策略为 warn）；`cargo audit --deny warnings`（1,683 条 advisory、86 依赖、0 漏洞）。
+- CI：`.github/workflows/ci.yml` Rust 向量扩展 v7、独立 Python 扩展 `verify_vectors_v7.py vectors/v7`、CLI smoke 增加 `sign-keygen`/`pack --sign-key`/`verify` 指纹与信任检查/`sign`/`verify --trust` 冒烟；`actionlint` 通过。
+- 文档：同步 `docs/Pakt-M3-勘误-v0.3.md`（E-M3-03.6 落实记录）、`docs/M3范围冻结-v1.md`、`docs/错误码负向覆盖表-v2.md`（22/22）、`docs/开发进度.md`、README、本文件、`docs/M3交接清单-v1.md`、`docs/backlog.md`。
+- 边界：签名不防整档回滚/截断；`--trust` 不替代完整性验签；`verify`/`list`/`extract` 验签依赖 DEK 解锁；`pack --sign-key` 与独立 `pack` 后 `sign` 的归档字节不可直接比较（随机元数据不同）；Android/macOS/iOS 未编译未实机；尚未推送、未记录 CI run ID；M3-S2/S3 未开始。
+
 ### M3-S0 范围冻结、设计审查、勘误 v0.3 草案与 backlog 刷新（2026-12-23，本地完成；未推送）
 
 - 范围冻结：新增 `docs/M3范围冻结-v1.md`（D-M3-01..08、M3-A1..A6、M3-S0..S4、字节冻结边界、非目标、设计审查发现、R-M3-01..10 风险、交付物）；新增 `docs/Pakt-M3-勘误-v0.3.md`（草案，E-M3-01..07）。M3 首批冻结为 **M3-S1 双算法签名（SignatureBlock）**、**M3-S2 FEC 表/RS 条带/原地 repair**、**M3-S3 rekey（含 `--shred-old-slot`）**，M3-S4 全量回归/签核；Shamir、硬件槽 `slot_kind=5`、CHUNKS/`--dedupe`、增量快照/历史世代视图、COVER、0x02 HC、suite 2、拆 crate、Android/JNI/SAF、coverage-guided fuzz/外部审计等全部暂缓并刷新 `docs/backlog.md`。M3 签核只覆盖本冻结首批，不宣称实现规格 v0.7 M3 全部功能。

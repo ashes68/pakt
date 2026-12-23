@@ -4,7 +4,7 @@
 
 Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：目标是把压缩、认证加密、收件人加密、签名、可验证完整性与自愈条带放进同一个离线容器，后缀 `.pakt`。
 
-**当前状态：M0 完成；M1 已关闭（`33102e3` 已推送，2026-12-22 用户确认 GitHub Actions 双平台 + supply-chain 全绿，未记录 run ID）；M2-S0 范围冻结、M2-S1 PaktLZ PZL1 解码与 `vectors/v2`、M2-S2 `pakt keygen`/收件人槽与 `vectors/v4`、M2-S3 五个必选过滤器与帧头过滤链/`vectors/v5`、M2-S4 PaktLZ 0x01 FAST 编码器/CLI 与 G1 基准（`docs/bench-results/m2/`）、M2-S5 DICTS/SOLID/`--dict auto`/`--isolate` 与 `vectors/v3` 均已完成并随 `10a5b56` 推送（[CI #51025485537](https://github.com/ashes68/pakt/actions/runs/51025485537) 的 Windows、Ubuntu 与供应链检查均通过）**——M1 交付多文件/目录、多砖清单、单砖多帧、O(1) 位置读、完整路径安全、zstd/XZ 透传、只读世代链与流式大归档；M1 签核见 `docs/M1签核记录-v1.md`，M2 范围见 `docs/M2范围冻结-v1.md` 与 `docs/Pakt-M2-勘误-v0.2.md`。**M2-S6 已完成（全门禁通过；已随 `f41d33f` 推送并由 CI `#51217081319` 覆盖）**：帧级竞争编码与 META 策略记录、默认写出 `content_hash`（`--no-content-hash` 退出）与 `vectors/v6`、`pack`/desktop KDF 重标定为 256 MiB/t4/p2（5 次中位 669.161 ms 达标）、整砖解码内存预算与默认哈希下实测均已闭合；`main` 本地领先 `origin/main`，未获明确要求不推送。**M2-S7 已实现并完成 S7c 证据（含 54.6 MB 派生语料与 10 GiB 五轮回归，全门禁通过；已随 `f41d33f` 推送并由 CI `#51217081319` 覆盖；Android/macOS/iOS 未验证）**：`verify`/`list`/`extract` 支持 `--threads N`（默认 1），按砖有序槽位窗口 + 96 MiB 桌面窗口预算；`ArchiveReader` 按成员内连续同砖 run 预取；新增 54.6 MB 多砖 PaktLZ/XZ 与 `m1-10gib` 10 GiB 1/2/4/8 线程原始 JSON、RSS/堆探针与受限多线程 fuzz；Android/macOS/iOS 仍未验证。**M2 已签核并关闭（2026-12-23；`f41d33f` 已推送；CI run `51217081319` 的 windows-latest、ubuntu-latest 与 supply-chain 三作业全绿，M2-A11 闭合）**：全量本地门禁通过（239 tests、Rust/独立 Python 向量 v0–v6、fmt/clippy/release、deny/audit/actionlint）；11 个确定性 fuzz 入口各 10^6 共 11,000,000 输入 0 panic；新增 `m2-dict-solid-v1` 字典/固实组补充基准（`--dict auto` 在该同质语料无普遍压缩收益，继续默认关闭）；Linux CI 已实跑 `keygen` POSIX 0600/拒符号链接用例；签核/基准汇总/交接见 [`docs/M2签核记录-v1.md`](docs/M2签核记录-v1.md)、[`docs/M2基准汇总-v1.md`](docs/M2基准汇总-v1.md)、[`docs/M3交接清单-v1.md`](docs/M3交接清单-v1.md)、[`docs/fuzz记录-m2.md`](docs/fuzz记录-m2.md)；`docs/spec-pakt-1.md` 与 `vectors/v0..v6` 未改。M3 首批范围已由 M3-S0 冻结（2026-12-23，本地提交；`docs/M3范围冻结-v1.md`、`docs/Pakt-M3-勘误-v0.3.md`）：**签名（SignatureBlock 双签/信任）、FEC/repair（M3-S2）、rekey（M3-S3）**三项进入首批，字节/CLI/错误映射分别待 E-M3-03/04/05 实现前冻结；Shamir、硬件槽 kind 5、CHUNKS/`--dedupe`、增量快照/历史世代、COVER、Android/拆 crate 等暂缓至 backlog，不阻塞 M3 首批签核。纯文档提交 `3dd4fcd` 的 CI run `51218341102` 三作业全绿。
+**当前状态：M0 完成；M1 已关闭（`33102e3` 已推送，2026-12-22 用户确认 GitHub Actions 双平台 + supply-chain 全绿，未记录 run ID）；M2-S0 范围冻结、M2-S1 PaktLZ PZL1 解码与 `vectors/v2`、M2-S2 `pakt keygen`/收件人槽与 `vectors/v4`、M2-S3 五个必选过滤器与帧头过滤链/`vectors/v5`、M2-S4 PaktLZ 0x01 FAST 编码器/CLI 与 G1 基准（`docs/bench-results/m2/`）、M2-S5 DICTS/SOLID/`--dict auto`/`--isolate` 与 `vectors/v3` 均已完成并随 `10a5b56` 推送（[CI #51025485537](https://github.com/ashes68/pakt/actions/runs/51025485537) 的 Windows、Ubuntu 与供应链检查均通过）**——M1 交付多文件/目录、多砖清单、单砖多帧、O(1) 位置读、完整路径安全、zstd/XZ 透传、只读世代链与流式大归档；M1 签核见 `docs/M1签核记录-v1.md`，M2 范围见 `docs/M2范围冻结-v1.md` 与 `docs/Pakt-M2-勘误-v0.2.md`。**M2-S6 已完成（全门禁通过；已随 `f41d33f` 推送并由 CI `#51217081319` 覆盖）**：帧级竞争编码与 META 策略记录、默认写出 `content_hash`（`--no-content-hash` 退出）与 `vectors/v6`、`pack`/desktop KDF 重标定为 256 MiB/t4/p2（5 次中位 669.161 ms 达标）、整砖解码内存预算与默认哈希下实测均已闭合；`main` 本地领先 `origin/main`，未获明确要求不推送。**M2-S7 已实现并完成 S7c 证据（含 54.6 MB 派生语料与 10 GiB 五轮回归，全门禁通过；已随 `f41d33f` 推送并由 CI `#51217081319` 覆盖；Android/macOS/iOS 未验证）**：`verify`/`list`/`extract` 支持 `--threads N`（默认 1），按砖有序槽位窗口 + 96 MiB 桌面窗口预算；`ArchiveReader` 按成员内连续同砖 run 预取；新增 54.6 MB 多砖 PaktLZ/XZ 与 `m1-10gib` 10 GiB 1/2/4/8 线程原始 JSON、RSS/堆探针与受限多线程 fuzz；Android/macOS/iOS 仍未验证。**M2 已签核并关闭（2026-12-23；`f41d33f` 已推送；CI run `51217081319` 的 windows-latest、ubuntu-latest 与 supply-chain 三作业全绿，M2-A11 闭合）**：全量本地门禁通过（239 tests、Rust/独立 Python 向量 v0–v6、fmt/clippy/release、deny/audit/actionlint）；11 个确定性 fuzz 入口各 10^6 共 11,000,000 输入 0 panic；新增 `m2-dict-solid-v1` 字典/固实组补充基准（`--dict auto` 在该同质语料无普遍压缩收益，继续默认关闭）；Linux CI 已实跑 `keygen` POSIX 0600/拒符号链接用例；签核/基准汇总/交接见 [`docs/M2签核记录-v1.md`](docs/M2签核记录-v1.md)、[`docs/M2基准汇总-v1.md`](docs/M2基准汇总-v1.md)、[`docs/M3交接清单-v1.md`](docs/M3交接清单-v1.md)、[`docs/fuzz记录-m2.md`](docs/fuzz记录-m2.md)；`docs/spec-pakt-1.md` 与 `vectors/v0..v6` 未改。M3 首批范围已由 M3-S0 冻结（2026-12-23，本地提交；`docs/M3范围冻结-v1.md`、`docs/Pakt-M3-勘误-v0.3.md`）：**签名（SignatureBlock 双签/信任）、FEC/repair（M3-S2）、rekey（M3-S3）**三项进入首批，字节/CLI/错误映射分别待 E-M3-03/04/05 实现前冻结；Shamir、硬件槽 kind 5、CHUNKS/`--dedupe`、增量快照/历史世代、COVER、Android/拆 crate 等暂缓至 backlog，不阻塞 M3 首批签核。纯文档提交 `3dd4fcd` 的 CI run `51218341102` 三作业全绿。**M3-S1 已完成（2026-12-23，本地全门禁通过；未推送）**：按 `docs/Pakt-M3-勘误-v0.3.md` E-M3-03 实现并冻结 SignatureBlock 5405 B（Ed25519 + ML-DSA-65 双签、`BLAKE3(pk_ed‖pk_mldsa65)` 指纹、签名消息为选定超块 `[0,272)`）、`PAKSIGN1` 80 B 签名密钥文件、`sign-keygen`、`pack --sign-key`、`sign` 与 `verify --trust`（`verify` 有签名输出 `key_fingerprint`/`signature_trusted`；`list`/`extract` 验签但输出不变，`inspect` 不验签）；新增 `vectors/v7`（V7.00–V7.06）与纯 Python 独立验签 `tools/verify_vectors_v7.py`、CLI 签名负向测试与 `fuzz-signature-block`（10^6 次）；`E_SIGNATURE=0x16` 进入运行时覆盖（错误码 **22/22**）；workspace **251 tests**，fmt/clippy/release/deny（四类 ok，`sha2` 重复依赖仅 warning）/audit（86 deps、0 漏洞）/actionlint 通过；`cfg(unix)` 符号链接用例留 Linux CI，Android/macOS/iOS 未编译未实机；`pack --sign-key` 与独立 `pack` 后 `sign` 的归档字节不可直接比较，签名不防整档回滚/截断。
 
 ## M0 已实现
 
@@ -28,6 +28,7 @@ Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：
 ## M3 进展
 
 - **M3-S0 范围冻结与设计审查（2026-12-23，本地完成；未推送）**：新增 `docs/M3范围冻结-v1.md`（D-M3-01..08、M3-A1..A6、M3-S0..S4、字节冻结边界、非目标、设计审查发现与风险 R-M3-01..10、交付物）与 `docs/Pakt-M3-勘误-v0.3.md`（E-M3-01..07 草案：首批范围/默认不变量、SignatureBlock 边界、FEC/RS/repair 边界、rekey/`--shred-old-slot` 边界、依赖/错误码/向量/fuzz 纪律、暂缓项）。首批冻结为 **M3-S1 双算法签名**、**M3-S2 FEC 表/RS 条带/原地 repair**、**M3-S3 rekey + `--shred-old-slot`**，M3-S4 全量回归/签核；其余 M3 候选暂缓并刷新 `docs/backlog.md`。设计审查确认无密钥 FEC 只能修已知擦除（不能检测静默密文位翻转）、签名/Rekey 与超块 `sb_mac` 交互、rekey 无新砖世代布局、签名归档 rekey 不得沿用旧签名、签名依赖 spike 与错误映射等关键边界。M3-S0 仅改文档：不改源码、`Cargo.toml`/`Cargo.lock`、`docs/spec-pakt-1.md`、`vectors/v0..v6` 或 22 个错误码；不把 M3 新字节提前标为冻结，不宣称 M3 已实现。
+- **M3-S1 双算法签名（2026-12-23，本地完成，全门禁通过；未推送）**：按 E-M3-03 冻结并实现 SignatureBlock（5405 B；Ed25519 条目 `[4,106)`、ML-DSA-65 条目 `[106,5373)`、指纹 `[5373,5405)`；签名消息选定超块 `[0,272)`；双签必须都通过）与 80 B `PAKSIGN1` 密钥文件；`pakt sign-keygen --secret-out FILE [--fingerprint-out FILE]`、`pack --plaintext --sign-key FILE`、`pakt sign ARCHIVE -o OUT --plaintext --sign-key FILE`（同归档同钥重签逐字节一致；输出新文件原子落盘，同路径/已存在 `E_ARG`）、`verify ... --trust <64-hex>`（仅身份信任判定；有签名归档追加 `key_fingerprint`/`signature_trusted`）；`list`/`extract` 验签但输出格式不变，`inspect` 只展示不验签；带 FEC 标志归档在 S1 仍 `E_SUITE_UNSUPPORTED`。校验顺序：解锁（`E_UNLOCK_FAILED`）→ 签名块结构（`E_FORMAT`）→ 指纹/双签（`E_SIGNATURE`）→ `sb_mac`（`E_SB_MAC`）；有签名 T22 → `E_SIGNATURE`，无签名 T22/有效签名但 MAC 错 → `E_SB_MAC`；`0x16 E_SIGNATURE` 进入运行时覆盖，22/22。依赖精确 pin `ed25519-dalek=3.0.0`、`ml-dsa=0.1.3`（`Cargo.lock` 86 crates、audit 0 漏洞；deny 四类 ok，`sha2` 重复依赖按 warn 策略仅告警）。新增 `vectors/v7`（V7.00–V7.06，V7.00 合法归档 27,212 B/`signature_offset=20783`/指纹 `6ac4905d…f6605`）、独立纯 Python `tools/verify_vectors_v7.py`（Ed25519 RFC 8032 + ML-DSA-65 FIPS 204，`ALL 7 V7 VECTORS OK`）、`crates/pakt-cli/tests/signature.rs` 7 项（Windows 实跑 6，`cfg(unix)` 留 Linux CI）、`fuzz-signature-block` 10^6 次 `status=ok`；workspace **251 tests**，fmt/clippy（`-D warnings`）/release/release CLI 手工冒烟/actionlint/`git diff --check` 通过；CI 已接入 v7 Rust/Python 与签名 smoke（本地 `actionlint` 通过，尚未推送）。边界：签名不防整档回滚/截断；`--trust` 不替代验签；`verify`/`list`/`extract` 验签依赖 DEK 解锁；Android/macOS/iOS 未编译未实机。
 
 ## M2 进展
 
@@ -86,6 +87,14 @@ target\release\pakt.exe pack -o for-alice.pakt --recipient (Get-Content alice.pu
 target\release\pakt.exe verify for-alice.pakt --identity alice.key
 target\release\pakt.exe extract for-alice.pakt -C out-alice --identity alice.key
 
+# M3-S1 双算法签名（Ed25519 + ML-DSA-65；PAKSIGN1 80 B 私钥不覆盖；verify --trust 仅身份信任判定）
+target\release\pakt.exe sign-keygen --secret-out signer.key --fingerprint-out signer.fp
+target\release\pakt.exe pack -o signed.pakt --plaintext --sign-key signer.key hello.txt
+target\release\pakt.exe verify signed.pakt --plaintext --trust (Get-Content signer.fp -Raw).Trim()
+target\release\pakt.exe sign hello.pakt -o signed2.pakt --plaintext --sign-key signer.key
+target\release\pakt.exe list signed.pakt --plaintext
+target\release\pakt.exe extract signed.pakt -C out-signed --plaintext
+
 # KDF 档位实测（--json 输出原始样本与中位；desktop 档 256 MiB/t4/p2，目标区间 500–1000 ms）
 target\release\pakt.exe bench kdf --tier desktop --runs 5 --json
 # PaktLZ FAST 纯 codec 基准（输入按 4 MiB 切帧，热缓存单线程，输出原始样本与中位）
@@ -107,6 +116,7 @@ cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vec
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v4
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v5
 cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v6
+cargo run --release --locked -p pakt-conformance --bin pakt-vectors -- check vectors/v7
 cargo build --release --locked -p pakt-cli
 # 独立 Python 复现（干净 venv）
 py -m venv .venv-verify; .venv-verify\Scripts\python.exe -m pip install -r tools\requirements.txt
@@ -117,6 +127,7 @@ py -m venv .venv-verify; .venv-verify\Scripts\python.exe -m pip install -r tools
 .venv-verify\Scripts\python.exe tools\verify_vectors_v4.py vectors\v4
 .venv-verify\Scripts\python.exe tools\verify_vectors_v5.py vectors\v5
 .venv-verify\Scripts\python.exe tools\verify_vectors_v6.py vectors\v6
+.venv-verify\Scripts\python.exe tools\verify_vectors_v7.py vectors\v7
 # 供应链
 cargo-deny check
 cargo-audit audit --deny warnings
@@ -135,8 +146,8 @@ cargo-audit audit --deny warnings
 - `crates/pakt-fuzz/`：确定性 fuzz 驱动（M0 证据）
 - `vectors/v0/`：冻结向量与 `MANIFEST.txt`
 - `vectors/v1/`：M1 起步向量（V1.00 多砖清单归档）与 `MANIFEST.txt`
-- `vectors/v2/`：PaktLZ PZL1 向量（V2.00–V2.02）；`vectors/v3/`：M2-S5 DICTS/SOLID/字典固实归档（V3.00–V3.02）；`vectors/v4/`：T32 收件人路径向量（V4.00 `PAKTKEY1`/bech32、V4.01 kind4 槽）；`vectors/v5/`：M2-S3 过滤器与帧头链向量（V5.00–V5.02）；`vectors/v6/`：M2-S6 默认/退出 `content_hash` 归档（V6.00–V6.01），各含 `MANIFEST.txt`
-- `tools/`：独立 Python 复现（v0 `verify_vectors.py`、v1 `verify_vectors_v1.py`、v2 `verify_vectors_v2.py`、v3 `verify_vectors_v3.py`、v4 `verify_vectors_v4.py`、v5 `verify_vectors_v5.py`、v6 `verify_vectors_v6.py`、内容哈希 `verify_content_hash.py`）、篡改审计、基准、fuzz 种子生成、M1 解码工作集探针、M2 固定语料/ G1 基准/解码与整砖内存脚本（`gen_m2_codec_corpus.py`、`bench_m2_s4.py`、`measure_m2_decoder_mem.ps1`、`measure_m2_s6_archive.py`、`bench_m2_s6_hash_large.py`、`bench_m2_s7_threads.py`）
+- `vectors/v2/`：PaktLZ PZL1 向量（V2.00–V2.02）；`vectors/v3/`：M2-S5 DICTS/SOLID/字典固实归档（V3.00–V3.02）；`vectors/v4/`：T32 收件人路径向量（V4.00 `PAKTKEY1`/bech32、V4.01 kind4 槽）；`vectors/v5/`：M2-S3 过滤器与帧头链向量（V5.00–V5.02）；`vectors/v6/`：M2-S6 默认/退出 `content_hash` 归档（V6.00–V6.01）；`vectors/v7/`：M3-S1 SignatureBlock/双签/篡改/信任/结构负向（V7.00–V7.06），各含 `MANIFEST.txt`
+- `tools/`：独立 Python 复现（v0 `verify_vectors.py`、v1 `verify_vectors_v1.py`、v2 `verify_vectors_v2.py`、v3 `verify_vectors_v3.py`、v4 `verify_vectors_v4.py`、v5 `verify_vectors_v5.py`、v6 `verify_vectors_v6.py`、v7 `verify_vectors_v7.py`、内容哈希 `verify_content_hash.py`）、篡改审计、基准、fuzz 种子生成、M1 解码工作集探针、M2 固定语料/ G1 基准/解码与整砖内存脚本（`gen_m2_codec_corpus.py`、`bench_m2_s4.py`、`measure_m2_decoder_mem.ps1`、`measure_m2_s6_archive.py`、`bench_m2_s6_hash_large.py`、`bench_m2_s7_threads.py`）
 - `docs/bench-results/m2/`：`m2-codec-v1` 清单、7z 基线、G1 原始 JSON 与 PaktLZ 解码内存探针证据
 - `docs/spec-pakt-1.md`：**M0 冻结规范草案（PAKT-1）**
 - `docs/M0签核记录-v1.md` / `docs/M1交接清单-v1.md` / `docs/M1签核记录-v1.md` / `docs/M2交接清单-v1.md`：阶段签核与交接
