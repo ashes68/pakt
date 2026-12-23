@@ -1,7 +1,7 @@
 # Pakt — M3 勘误与实施约定 v0.3
 
 日期：2026-12-23
-状态：草案（M3-S0 建立；**M3-S1 已按 E-M3-03 冻结并完成实现/验证/推送，CI run `51231463344` 三作业全绿**；E-M3-04/05 的字节/CLI/错误映射待 M3-S2/S3 实现前冻结；不修改任何既有冻结字节）
+状态：草案（M3-S0 建立；M3-S1 已按 E-M3-03 冻结并完成实现/验证/推送；**M3-S2a 已按 E-M3-04 冻结 FEC/repair 字节、CLI、预算与错误映射**；E-M3-05 的字节/CLI/错误映射待 M3-S3 实现前冻结；不修改任何既有冻结字节）
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M3范围冻结-v1.md`、`docs/M2签核记录-v1.md`、`docs/Pakt-M2-勘误-v0.2.md`、`docs/M3交接清单-v1.md`
 
 规则：本文件只记录 M3 首批（签名、FEC/repair、rekey）的口径、字节冻结草案与实测结论；不修改 `docs/spec-pakt-1.md`、`vectors/v0..v6` 或 22 个冻结错误码。每个子步必须先冻结对应 E-M3 条目，再实现并生成新 `vector_set`。
@@ -12,6 +12,7 @@
 - 2026-12-23 M3-S1 前置：**冻结 E-M3-03**（SignatureBlock 校验、`PAKSIGN1` 签名密钥文件、`sign-keygen`/`pack --sign-key`/`sign`/`verify --trust` 语义、签名写入顺序与错误映射）；实现与 `vectors/v7` 以本节为准。E-M3-04/05 仍未冻结。
 - 2026-12-23 M3-S1 落实：按 E-M3-03 实现 SignatureBlock/`PAKSIGN1`/双签验签/CLI 接入，落盘 `vectors/v7` 与独立 Python、CLI 负向测试与 `fuzz-signature-block`（10^6），错误码覆盖表更新为 22/22；本地门禁全过（Windows 251 tests）、`cargo deny` 四类 ok、`cargo audit` 86 deps 0 漏洞；详见 E-M3-03.6。
 - 2026-12-23 M3-S1 闭合：已推送 `19c800b`/`d6324db` 至 `origin/main`；CI run `51231463344` 三作业全绿；本机 WSL Ubuntu-26.04 与云主机 Linux 实跑 `cargo test --workspace --locked` 255 passed / 0 failed（`cfg(unix)` 符号链接用例通过）、fmt/clippy/release、Rust/Python v0–v7、`fuzz-signature-block` 10^6 全过；M3-S2 与 M3-S3 待开始，E-M3-04/05 未冻结。
+- 2026-12-23 M3-S2a：**冻结 E-M3-04**（FEC 表 `4+64N` 布局与规格 v0.7 §4.10 多重 64 冲突处置、条带切分与数据→PARITY→清单砖序、`pack --fec`/`--fec=K,R` 与 `repair` CLI、无密钥/有密钥修复语义、64 KiB 流式/分块预算、错误映射表、`vectors/v8` 与 fuzz 计划）；仅文档冻结，未改源码/依赖/`vectors/v0..v7`/22 错误码；E-M3-05 仍待 M3-S3 冻结。
 
 ## 1. 基线与适用范围
 
@@ -135,17 +136,104 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
 - 测试/fuzz/门禁：新增 CLI 签名集成测试 7 项（Windows 本地实跑 6 项，`cfg(unix)` 的 `cli_sign_keygen_and_sign_input_reject_symlinks` 已由 WSL Ubuntu-26.04、云主机 Linux 与 ubuntu-latest CI 实跑通过）、`pakt-spec`/`pakt-crypto` 签名单测与 v7 单测；Windows workspace `cargo test --workspace --locked --offline` **251 passed, 0 failed**（较 M2 基线 239 +12），Linux workspace **255 passed, 0 failed**；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo build --release --workspace --locked`、`actionlint`、`git diff --check` 通过；release CLI 手工冒烟（`pack`/`sign-keygen`/`pack --sign-key`/`sign`/`verify --trust`）通过。新增 `fuzz-signature-block` 入口（`pakt-fuzz` 新 bin），Windows `target/fuzz/fuzz-signature-block.exe 1000000 0x50414b5400000007` → `iterations=1000000 elapsed_ms=10290 max_len=5405 status=ok`；WSL Linux `elapsed_ms=10572`、云主机 Linux `elapsed_ms=9179`。CI run `51231463344`（创建 02:47:43Z、完成 02:55:09Z）三作业全绿：supply-chain 02:48:12Z、ubuntu-latest 02:52:27Z、windows-latest 02:55:09Z。
 - 边界：签名只证明当前超块来源/完整性，不防整档回滚/截断；`--trust` 仅身份信任判定、不替代完整性验签；`verify`/`list`/`extract` 验签依赖 DEK 解锁，因此错密码先于验签报 `E_UNLOCK_FAILED`；`pack --sign-key` 与独立 `pack` 后 `sign` 的归档字节不可直接比较（随机元数据不同），确定性口径仅“同归档同钥重复 `sign` 逐字节一致”；Android/macOS/iOS 未编译未实机；M3-S2/S3 尚未开始。
 
-### E-M3-04 FEC 表、RS(2^8) 条带与原地 repair（待 M3-S2 冻结精确字节/CLI）
+### E-M3-04 FEC 表、RS(2^8) 条带与原地 repair（M3-S2 冻结）
 
-M3-S0 已确认的边界（设计参考规格 v0.7 §4.7/§4.10）：
+状态：**2026-12-23 M3-S2a 冻结**。实现按 M3-S2b–S2f 分步落地；未冻结前不写 FEC 实现、不生成 `vectors/v8`；不改变任何既有冻结字节、`vectors/v0..v7` 与 22 个错误码。
 
-- **数学/表**：GF(2^8) 本原多项式 `0x11D`、本原元 α=2、评估点 `x_i=α^i (i=0..k+r−1)`；对每字节位置按系统 Reed-Solomon `RS(k+r,k)` 插值/求值；规范测试向量 `k=4,r=2`：数据 `(0x01,0x02,0x03,0x04) → 校验 (0xD6,0x36)`；`(0xFF,0x00,0xAA,0x55) → (0x58,0xBD)`；随机删 ≤r 块擦除译码恢复原数据，删 >r 报不可恢复。FEC 表明文：`u32 entry_count` + `entry_count × 64 B`（`stripe_id` u32、`data_count` u16、`parity_count` u16、`data_start_brick` u64、`parity_start_brick` u64、`block_len` u32、reserved u32=0、`parity_mac[32] = BLAKE3_keyed(HKDF-Expand(DEK,"pakt/fec/v1"‖u32_le(stripe_id),32), 全部 r 块 parity 字节连接)`）。
-- **砖与跨表**：PARITY 砖 `BrickHeader.flags=0x0001`、`stored_len=L`（裸奇偶数据、不加密、无 AEAD、无填充标签），计入 `total_bricks`/目录/Merkle 根；`stripe_id` 严格升序互异；`k∈[4,64]`、`r∈[1,8]`、`k+r≤255`；条带 data/parity 区间在 `total_bricks` 内且互不重叠；不引用清单砖、不跨固实组；FEC 表 hash/目录 hash/超块 flags.bit1 与偏移布局按规格 §4.10；`fec_table_len` 为 64 的整数倍（bit1=1 时 ≥64）。
-- **编码开关与切分**：`pack` 提供显式 `--fec`（默认关闭；具体语法例如 `--fec k,r`、默认建议 `16,2`、对不足 k/固实组边界/无数据砖的行为与 PARITY 砖在砖号布局中的位置、`stripe_id` 起始值、`block_len` 取整/上限，在 S2 冻结后写入本节并生成 `vectors/v8`）。不得改变未加 `--fec` 的默认字节。
-- **修复语义（原地）**：本批 `repair` 只修复既有砖位置上的损坏/缺失 payload（重建 16 B 砖头，保持砖号/偏移/长度/目录/FEC 表/清单/超块不变；不追加新砖、不创建新世代；需新砖号迁移或目录/超块/FEC 表损坏的路径明确报不支持/错误并在文档登记）。修复后必须能通过正常 AEAD/结构校验流程（有密钥）或由后续持钥者验证。
-- **无密钥/有密钥边界（设计审查发现，必须写死）**：无 DEK 时无法验证密文砖 payload，因此**无密钥修复只能处理已定位擦除**——由显式缺失砖号列表或可判定的不可读/结构缺失定位，不能凭密文内容检测静默位翻转；无密钥不验证 `parity_mac`，修复结果不提供真实性，文档与 CLI 不得表述为“无口令验证归档完好”。有密钥时用 AEAD 定位损坏砖、验证 `parity_mac`，并可在修复后做正常全档校验；`parity_mac` 失败/超 r 损坏/表与 hash 不一致的错误映射在 S2 冻结（仅用既有错误码）。
-- **CLI/预算/验收**：`repair ARCHIVE` 的参数、是否要求显式 `--missing`/无密钥模式/是否支持 `--dry-run`、修复内存公式与是否计入 `max_decoder_mem_kib`（或单独声明）在 S2 冻结；`vectors/v8` + 独立 Python（GF(2^8)/RS/表/砖/目录/Merkle/parity_mac）+ T12/T24 相关负向 + fuzz ≥10^6；性能/开销仅按原始 JSON+5 次中位；M3-A3。
+#### E-M3-04.1 数学、FEC 表字节布局与规范冲突处置
 
+- **GF(2^8) 与 RS**：本原多项式 `0x11D`、本原元 α=2、评估点 `x_i=α^i (i=0..k+r−1)`；对每个字节位置 `t`，将 `(D_0[t],…,D_{k−1}[t])` 视为 `deg f<k` 多项式在 `x_0..x_{k−1}` 的取值，插值后在 `x_k..x_{k+r−1}` 求值得到 r 个校验字节。`k∈[4,64]`、`r∈[1,8]`、`k+r≤255`（本批最大 72，仍显式校验）。规范单字节向量 `k=4,r=2`：`(0x01,0x02,0x03,0x04)→(0xD6,0x36)`；`(0xFF,0x00,0xAA,0x55)→(0x58,0xBD)`。擦除译码取任一 k 个幸存块位置与值解 Vandermonde 线性系统，再在缺失位置求值；缺块数 >r 或幸存块 <k 为不可恢复。
+- **FEC 表字节布局**：`fec_table_offset` 指向 `u32_le entry_count`，随后紧跟 `entry_count` 条固定 64 B 条目：
+  - 偏移 0..4：`stripe_id u32_le`；4..6：`data_count u16_le`（k）；6..8：`parity_count u16_le`（r）；
+  - 8..16：`data_start_brick u64_le`；16..24：`parity_start_brick u64_le`；
+  - 24..28：`block_len u32_le`（L）；28..32：`reserved u32_le = 0`；
+  - 32..64：`parity_mac[32]`。
+  - 总长 `fec_table_len = 4 + 64 × entry_count`；`fec_table_hash = BLAKE3(FEC 表全部字节)`。
+- **规范冲突处置（冻结）**：规格 v0.7 §4.7 的 `u32 entry_count + entry_count × 64 B` 与 §4.10/既有实现“`fec_table_len` 为 64 的整数倍”冲突。按 §4.7 冻结为：`flags.bit1=1` 时 `entry_count ≥ 1`、`fec_table_len ≥ 68` 且 `fec_table_len % 64 == 4`；`flags.bit1=0` 时 `fec_table_offset=0`、`fec_table_len=0`、`fec_table_hash=0³²`。M3-S2b 将 `Superblock::validate` 的旧“64 整数倍”检查改为 `len ≥ 68 && (len−4) % 64 == 0`；M0 冻结规范、既有向量与错误码不改，历史不存在 FEC 归档。
+- **`parity_mac`**：`K_fec(s) = HKDF-Expand(DEK, "pakt/fec/v1" ‖ u32_le(stripe_id), 32)`（即既有 `pakt-crypto::derive::fec_key`）；`parity_mac = BLAKE3_keyed(K_fec, parity_0 ‖ … ‖ parity_{r−1})`，各 block 按 parity 砖号升序、每块恰好 L 字节裸奇偶数据（不含 16 B 砖头）。明文归档 DEK=`0³²` 仍按同一公式计算。
+- **`stripe_id`**：编码器按条带顺序输出 `0,1,…,entry_count−1`；解码器至少要求严格递增互异（重复/递减 `E_CANON`），不额外要求连续编号。
+
+#### E-M3-04.2 条带切分、砖号布局与 `pack --fec` 写出
+
+- **段与切分算法（编码器确定性规则）**：
+  1. 砖区按现有 `pack` 顺序产生数据砖（无 `--fec` 时的全部数据砖，不含清单砖；含可选字典砖、固实组砖与非固实文件砖）。数据砖号 `0..D−1`。
+  2. 以清单 SOLID 组的砖区间 `[first_brick, first_brick+brick_count)` 形成独立段；不属于任何 SOLID 组的连续数据砖号形成极大连续段。相邻 SOLID 组也各自成段，**任何条带不跨段**。当前 `pack` 只有一个 SOLID 组；`--dict auto` 的字典砖是普通非固实数据砖，在当前顺序下它位于固实组之前、单独构成长度 1 的段，因此默认 `k≥4` 时不建条带、不被 FEC 覆盖（文档明确，不为此调整砖序）。
+  3. 每个段从段首开始按 `k` 连续切块：`[start,start+k)`、`[start+k,start+2k)` ……，末尾不足 `k` 的尾砖不建条带、不进入 FEC 表。若所有段均无完整 k 块，`pack --fec` 返回 `E_ARG`（不留下输出文件）。
+  4. 条带按段/砖号升序依次编号 `stripe_id = 0..S−1`；`data_start_brick` 为该条带 k 个连续数据砖的首砖号。
+- **`block_len` 与 RS 输入**：`L = max(stored_len_i)`（该条带 k 个数据砖的目录 `stored_len`），要求 `16 ≤ L ≤ 20 MiB`；对每块数据砖取其 payload 字节（密文‖AEAD 标签，长度 `stored_len_i`）并在尾部补 0 到 L；只对补零后的数据做 RS，原砖 payload 字节与长度不改。PARITY 块为长度 L 的裸奇偶字节（不加密、无 AEAD、无填充）。
+- **砖号/物理布局**：
+  - 数据砖 `0..D−1` 保持原顺序；PARITY 砖紧随全部数据砖，编号 `D..D+S×r−1`：按条带 `j=0..S−1` 与 parity 序号 `p=0..r−1` 连续排列，`parity_start_brick = D + j×r`。
+  - 清单砖移到 PARITY 砖之后：`manifest_brick = D + S×r`，`manifest_brick_count` 不变；`total_bricks = D + S×r + M`。目录按砖号升序；generation 1 的砖从偏移 0 按砖号连续排列到 `brick_dir_offset`（含 PARITY 与清单砖）。
+  - PARITY 砖头：`brick_index=砖号`、`stored_len=L`、`flags=0x0001`、`reserved=0`；目录条目 `stored_len`/`flags`/`reserved` 与砖头一致，偏移按实际写出位置。Merkle 叶子按 §4.9 对 PARITY `BrickHeader ‖ payload` 计算。
+  - 段序固定：砖区 → BrickDirectory → FEC 表（`fec_table_offset = brick_dir_offset + 16×total_bricks`、`fec_table_offset + fec_table_len = key_slots_offset`）→ KeySlot 区 →（如签名）SignatureBlock → 超块主/镜像。`flags.bit1=1`，`fec_table_offset/len/hash` 填实；签名/FEC 可同时使用，签名仍覆盖 `superblock[0..272)`（含 FEC 字段），验签顺序先签名后 `sb_mac`（见 E-M3-03.4）。
+- **默认与兼容**：不加 `--fec` 时 `flags.bit1=0`、无 FEC 表、无 PARITY 砖、`manifest_brick = D`，输出与 M2 默认逐字节一致。`--fec` 可与 `--plaintext`/口令/密钥文件/收件人/`--sign-key`/`--compete`/`--isolate`/`--dedupe`（no-op）/`--dict auto` 同用；`pakt sign` 对已有 FEC 归档按 E-M3-03.3 保留前缀（含 FEC 表）重签，支持无签名或有签名 FEC 归档。
+- **编码器内存**：流式打包按条带增量累积 `r × L` 奇偶字节（随最大数据砖长度增长；最坏 `r=8,L=20 MiB` 为 160 MiB）加当前砖缓冲；该内存不是解码契约，不计入 `max_decoder_mem_kib`；仅在显式 `--fec` 时发生。性能/体积声明须等 S2f 按原始 JSON+5 次中位实测，不在 S2a 宣称。
+
+#### E-M3-04.3 CLI 冻结与 `repair` 语义
+
+- **`pakt pack ... --fec` 语法**：
+  - `--fec`（无值）等价 `--fec=16,2`；`--fec=K,R` 自定义；`K,R` 为十进制无符号整数，恰好一个逗号，不允许空格/正负号/其他分隔；`k∈[4,64]`、`r∈[1,8]`、`k+r≤255`。重复出现 `--fec`/`--fec=...`（含与 bare 混用）或语法/范围非法 → `E_ARG`；`--fec` 后不消费下一个独立参数（避免与 INPUT 歧义），`pakt pack --fec 8,2 ...` 中的 `8,2` 仍按输入路径解析。
+  - `--fec` 默认关；若最终没有任何条带（无数据砖/每段均不足 k）→ `E_ARG`，失败不留半成品。`pakt --help`/`pack --help` 需列出 `--fec` 与 `--fec=K,R`。
+- **`pakt repair` 语法**：
+  `pakt repair ARCHIVE (--missing IDX [--missing IDX ...] | (--plaintext | -p PASS | --password-file F | --identity KEYFILE))`
+  - **模式判定**：显式提供任一秘密选项（`--plaintext`/`-p`/`--password-file`/`--identity`）为**有密钥模式**；无任何秘密选项为**无密钥模式**。`repair` 不因环境变量 `PAKT_PASSWORD` 自动切换模式（无密钥模式必须无秘密选项）。`ARCHIVE` 必须恰一个位置参数；不接受 `-o`/`--dry-run`/`--threads`（未知选项 `E_ARG`）；`ARCHIVE` 必须为常规文件且拒绝符号链接（否则 `E_ARG`，不修改）。
+  - **无密钥模式**：必须至少一个 `--missing IDX`，每项为十进制 u64 砖号；重复（按数值）/超出 `total_bricks`/不属于任何 FEC 条带（含清单砖、未覆盖尾砖、字典砖等）→ `E_ARG`。无密钥模式**不自动检测**静默位翻转；`--missing` 即调用方声明的已定位擦除位置。若归档带签名（flags.bit0=1），先验签（结构/指纹/双签失败按 E-M3-03.4：结构 `E_FORMAT`、验签 `E_SIGNATURE`）；若归档无签名则仅做结构/哈希一致性校验。无密钥路径执行 `validate_offsets`、目录/FEC 表/槽区 hash 与目录↔FEC 表/目录砖头↔砖偏移等不依赖密钥的静态交叉校验（不要求解清单，故跳过清单 META/固实组解码校验），不验证 `sb_mac`/砖 AEAD/`parity_mac`。对列出砖所在条带：总缺失数（data+parity）≤r 时用任一 k 个幸存块擦除译码恢复全部缺失块；恢复数据块按目录 `stored_len` 截断，重建 16 B 砖头（`brick_index`、目录 `stored_len`/`flags`/`reserved`），写回原砖偏移；恢复后重算全部 N 块砖的 Merkle 根，必须等于超块 `merkle_root`，否则按 `E_MERKLE` 失败且不发布（原归档不变）。列出砖的原字节不要求可读：暂存副本按目录偏移跳过这些砖区间并写入恢复字节。
+  - **有密钥模式**：禁止同时给 `--missing`（`E_ARG`）；先按既有顺序解锁并完成签名（如有）→ `sb_mac` → 目录/FEC 表/槽区 hash → 静态目录/FEC 表/清单/SOLID 校验。损坏定位：
+    1. 以目录条目（受 `brick_dir_hash`/`sb_mac` 保护）为准构造期望 16 B 砖头；读取该砖 payload 按目录偏移与 `stored_len`，先尝试用期望砖头 AEAD 打开。若 AEAD 成功但实际砖头与目录不一致，标记该砖头需重建；若 AEAD 失败，计为数据砖擦除。
+    2. 用 `parity_mac` 校验全部 r 块 parity payload（裸奇偶字节，不含砖头）。砖头损坏或缺失单独检测，不影响 payload MAC 判定；parity payload 或砖头损坏可由数据砖重算修复。
+    3. 每条带：设数据擦除数 e。若 `parity_mac` 通过且 `e≤r`：去擦除恢复缺失数据 payload，再对恢复后的数据砖用期望砖头做 AEAD 复验，失败→`E_BRICK_AUTH`；成功则重建数据砖头+payload，并保持/重算 parity 字节与砖头（重算结果须与通过 MAC 的原 parity 字节一致）。若 `parity_mac` 失败：当 `e=0`（全部 k 个数据砖 AEAD 通过）时由 k 个数据砖重算全部 r 个 parity payload 与砖头（重算后 `parity_mac` 必须与 FEC 表记录一致，否则 `E_BRICK_AUTH`）；当 `e>0` 时 parity 不可信且无法安全恢复数据→`E_BRICK_AUTH`。若 `e>r`→`E_FORMAT`。全条带无损坏则该条带不改写。
+    4. 全部条带处理完后，对暂存副本执行完整有密钥校验（有签名验签、`sb_mac`、三个结构 hash、目录/FEC 表/清单/SOLID、全部非 PARITY 砖 AEAD、全部 `parity_mac`、Merkle 根）；任一失败返回对应错误码（最终 Merkle 不符 `E_MERKLE`），丢弃暂存副本、原归档不变。
+  - **原地落盘与原子性**：`repair` 只允许改写既有砖的 16 B 砖头/payload 字节；不得改变文件长度、砖号、砖偏移、`stored_len`、目录、FEC 表、清单、签名块、超块主/镜像字节（砖头恢复后的字节等于目录/原值）。实现采用同目录临时副本 + 完成后原子替换原路径；Unix 保留源文件权限位；失败清理临时文件且原文件保持逐字节不变。目标不可写/空间不足/替换失败按 CLI I/O 错误（退出码 2）返回；成功时标准输出严格为：
+    - 有密钥：`repaired <N> brick(s) in <ARCHIVE> (keyed; archive verified)`（N 为实际改写的砖数，已完整复验通过）。
+    - 无密钥：`repaired <N> brick(s) in <ARCHIVE> (no-key: structural repair only; authenticity not verified)`（不得出现“归档完好/verified”等表述）。
+  - **边界**：无密钥不提供真实性，无法发现未列入 `--missing` 的静默损坏（由最终 Merkle 根只能发现与超块记录不一致，不能证明超块本身未被改写）；目录/FEC 表/超块/清单损坏不属于 `repair` 修复范围，按结构/hash 错误失败；需要新砖号/追加新世代的迁移路径明确不支持。
+
+#### E-M3-04.4 校验顺序、预算与错误映射（全部沿用既有 22 码）
+
+- **校验顺序**：尾部超块选择 → 基础字段/布局 `validate_offsets`（含新 `fec_table_len` 规则）→ 世代链 → 解锁 KeySlot（错误秘密 `E_UNLOCK_FAILED`）→ 签名（如有；结构 `E_FORMAT`、验签 `E_SIGNATURE`）→ `sb_mac`（`E_SB_MAC`）→ `brick_dir_hash` → `fec_table_hash`（无 FEC 时非零 hash 仍按现有 `E_HASH_MISMATCH`）→ `key_slots_hash` → 静态目录（PARITY 规则）→ FEC 表解析/跨字段（含尚未解密的目录/表区间检查）→ 清单解码与 META 复核 → 扩展表引用检查（EXTENTS/SOLID/DICTS 不得引用 PARITY 砖；FEC 条带数据区间不得部分/跨固实组）→ 逐砖读取：非 PARITY 按现有预算/AEAD/帧解码，PARITY 校验砖头与目录/表一致并流式计算 Merkle 叶 → 每条带 `parity_mac` 校验（有 DEK 的所有完整校验路径）→ Merkle 根 → `--expect-root`/`--trust`。`verify`/`list`/`extract`/`sign` 均走完整校验，故有密钥时都校验 `parity_mac`；`inspect` 保持只读超块字段不解析 FEC 表。
+- **PARITY 与预算**：`max_decoder_mem_kib` 定义不变（任意单个非 PARITY 砖解码峰值工作内存上界）；PARITY 砖不加密不打开 AEAD，完整校验以 `FecStreamChunk = 65,536 B` 分块读取并更新 Merkle/`parity_mac`，该 64 KiB 缓冲不计入 `max_decoder_mem_kib`。`repair` 单线程、按列分块 `FEC_REPAIR_CHUNK_LEN = 65,536 B` 处理每条带，修复工作内存上界 = 已解析 FEC 表 `fec_table_len` 字节 + `(k+r)×65,536` 字节（`k+r≤72`，≤4,608 KiB）+ 固定小结构/64 KiB 读写缓冲；不计入 `max_decoder_mem_kib`，不新增 CLI 预算开关；分配失败经 `try_reserve` 返回 `E_LOCAL_BUDGET`。无密钥修复与有密钥修复均遵守该分块口径。
+- **错误映射表（触发条件 → 错误码；S2b–S2f 逐条断言测试名）**：
+
+| 触发条件 | 错误码 | 断言位置/说明 |
+|---|---|---|
+| `pack --fec`/`--fec=...` 语法/范围/重复非法，或最终无任何可建条带（无数据砖或每段不足 k） | `E_ARG` (0x14) | CLI pack 测试；失败不留输出 |
+| `repair` 非 FEC 归档（flags.bit1=0）；无密钥无 `--missing`；有密钥带 `--missing`；`--missing` 重复/非数字/越界/不属于任何条带；`--dry-run`/`--threads` 等未知选项；`ARCHIVE` 符号链接/非常规文件 | `E_ARG` (0x14) | CLI repair 测试；不修改原文件 |
+| `flags.bit1` 与 `fec_table_offset/len` 不等价；`fec_table_len` <68 或 `%64 !=4`；无 FEC 时 `fec_table_len != 0`；FEC 段偏移不按 §4.10 首尾相接 | `E_FORMAT` (0x01) | `Superblock::validate`/`validate_offsets` 单测 |
+| `fec_table_hash != BLAKE3(FEC 表)`，或无 FEC 时 `fec_table_hash != 0³²` | `E_HASH_MISMATCH` (0x0A) | hash 校验路径（保持既有 no-FEC 语义） |
+| FEC 表声明 `entry_count != (fec_table_len−4)/64`、表内截断/多余字节、`reserved!=0`、`block_len∉[16,20MiB]`、`block_len≠max(数据砖 stored_len)`、`data_start/parity_start` 越界/溢出/区间相互重叠或与清单砖重叠、条带引用数据砖带 PARITY flags 或 parity 砖不带 PARITY flags、存在未被任何条带引用的 PARITY 砖、跨/部分跨固实组、EXTENTS/SOLID/DICTS/CHUNKS 引用 PARITY 砖 | `E_FORMAT` (0x01) | `pakt-spec` FEC 表单测、`layout`/`archive`/`vectors_v8` 负向 |
+| FEC 表 `stripe_id` 重复或非严格升序 | `E_CANON` (0x06) | FEC 表解析单测/负向向量 |
+| 砖头与目录条目 `brick_index`/`stored_len`/`flags`/`reserved` 不一致（含 PARITY 砖）；无 FEC 时目录条目带 PARITY flag；未知砖 flags/reserved 非 0 | `E_BRICK_HEADER` (0x0C) | 既有 `read_brick_header` + 新增 PARITY 用例 |
+| 有密钥完整校验时 `parity_mac` 与 r 块 parity payload 连接不符 | `E_BRICK_AUTH` (0x0D) | `verify`/`list`/`extract`/`sign` 负向；T12 |
+| 非 PARITY 砖 payload AEAD 失败（既有） | `E_BRICK_AUTH` (0x0D) | 既有路径回归 + FEC 归档负向 |
+| 有密钥 `repair`：`parity_mac` 失败且存在数据擦除 e>0；或恢复数据砖 AEAD 复验失败；或 recompute parity 后 MAC 仍不符 | `E_BRICK_AUTH` (0x0D) | CLI repair 负向，原文件不变 |
+| `repair`：某条带缺失/损坏数据块 >r 或幸存块 <k（无密钥 `--missing` 计数 >r 同） | `E_FORMAT` (0x01) | 无密钥/有密钥 repair 负向 |
+| `repair`：无密钥恢复后 Merkle 不符（错误缺失列表或存在未列出的静默损坏）；或有密钥最终复验 Merkle 不符 | `E_MERKLE` (0x12) | repair 负向，原文件不变/临时副本清理 |
+| 有密钥 `repair`：错误口令/身份 → `E_UNLOCK_FAILED`；有签名归档验签失败 → `E_SIGNATURE`；正确签名但 `sb_mac` 错 → `E_SB_MAC`；目录/FEC/槽 hash 错 → `E_HASH_MISMATCH` | 0x09 / 0x16 / 0x0B / 0x0A | 沿用 E-M3-03.4 顺序，先于任何写盘 |
+| `repair` 目标不可写/空间不足/原子替换失败 | CLI I/O 错误，退出码 2 | 不留半成品，原文件不变 |
+| 无密钥 `repair` 对签名归档签名结构非法/验签失败 | `E_FORMAT` / `E_SIGNATURE` | 先验签后修复 |
+
+#### E-M3-04.5 `vectors/v8`、测试、fuzz 与验收
+
+- **测试矩阵**：
+  - RS/GF 单测：规范向量 `(01,02,03,04)→(D6,36)`、`(FF,00,AA,55)→(58,BD)`；`k=4..64/r=1..8` 代表组合随机擦除 ≤r 恢复；仅数据缺失、仅 parity 缺失、数据+parity 混合缺失；>r/幸存 <k 失败。
+  - 格式/跨字段单测：FEC 表编解码严格布局与 `4+64N` 长度；`stripe_id` 顺序；`block_len`/范围/重叠/清单/SOLID 边界；PARITY 砖头/目录/flags；超块 flags/offset/hash 规则变更（更新旧多重 64 断言）。
+  - CLI 集成：`pack --fec` 默认关及默认字节回归；k=4,r=2 砖布局（数据→parity→manifest）、`manifest_brick`、目录/Merkle/FEC 表/`parity_mac`；`--fec` 裸默认 16,2 与 `--fec=4,2`；`--fec` 无条带 `E_ARG`；`--sign-key` 与 `pakt sign` 对 FEC 归档；`verify`/`list`/`extract` FEC 正向；`repair` 无密钥显式缺失（数据/parity/混合/多砖/单砖，恢复后与原文逐字节一致）、错误缺失列表 `E_MERKLE` 且原文件不变、>r `E_FORMAT`；有密钥数据 payload 损坏、砖头损坏、parity payload/砖头损坏、混合损坏、错误密码/签名/结构/hash、成功后有完整复验与 stdout 口径；`cfg(unix)` 权限保留/符号链接拒绝由 WSL 实跑。
+  - 固实组：覆盖“条带不跨固实组”；`--dict auto --fec` 字典砖在默认 k 下未被覆盖且不导致错误（明确断言）。
+  - 既有回归：`docs/spec-pakt-1.md`、`vectors/v0..v7`、M2/M3-S1 默认字节/行为/错误码不变。
+- **`vectors/v8` 计划（S2f 落盘 `vectors/v8/`，含 `MANIFEST.txt`/README）**：
+  - `v800_fec_archive_basic.json`：k=4,r=2、≥2 条带、块长度不等的合法 FEC 归档（固定元数据/固定时间/UUID 以便字节可复现）；含 FEC 表、PARITY 砖、目录、Merkle、`parity_mac`、超块 flags/hash/偏移。
+  - `v801_fec_signed_archive.json`：FEC + `PAKSIGN1` 双签合法归档；验签+FEC 表/parity_mac。
+  - `v802_fec_tail_uncovered.json`：k=4,r=1，含不足 k 的尾砖不进入 FEC 表；验证 `manifest_brick` 在 parity 之后、尾砖不被条带引用。
+  - `v803_fec_repair_positive.json`：由 V8.00 派生的受损归档（数据 payload 单字节翻转 + parity 砖头单字节损坏），给出无密钥 `--missing` 列表与期望“修复后 SHA-256 = V8.00 归档字节”；覆盖有密钥自动定位/修复。
+  - `v804_fec_structural_negative_blocks.json`：FEC 表/砖头/flags/offset/hash/stripe 顺序/区间重叠/清单/固实组边界等结构负向块与期望错误码。
+  - `v805_fec_mac_and_repair_failures.json`：`parity_mac` 篡改、超 r 擦除/不可恢复、错误缺失列表导致 `E_MERKLE` 等负向与期望错误码。
+  - 独立 Python `tools/verify_vectors_v8.py`（不调用 Rust）：纯 Python 实现 GF(2^8)/RS 编解码、FEC 表解析/校验、`parity_mac`（HKDF 用标准库，BLAKE3 复用独立实现）、Merkle 重算、修复重建；V8.01 签名验证复用 v7 独立 Ed25519/ML-DSA 实现；逐条检查期望错误码/恢复字节。
+- **fuzz**：新增确定性入口 `fuzz-fec-table`（随机/变异 FEC 表字节按长度与字段边界解析/校验）与 `fuzz-fec-repair`（随机小型 k/r/L/缺失组合运行 RS 擦除译码并检查不 panic/不越界），各 `≥10^6` 次无 panic（`--profile fuzz`），不宣称 coverage-guided/24h。
+- **验收**：M3-A3；错误码映射逐条进入 `docs/错误码负向覆盖表-v2.md`；性能/体积/内存声明仅在 S2f 以原始 JSON+5 次中位给出，区分共享 VM/热缓存边界。
+
+#### E-M3-04.6 落实记录
+
+待 M3-S2b–S2f 实现、生成 `vectors/v8` 后回填（当前仅 E-M3-04 文档冻结；未改源码/依赖/冻结向量/错误码）。
 ### E-M3-05 rekey、追加世代与 `--shred-old-slot`（待 M3-S3 冻结精确字节/CLI）
 
 M3-S0 已确认的边界（设计参考规格 v0.7 §4.1/§4.4/§4.10/§5.1）：

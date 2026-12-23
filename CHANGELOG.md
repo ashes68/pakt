@@ -4,6 +4,14 @@
 
 ## M3（2026-12-23 ~ ）— 安全能力首批：签名 / FEC·repair / rekey
 
+### M3-S2a FEC/repair 设计冻结（E-M3-04）（2026-12-23，仅文档）
+
+- 在 `docs/Pakt-M3-勘误-v0.3.md` 将 E-M3-04 由草案冻结为可执行规范：冻结 GF(2^8)（0x11D/α=2）系统 RS(k+r,k) 与 `k∈[4,64]`/`r∈[1,8]`、FEC 表 `u32 entry_count + entry_count×64B`（总长 `4+64N`，处置规格 v0.7 §4.10“64 的整数倍”冲突；bit1=1 要求 `entry_count≥1`、`len≥68` 且 `%64==4`）、`parity_mac` 计算、`stripe_id` 由 0 递增。
+- 冻结 `pack --fec`/`--fec=K,R`（bare 默认 `16,2`）、条带按固实组/非固实连续段切分（不跨段、不足 k 的尾段不建条带、无任何条带报 `E_ARG`）、数据砖→PARITY 砖→清单砖布局（`manifest_brick=D+S×r`、`parity_start_brick=D+j×r`、PARITY 砖头 `flags=0x0001/stored_len=L`）、`pakt sign` 保留 FEC 表重签、签名+FEC 验签顺序沿用 E-M3-03.4。
+- 冻结 `pakt repair ARCHIVE`：无密钥模式必须显式 `--missing IDX`（可重复、只修已定位擦除、不自动检测静默翻转、不验 `parity_mac`/AEAD、最终按超块 `merkle_root` 校验；带签名先验签）；有密钥模式禁止 `--missing`，以目录预期砖头 AEAD 定位数据损坏、`parity_mac` 校验 parity payload，覆盖数据/砖头/parity 损坏修复；同目录临时副本+完整复验后原子替换、失败原文件不变；成功 stdout 区分 `keyed; archive verified` 与 `no-key: structural repair only; authenticity not verified`；不支持 `--dry-run`/`--threads`，拒符号链接/非常规文件。
+- 冻结校验顺序、`max_decoder_mem_kib` 口径（不变；PARITY 以 64 KiB 分块流式读取不计入）、`repair` 单线程 64 KiB 列分块工作内存上界 `fec_table_len + (k+r)×65,536 B`（≤4,608 KiB + 固定结构）、错误映射表（仅既有 22 码）及 `vectors/v8`（V8.00–V8.05 计划）、独立 Python `verify_vectors_v8.py`、`fuzz-fec-table`/`fuzz-fec-repair` 计划。
+- 同步 `docs/M3范围冻结-v1.md`（S2 进行中：S2a 完成）、`docs/开发节奏与实施计划-v2.md`（S2a 完成，S2b 下一步）、`docs/错误码负向覆盖表-v2.md`、README、本文件、`docs/开发进度.md`；仅文档变更，未改源码/依赖/`docs/spec-pakt-1.md`/`vectors/v0..v7`/22 错误码，未生成 `vectors/v8`，E-M3-05 仍待 S3 冻结。尚未推送远程。
+
 ### 推送与后续开发节奏规划（2026-12-23）
 
 - 已推送 `c905d5b`（规划—实现差异核查收口）至 `origin/main`；CI run `51242018610`（创建 03:54:56Z、完成 04:00:06Z）的 `gate (windows-latest)`、`gate (ubuntu-latest)`、`supply-chain` 三作业全部 `success`。
