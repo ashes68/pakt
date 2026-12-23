@@ -9,6 +9,7 @@
 pub mod aead;
 pub mod brick;
 pub mod derive;
+pub mod fec;
 pub mod hash;
 pub mod identity;
 pub mod kdf;

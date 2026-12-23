@@ -752,12 +752,14 @@ fn cli_signed_tamper_and_error_order() {
     assert!(stderr(&out).contains("E_SB_MAC"), "{}", stderr(&out));
 
     // FEC archives remain rejected before M3-S2 for verify/sign.
+    // Use a structurally valid 4+64N table length (68) so the historical
+    // E_SUITE_UNSUPPORTED placeholder still wins over format rejection.
     let mut raw = unsigned_bytes.clone();
     let mut sb = superblock_primary(&raw).to_vec();
     let old_flags = u32::from_le_bytes(sb[12..16].try_into().unwrap());
     sb[12..16].copy_from_slice(&(old_flags | 2).to_le_bytes());
     sb[116..124].copy_from_slice(&1u64.to_le_bytes());
-    sb[124..128].copy_from_slice(&64u32.to_le_bytes());
+    sb[124..128].copy_from_slice(&68u32.to_le_bytes());
     refresh_sb_crc(&mut sb);
     write_sb_pair(&mut raw, &sb);
     let fec = dir.path().join("fec.pakt");

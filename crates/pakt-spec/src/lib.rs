@@ -22,6 +22,7 @@ pub mod consts;
 pub mod crc32c;
 pub mod directory;
 pub mod error;
+pub mod fec;
 pub mod frame;
 pub mod keyslot;
 pub mod manifest;

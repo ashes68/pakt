@@ -233,7 +233,12 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
 
 #### E-M3-04.6 落实记录
 
-待 M3-S2b–S2f 实现、生成 `vectors/v8` 后回填（当前仅 E-M3-04 文档冻结；未改源码/依赖/冻结向量/错误码）。
+- **2026-12-23 M3-S2b（纯数学与格式层，已完成；本地提交，未推送）**：
+  - `crates/pakt-spec/src/fec.rs`：GF(2^8)（0x11D、α=2）乘法/求逆、系统 RS `parity_matrix`/`encode_parity_chunk`/`encode_parity`、`ErasurePlan`（按升序取前 k 个幸存位置预计算 Lagrange 系数，`recover_chunk` 分块恢复）与 `decode_erasures`；`FecTableEntry`/`FecTable` 64 B 条目与 `4+64N` 表编解码、严格 `stripe_id` 升序（重复/递减 `E_CANON`）、`validate_directory_layout` 静态校验（数据/参数/块长范围、目录数=total_bricks、`manifest_brick` 紧接数据+PARITY 且清单末尾=total_bricks、数据区间不重叠且在数据区、PARITY 连续按条带排列且目录 flags/stored_len 一致、无未引用 PARITY、`block_len=max(数据 stored_len)`；SOLID 组/清单语义交叉检查留 S2d）；`parity_brick_header` 构造并校验 `flags=0x0001/reserved=0/stored_len∈[16,20MiB]`。
+  - `crates/pakt-spec/src/superblock.rs`：`Superblock::validate` 的 FEC 长度规则改为 `flags.bit1=1 → len>=68 && (len-4)%64==0`；更新旧 FEC 偏移单测（68 B 表）并新增长度正负向单测。`crates/pakt-crypto/src/fec.rs`：`ParityMacHasher` 流式 keyed BLAKE3（派生 `K_fec` 后清零临时 key）、一次性 `parity_mac` 与常量时间 `verify_parity_mac`（形状/块长非法 `E_FORMAT`，MAC 不符 `E_BRICK_AUTH`）；明文零 DEK 同公式。
+  - 验证：规范向量 `(01,02,03,04)→(D6,36)`、`(FF,00,AA,55)→(58,BD)` 通过；`k∈{4,7,16,32,64}` × `r∈{1,2,3,4,6,8}` 代表组合随机数据编码 + 缺失 ≤r/混合数据 parity 恢复、>r/坏形状拒绝、GF 域律与逆元、FEC 表严格字节/非法字段/顺序/静态布局负向、`parity_mac` 独立 Python 固定向量与流式/篡改负向。Windows workspace **272 tests**（255→272；新增 17），fmt/clippy `-D warnings` 通过；既有 CLI/默认字节/`vectors/v0..v7`/22 错误码未改（仅 S1 历史 FEC 占位测试把 64 改为合法 68 表长以保持 `E_SUITE_UNSUPPORTED`）。
+  - 边界与待办：本步仅库层，未接入 CLI 打包/读取/修复；`vectors/v8` 未生成；S2c–S2f 待办；未重跑 WSL/CI，未推送远程。
+- **M3-S2c–S2f**：待实现并回填。
 ### E-M3-05 rekey、追加世代与 `--shred-old-slot`（待 M3-S3 冻结精确字节/CLI）
 
 M3-S0 已确认的边界（设计参考规格 v0.7 §4.1/§4.4/§4.10/§5.1）：

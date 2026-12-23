@@ -12,6 +12,7 @@ use crate::consts::{
 };
 use crate::crc32c::crc32c;
 use crate::error::{ErrorCode, PaktError};
+use crate::fec::{FEC_TABLE_ENTRY_LEN, FEC_TABLE_HEADER_LEN};
 
 pub const SB_FLAG_SIGNED: u32 = 0x0000_0001;
 pub const SB_FLAG_FEC: u32 = 0x0000_0002;
@@ -141,10 +142,16 @@ impl Superblock {
             if self.fec_table_len != 0 {
                 return Err(format_err("fec_table_len must be 0 without FEC"));
             }
-        } else if self.fec_table_len < 64 || !self.fec_table_len.is_multiple_of(64) {
-            return Err(format_err(
-                "fec_table_len must be a non-zero multiple of 64",
-            ));
+        } else {
+            let header_len = FEC_TABLE_HEADER_LEN as u32;
+            let entry_len = FEC_TABLE_ENTRY_LEN as u32;
+            if self.fec_table_len < header_len + entry_len
+                || !(self.fec_table_len - header_len).is_multiple_of(entry_len)
+            {
+                return Err(format_err(
+                    "fec_table_len must equal 4 + 64 * N with N >= 1",
+                ));
+            }
         }
 
         if !PAD_UNITS.contains(&self.pad_unit) {
@@ -805,18 +812,37 @@ mod tests {
         let mut sb = m0_plain_superblock();
         sb.flags = SB_FLAG_PLAINTEXT | SB_FLAG_FEC | SB_FLAG_SIGNED;
         sb.fec_table_offset = 8288;
-        sb.fec_table_len = 64;
-        sb.key_slots_offset = 8352;
-        sb.signature_offset = 8415;
+        sb.fec_table_len = 68;
+        sb.key_slots_offset = 8356;
+        sb.signature_offset = 8419;
         sb.signature_len = 100;
-        // after slots = 8352 + 63 = 8415 = signature_offset;
-        // signature end = 8415 + 100 = 8515 = file_len - 1024 -> file_len 9539.
-        assert!(sb.validate_offsets(9539, 63).is_ok());
+        // after slots = 8356 + 63 = 8419 = signature_offset;
+        // signature end = 8419 + 100 = 8519 = file_len - 1024 -> file_len 9543.
+        assert!(sb.validate_offsets(9543, 63).is_ok());
 
         sb.signature_len = 99;
         assert_eq!(
-            sb.validate_offsets(9539, 63).unwrap_err().code,
+            sb.validate_offsets(9543, 63).unwrap_err().code,
             ErrorCode::Format
         );
+    }
+
+    #[test]
+    fn fec_table_len_requires_4_plus_64n() {
+        let mut sb = m0_plain_superblock();
+        sb.flags = SB_FLAG_PLAINTEXT | SB_FLAG_FEC;
+        sb.fec_table_offset = 8288;
+        for bad in [0u32, 4, 64, 67, 69, 128, 131, 132 + 1] {
+            sb.fec_table_len = bad;
+            assert_eq!(
+                sb.validate().unwrap_err().code,
+                ErrorCode::Format,
+                "len={bad}"
+            );
+        }
+        for good in [68u32, 132, 4 + 64 * 100] {
+            sb.fec_table_len = good;
+            assert!(sb.validate().is_ok(), "len={good}");
+        }
     }
 }

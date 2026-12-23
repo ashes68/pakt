@@ -4,6 +4,13 @@
 
 ## M3（2026-12-23 ~ ）— 安全能力首批：签名 / FEC·repair / rekey
 
+### M3-S2b 纯数学与格式层（2026-12-23，本地完成，未推送）
+
+- `pakt-spec::fec`：GF(2^8)（`0x11D`/α=2）乘法/求逆与系统 RS(k+r,k) 系数矩阵/单字节向量/分块编码；`ErasurePlan` 与 `decode_erasures`（≤r 擦除恢复、>r/幸存不足 k 拒绝）；FEC 表 64 B 条目与 `4+64N` 编解码、`stripe_id` 严格升序（`E_CANON`）、目录↔FEC 表静态布局校验（块长范围/`block_len=max(数据砖 stored_len)`/边界/重叠/清单位置/PARITY flags 与数量/无未引用 PARITY）；PARITY 砖头辅助构造。
+- `pakt-spec::superblock`：FEC 表长规则改为 `flags.bit1=1 → len>=68 && (len-4)%64==0`；同步旧 FEC 偏移/占位测试为合法 68 B 表长并补长度正负向单测。
+- `pakt-crypto::fec`：`ParityMacHasher` 流式 keyed BLAKE3（`K_fec(stripe_id)` 派生后清零临时 key）、一次性 `parity_mac` 与常量时间 `verify_parity_mac`（形状/块长非法 `E_FORMAT`、MAC 不符 `E_BRICK_AUTH`）；独立 Python 固定向量锁定。
+- 门禁：Windows workspace **272 tests**（255→272），`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、`git diff --check` 通过；未改 CLI 行为/默认字节/`docs/spec-pakt-1.md`/`vectors/v0..v7`/22 错误码，未生成 `vectors/v8`，未跑 WSL/CI；下一步 **M3-S2c `pack --fec` 写出**。
+
 ### M3-S2a FEC/repair 设计冻结（E-M3-04）（2026-12-23，仅文档）
 
 - 在 `docs/Pakt-M3-勘误-v0.3.md` 将 E-M3-04 由草案冻结为可执行规范：冻结 GF(2^8)（0x11D/α=2）系统 RS(k+r,k) 与 `k∈[4,64]`/`r∈[1,8]`、FEC 表 `u32 entry_count + entry_count×64B`（总长 `4+64N`，处置规格 v0.7 §4.10“64 的整数倍”冲突；bit1=1 要求 `entry_count≥1`、`len≥68` 且 `%64==4`）、`parity_mac` 计算、`stripe_id` 由 0 递增。

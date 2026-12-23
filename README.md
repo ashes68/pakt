@@ -8,8 +8,9 @@ Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：
 
 **2026-12-23 规划—实现差异核查收口**：解包补齐清单 `mode` best-effort 映射（Unix `mode & 0o777`、Windows 只读位，目录后序应用）；官方打包仍固定写 `0o644/0o755` 缺省，保持既有归档/向量字节不变。补齐 32 位 `compile_error!` 硬件守卫、根许可文件（CC-BY-4.0 / MIT / Apache-2.0 / NOTICE）与 `pakt 0.0.0-m3 (PAKT-1)` 版本标识；过滤器自动检测、`--allow-links`、私有实验槽进入 backlog 留痕。详见 [`docs/规划实现差异核查与处置-v1.md`](docs/规划实现差异核查与处置-v1.md)。
 
-**2026-12-23 M3-S2a：E-M3-04 冻结**：在 docs/Pakt-M3-勘误-v0.3.md 冻结 FEC 表 4+64N 字节布局（处置规格 §4.10 多重 64 冲突）、GF(2^8) RS(0x11D/α=2)、条带按固实组/连续段切分（数据砖→PARITY 砖→清单砖布局）、pack --fec/--fec=K,R（默认 16,2）、
-epair（无密钥显式 --missing；有密钥 AEAD 定位 + parity_mac 验证；同目录临时副本原子替换）、64 KiB 流式/分块预算、错误映射与 ectors/v8/fuzz 计划；仅文档冻结，未写 FEC 实现、未生成 ectors/v8，冻结规范/ectors/v0..v7/22 错误码未改。
+**2026-12-23 M3-S2a：E-M3-04 冻结**：在 [`docs/Pakt-M3-勘误-v0.3.md`](docs/Pakt-M3-勘误-v0.3.md) 冻结 FEC 表 `4+64N` 字节布局（处置规格 §4.10 多重 64 冲突）、GF(2^8) RS（0x11D/α=2）、条带按固实组/连续段切分（数据砖→PARITY 砖→清单砖布局）、`pack --fec`/`--fec=K,R`（默认 16,2）、`repair`（无密钥显式 `--missing`；有密钥 AEAD 定位 + `parity_mac` 验证；同目录临时副本原子替换）、64 KiB 流式/分块预算、错误映射与 `vectors/v8`/fuzz 计划；仅文档冻结，当时未写 FEC 实现/未生成 `vectors/v8`，冻结规范/`vectors/v0..v7`/22 错误码未改。
+
+**2026-12-23 M3-S2b：纯数学与格式层完成（本地，未推送）**：`pakt-spec::fec` 落地 GF(2^8) RS(k+r,k) 编码/擦除译码（规范向量 `(01,02,03,04)→(D6,36)`、`(FF,00,AA,55)→(58,BD)`）、FEC 表 64 B 条目/`4+64N` 表编解码、严格 `stripe_id` 升序（`E_CANON`）、目录↔FEC 表静态布局校验与 PARITY 砖头辅助；`Superblock::validate` 改为 `flags.bit1=1 → len>=68 && (len-4)%64==0`；`pakt-crypto::fec` 提供流式 `ParityMacHasher`、`parity_mac` 与常量时间 `verify_parity_mac`（独立 Python 固定向量锁定）。Windows workspace **272 tests**、fmt/clippy `-D warnings` 通过；仅库层，未改 CLI/默认字节/`vectors/v0..v7`/22 错误码，未生成 `vectors/v8`，未跑 WSL/CI；下一步 M3-S2c `pack --fec` 写出。
 
 ## M0 已实现
 
