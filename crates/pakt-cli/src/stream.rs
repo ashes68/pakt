@@ -1115,6 +1115,14 @@ struct UnlockedArchive {
     signature_fingerprint: Option<[u8; 32]>,
 }
 
+/// Validated keyed repair base: the existing unlock/verify prefix through
+/// manifest/FEC cross-field checks, without touching any brick payloads.
+pub(crate) struct RepairArchive {
+    pub directory: Vec<DirectoryEntry>,
+    pub fec_table: FecTable,
+    pub dek: Zeroizing<[u8; 32]>,
+}
+
 const FEC_STREAM_CHUNK: usize = 65_536;
 
 fn unlock_source<S: BrickSource + ?Sized>(
@@ -1248,6 +1256,31 @@ fn unlock_source<S: BrickSource + ?Sized>(
         directory,
         fec_table,
         signature_fingerprint,
+    })
+}
+
+pub(crate) fn unlock_for_repair<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+) -> Result<RepairArchive, PaktError> {
+    let UnlockedArchive {
+        sb,
+        dek,
+        directory,
+        fec_table,
+        ..
+    } = unlock_source(source, file_len, secret)?;
+    let Some(fec_table) = fec_table else {
+        return Err(err(ErrorCode::Arg, "repair requires a FEC archive"));
+    };
+    let manifest_raw = read_manifest_bytes(source, &sb, &dek)?;
+    let manifest = parse_owned_manifest(&manifest_raw, &sb)?;
+    validate_manifest_fec_cross_fields(&directory, Some(&fec_table), &manifest)?;
+    Ok(RepairArchive {
+        directory,
+        fec_table,
+        dek,
     })
 }
 

@@ -7,9 +7,17 @@
 //! after `open_brick` returns.
 
 use crate::{aead, derive};
+use chacha20::{
+    cipher::{KeyIvInit, StreamCipher},
+    Key as ChaChaKey, XChaCha20, XNonce,
+};
 use pakt_spec::brick::{BrickHeader, BRICK_FLAG_PARITY};
 use pakt_spec::consts::{AEAD_TAG_LEN, MAX_BRICK_STORED};
 use pakt_spec::error::{ErrorCode, PaktError};
+use poly1305::{
+    universal_hash::{KeyInit, UniversalHash},
+    Poly1305,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedBrick {
@@ -95,6 +103,111 @@ pub fn open_brick(
             ErrorCode::BrickAuth,
             "brick AEAD authentication failed",
         )),
+    }
+}
+
+/// Incremental XChaCha20-Poly1305 tag verifier for streaming brick repair.
+///
+/// This computes the exact same authentication tag as [`open_brick`] over
+/// `AAD_brick` and `ciphertext`, without retaining the plaintext or
+/// ciphertext in memory. Callers must feed exactly `stored_len - 16`
+/// ciphertext bytes and pass the trailing 16-byte tag to [`Self::verify`].
+pub struct BrickAeadVerifier {
+    mac: Poly1305,
+    pending: [u8; 16],
+    pending_len: usize,
+    expected_cipher_len: u64,
+    cipher_len: u64,
+    aad_len: u64,
+}
+
+impl BrickAeadVerifier {
+    pub fn new(dek: &[u8; 32], header: &BrickHeader) -> Result<Self, PaktError> {
+        if header.flags & BRICK_FLAG_PARITY != 0 {
+            return Err(PaktError::new(
+                ErrorCode::BrickHeader,
+                "PARITY brick has no AEAD payload",
+            ));
+        }
+        let aad = header.brick_aad()?;
+        let expected_cipher_len = header
+            .stored_len
+            .checked_sub(AEAD_TAG_LEN as u32)
+            .ok_or_else(|| {
+                PaktError::new(
+                    ErrorCode::BrickHeader,
+                    "brick payload is shorter than the AEAD tag",
+                )
+            })?;
+        let mut key = derive::brick_key(dek, header.brick_index)?;
+        let nonce = [0u8; 24];
+        let mut cipher = XChaCha20::new(ChaChaKey::from_slice(&key), XNonce::from_slice(&nonce));
+        let mut mac_key = [0u8; 32];
+        cipher.apply_keystream(&mut mac_key);
+        let mut mac = Poly1305::new(poly1305::Key::from_slice(&mac_key));
+        zeroize::Zeroize::zeroize(&mut mac_key);
+        zeroize::Zeroize::zeroize(&mut key);
+        mac.update_padded(&aad);
+        Ok(Self {
+            mac,
+            pending: [0u8; 16],
+            pending_len: 0,
+            expected_cipher_len: u64::from(expected_cipher_len),
+            cipher_len: 0,
+            aad_len: aad.len() as u64,
+        })
+    }
+
+    /// Feed the next ciphertext slice (never the tag) in payload order.
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        self.cipher_len = self.cipher_len.saturating_add(bytes.len() as u64);
+        if self.pending_len > 0 {
+            let take = (16 - self.pending_len).min(bytes.len());
+            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&bytes[..take]);
+            self.pending_len += take;
+            bytes = &bytes[take..];
+            if self.pending_len == 16 {
+                let block = poly1305::Block::from(self.pending);
+                self.mac.update(core::slice::from_ref(&block));
+                self.pending = [0u8; 16];
+                self.pending_len = 0;
+            }
+        }
+        while bytes.len() >= 16 {
+            let block = poly1305::Block::clone_from_slice(&bytes[..16]);
+            self.mac.update(core::slice::from_ref(&block));
+            bytes = &bytes[16..];
+        }
+        if !bytes.is_empty() {
+            self.pending[..bytes.len()].copy_from_slice(bytes);
+            self.pending_len = bytes.len();
+        }
+    }
+
+    /// Finalize the tag check; mismatch maps to `E_BRICK_AUTH`.
+    pub fn verify(mut self, expected_tag: &[u8; 16]) -> Result<(), PaktError> {
+        if self.cipher_len != self.expected_cipher_len {
+            return Err(PaktError::new(
+                ErrorCode::BrickHeader,
+                "brick ciphertext length does not match stored_len",
+            ));
+        }
+        if self.pending_len > 0 {
+            let block = poly1305::Block::from(self.pending);
+            self.mac.update(core::slice::from_ref(&block));
+        }
+        let mut lengths = [0u8; 16];
+        lengths[..8].copy_from_slice(&self.aad_len.to_le_bytes());
+        lengths[8..].copy_from_slice(&self.cipher_len.to_le_bytes());
+        let length_block = poly1305::Block::from(lengths);
+        self.mac.update(core::slice::from_ref(&length_block));
+        match self.mac.verify(poly1305::Tag::from_slice(expected_tag)) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(PaktError::new(
+                ErrorCode::BrickAuth,
+                "brick AEAD authentication failed",
+            )),
+        }
     }
 }
 
@@ -216,6 +329,49 @@ mod tests {
                 .unwrap_err()
                 .code,
             ErrorCode::BrickHeader
+        );
+    }
+
+    #[test]
+    fn streaming_tag_verifier_matches_open_brick() {
+        let dek = dek_pw();
+        let mut plain = vec![0u8; 4096];
+        plain[..5].copy_from_slice(b"hello");
+        let sealed = seal_brick(&dek, 3, 0, &plain).unwrap();
+        let cipher_len = sealed.payload.len() - 16;
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&sealed.payload[cipher_len..]);
+        for chunk_size in [1usize, 7, 16, 63, 1024] {
+            let mut verifier = BrickAeadVerifier::new(&dek, &sealed.header).unwrap();
+            for chunk in sealed.payload[..cipher_len].chunks(chunk_size) {
+                verifier.update(chunk);
+            }
+            verifier.verify(&tag).unwrap();
+        }
+        let mut verifier = BrickAeadVerifier::new(&dek, &sealed.header).unwrap();
+        verifier.update(&sealed.payload[..cipher_len - 1]);
+        verifier.update(&sealed.payload[cipher_len - 1..cipher_len]);
+        let mut bad_tag = tag;
+        bad_tag[0] ^= 1;
+        assert_eq!(
+            verifier.verify(&bad_tag).unwrap_err().code,
+            ErrorCode::BrickAuth
+        );
+        let mut verifier = BrickAeadVerifier::new(&dek, &sealed.header).unwrap();
+        let mut bad_payload = sealed.payload[..cipher_len].to_vec();
+        bad_payload[100] ^= 1;
+        verifier.update(&bad_payload);
+        assert_eq!(
+            verifier.verify(&tag).unwrap_err().code,
+            ErrorCode::BrickAuth
+        );
+        let mut wrong_header = sealed.header;
+        wrong_header.brick_index += 1;
+        let mut verifier = BrickAeadVerifier::new(&dek, &wrong_header).unwrap();
+        verifier.update(&sealed.payload[..cipher_len]);
+        assert_eq!(
+            verifier.verify(&tag).unwrap_err().code,
+            ErrorCode::BrickAuth
         );
     }
 

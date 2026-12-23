@@ -10,6 +10,7 @@ usage:
   pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--threads N]
   pakt inspect ARCHIVE [--all-fields]
   pakt verify  ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--expect-root HEX] [--trust HEX] [--threads N]
+  pakt repair  ARCHIVE (--missing IDX [--missing IDX ...] | (--plaintext | -p PASS | --password-file F | --identity KEYFILE))
   pakt list    ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--threads N]
   pakt keygen  --secret-out FILE [--public-out FILE]
   pakt sign-keygen --secret-out FILE [--fingerprint-out FILE]
@@ -17,7 +18,7 @@ usage:
   pakt bench   codec --input FILE --codec paktlz [--runs N] [--json]
   pakt --help | --version
 
-Password may also be supplied via PAKT_PASSWORD when no secret flag is given.";
+Password may also be supplied via PAKT_PASSWORD when no secret flag is given (not used by repair).";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
     let Some(command) = args.first() else {
@@ -38,6 +39,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         "extract" => cmd::extract::run(rest),
         "inspect" => cmd::inspect::run(rest),
         "verify" => cmd::verify::run(rest),
+        "repair" => cmd::repair::run(rest),
         "list" => cmd::list::run(rest),
         "keygen" => cmd::keygen::run(rest),
         "sign-keygen" => cmd::sign_keygen::run(rest),

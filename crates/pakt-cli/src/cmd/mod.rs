@@ -6,6 +6,7 @@ pub mod inspect;
 pub mod keygen;
 pub mod list;
 pub mod pack;
+pub mod repair;
 pub mod sign;
 pub mod sign_keygen;
 pub mod verify;
@@ -99,6 +100,46 @@ pub(crate) fn resolve_secret(
         read_password_file(Path::new(&path))?
     } else {
         return Err(CliError::arg("password mode required"));
+    };
+    if password.is_empty() {
+        return Err(CliError::arg("password must not be empty"));
+    }
+    Ok(ParsedSecret::Password(Zeroizing::new(password)))
+}
+
+/// Resolve an explicitly supplied secret for commands that must never fall
+/// back to `PAKT_PASSWORD` (for example `pakt repair` mode detection).
+pub(crate) fn resolve_explicit_secret(
+    plaintext: bool,
+    password: Option<String>,
+    password_file: Option<String>,
+    identity_file: Option<String>,
+) -> Result<ParsedSecret, CliError> {
+    let count = u8::from(plaintext)
+        + u8::from(password.is_some())
+        + u8::from(password_file.is_some())
+        + u8::from(identity_file.is_some());
+    if count != 1 {
+        return Err(CliError::arg(
+            "choose exactly one of --plaintext, -p/--password, --password-file, --identity",
+        ));
+    }
+    if plaintext {
+        return Ok(ParsedSecret::Plaintext);
+    }
+    if let Some(path) = identity_file {
+        return Ok(ParsedSecret::Identity(Box::new(read_identity_file(
+            Path::new(&path),
+        )?)));
+    }
+    let password = if let Some(pw) = password {
+        pw
+    } else if let Some(path) = password_file {
+        read_password_file(Path::new(&path))?
+    } else {
+        return Err(CliError::arg(
+            "choose exactly one of --plaintext, -p/--password, --password-file, --identity",
+        ));
     };
     if password.is_empty() {
         return Err(CliError::arg("password must not be empty"));
