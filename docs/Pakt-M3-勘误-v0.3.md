@@ -1,7 +1,7 @@
 # Pakt — M3 勘误与实施约定 v0.3
 
 日期：2026-12-23
-状态：草案（M3-S0 建立；**M3-S1 已按 E-M3-03 冻结并本地实现/验证**；E-M3-04/05 的字节/CLI/错误映射待 M3-S2/S3 实现前冻结；不修改任何既有冻结字节）
+状态：草案（M3-S0 建立；**M3-S1 已按 E-M3-03 冻结并完成实现/验证/推送，CI run `51231463344` 三作业全绿**；E-M3-04/05 的字节/CLI/错误映射待 M3-S2/S3 实现前冻结；不修改任何既有冻结字节）
 依据：`docs/Pakt-格式项目规划与技术规格-v0.7.md`、`docs/M3范围冻结-v1.md`、`docs/M2签核记录-v1.md`、`docs/Pakt-M2-勘误-v0.2.md`、`docs/M3交接清单-v1.md`
 
 规则：本文件只记录 M3 首批（签名、FEC/repair、rekey）的口径、字节冻结草案与实测结论；不修改 `docs/spec-pakt-1.md`、`vectors/v0..v6` 或 22 个冻结错误码。每个子步必须先冻结对应 E-M3 条目，再实现并生成新 `vector_set`。
@@ -10,7 +10,8 @@
 
 - 2026-12-23 M3-S0：建立本文件；登记 M3 首批范围边界（E-M3-01..07）；SignatureBlock、FEC/repair、rekey 的精确字节/CLI/错误映射分别列为 **待 M3-S1/S2/S3 冻结**；M3-S0 不写实现代码、不改依赖/规范/向量/错误码集合。
 - 2026-12-23 M3-S1 前置：**冻结 E-M3-03**（SignatureBlock 校验、`PAKSIGN1` 签名密钥文件、`sign-keygen`/`pack --sign-key`/`sign`/`verify --trust` 语义、签名写入顺序与错误映射）；实现与 `vectors/v7` 以本节为准。E-M3-04/05 仍未冻结。
-- 2026-12-23 M3-S1 落实：按 E-M3-03 实现 SignatureBlock/`PAKSIGN1`/双签验签/CLI 接入，落盘 `vectors/v7` 与独立 Python、CLI 负向测试与 `fuzz-signature-block`（10^6），错误码覆盖表更新为 22/22；本地门禁全过（251 tests）、`cargo deny` 四类 ok、`cargo audit` 86 deps 0 漏洞；`cfg(unix)` 符号链接用例留 Linux CI；未推送。详见 E-M3-03.6。
+- 2026-12-23 M3-S1 落实：按 E-M3-03 实现 SignatureBlock/`PAKSIGN1`/双签验签/CLI 接入，落盘 `vectors/v7` 与独立 Python、CLI 负向测试与 `fuzz-signature-block`（10^6），错误码覆盖表更新为 22/22；本地门禁全过（Windows 251 tests）、`cargo deny` 四类 ok、`cargo audit` 86 deps 0 漏洞；详见 E-M3-03.6。
+- 2026-12-23 M3-S1 闭合：已推送 `19c800b`/`d6324db` 至 `origin/main`；CI run `51231463344` 三作业全绿；本机 WSL Ubuntu-26.04 与云主机 Linux 实跑 `cargo test --workspace --locked` 255 passed / 0 failed（`cfg(unix)` 符号链接用例通过）、fmt/clippy/release、Rust/Python v0–v7、`fuzz-signature-block` 10^6 全过；M3-S2 与 M3-S3 待开始，E-M3-04/05 未冻结。
 
 ## 1. 基线与适用范围
 
@@ -126,13 +127,13 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
 
 `vectors/v7`（合法双签归档、单签/双签篡改、指纹不符、结构负向、签名覆盖 `sb_mac` 的 T22 相关负向、重复 `sign` 逐字节一致）；独立 Python 验签（不调用 Rust，Ed25519 + ML-DSA-65 + BLAKE3 指纹）；fuzz 入口解析签名块不 panic（≥10^6）；错误码负向覆盖表更新至 22/22 运行时显式断言；M3-A2。
 
-#### E-M3-03.6 落实记录（2026-12-23，本地实现与证据；未推送）
+#### E-M3-03.6 落实记录（2026-12-23，Windows 本地 + WSL Ubuntu + 云主机 Linux；已推送，CI run `51231463344` 全绿）
 
 - 依赖与许可证：精确 pin `ed25519-dalek = "=3.0.0"`、`ml-dsa = "=0.1.3"`（新增传递依赖进入 `Cargo.lock`，`cargo audit` 82→86 crate、0 漏洞；`cargo-deny check` 四类 ok，`sha2 0.10.9`/`0.11.3` 重复依赖按既有 `multiple-versions = "warn"` 策略仅告警）；未手写密码原语。`pakt-crypto/src/signature.rs` 使用确定式 Ed25519 与 ML-DSA-65 签名，并实现 `PAKSIGN1` 编解码/生成/校验（Unix 新建文件 0600、同一路径 `E_ARG`、拒绝符号链接）；`pakt-spec/src/signature.rs` 实现 5405 B `SignatureBlock` 严格编解码/结构校验。
 - 运行时/CLI：`crates/pakt-cli/src/signature.rs` 统一归档签名验证（先解锁→签名块结构→指纹/双签→`sb_mac`；无签名直走 `sb_mac`）；`sign-keygen`、`sign`、`pack --sign-key`、`verify --trust` 接线；`sign` 仅支持输出到新文件原子落盘、同路径 `E_ARG`、失败不写半成品、重复对同一归档签名逐字节一致、支持 generation≥1（无 FEC）；`verify` 有签名输出追加 `key_fingerprint: <64 hex>` 与 `signature_trusted: true|false`，无签名保持旧输出；`list`/`extract` 验签但不改输出格式，`inspect` 只展示不验签；带 FEC 标志归档在 S1 仍 `E_SUITE_UNSUPPORTED`（exit 7）。
 - 向量/独立实现：`crates/pakt-conformance/src/vectors_v7.rs` 生成 `vectors/v7/`（V7.00 合法签名归档 27,212 B/`signature_offset=20783`/flags 9/指纹 `6ac4905d…f6605`；V7.01 Ed25519 签名单字节翻转；V7.02 ML-DSA-65 单字节翻转；V7.03 指纹翻转；V7.04 结构负向块与 `PAKSIGN1` 负向；V7.05 signed T22；V7.06 重签确定性）；`tools/verify_vectors_v7.py` 以纯 Python 独立实现 Ed25519（RFC 8032）与 ML-DSA-65（FIPS 204）验签及指纹/结构/负向检查（不调用 Rust/第三方密码库），`python tools/verify_vectors_v7.py vectors/v7` → `ALL 7 V7 VECTORS OK`（约 0.45 s）；`pakt-vectors check` v0–v7 全过，v0–v6 原样未改。
-- 测试/fuzz/门禁：新增 CLI 签名集成测试 7 项（Windows 本地实跑 6 项，`cfg(unix)` 符号链接用例留 Linux CI）、`pakt-spec`/`pakt-crypto` 签名单测与 v7 单测；workspace `cargo test --workspace --locked --offline` **251 passed, 0 failed**（较 M2 基线 239 +12）；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo build --release --workspace --locked --offline`、`actionlint`、`git diff --check` 通过；release CLI 手工冒烟（`pack`/`sign-keygen`/`pack --sign-key`/`sign`/`verify --trust`）通过。新增 `fuzz-signature-block` 入口（`pakt-fuzz` 新 bin），`target/fuzz/fuzz-signature-block.exe 1000000 0x50414b5400000007` → `iterations=1000000 elapsed_ms=10290 max_len=5405 status=ok`。
-- 边界：签名只证明当前超块来源/完整性，不防整档回滚/截断；`--trust` 仅身份信任判定、不替代完整性验签；`verify`/`list`/`extract` 验签依赖 DEK 解锁，因此错密码先于验签报 `E_UNLOCK_FAILED`；`pack --sign-key` 与独立 `pack` 后 `sign` 的归档字节不可直接比较（随机元数据不同），确定性口径仅“同归档同钥重复 `sign` 逐字节一致”；Android/macOS/iOS 未编译未实机；M3-S1 尚未推送。
+- 测试/fuzz/门禁：新增 CLI 签名集成测试 7 项（Windows 本地实跑 6 项，`cfg(unix)` 的 `cli_sign_keygen_and_sign_input_reject_symlinks` 已由 WSL Ubuntu-26.04、云主机 Linux 与 ubuntu-latest CI 实跑通过）、`pakt-spec`/`pakt-crypto` 签名单测与 v7 单测；Windows workspace `cargo test --workspace --locked --offline` **251 passed, 0 failed**（较 M2 基线 239 +12），Linux workspace **255 passed, 0 failed**；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo build --release --workspace --locked`、`actionlint`、`git diff --check` 通过；release CLI 手工冒烟（`pack`/`sign-keygen`/`pack --sign-key`/`sign`/`verify --trust`）通过。新增 `fuzz-signature-block` 入口（`pakt-fuzz` 新 bin），Windows `target/fuzz/fuzz-signature-block.exe 1000000 0x50414b5400000007` → `iterations=1000000 elapsed_ms=10290 max_len=5405 status=ok`；WSL Linux `elapsed_ms=10572`、云主机 Linux `elapsed_ms=9179`。CI run `51231463344`（创建 02:47:43Z、完成 02:55:09Z）三作业全绿：supply-chain 02:48:12Z、ubuntu-latest 02:52:27Z、windows-latest 02:55:09Z。
+- 边界：签名只证明当前超块来源/完整性，不防整档回滚/截断；`--trust` 仅身份信任判定、不替代完整性验签；`verify`/`list`/`extract` 验签依赖 DEK 解锁，因此错密码先于验签报 `E_UNLOCK_FAILED`；`pack --sign-key` 与独立 `pack` 后 `sign` 的归档字节不可直接比较（随机元数据不同），确定性口径仅“同归档同钥重复 `sign` 逐字节一致”；Android/macOS/iOS 未编译未实机；M3-S2/S3 尚未开始。
 
 ### E-M3-04 FEC 表、RS(2^8) 条带与原地 repair（待 M3-S2 冻结精确字节/CLI）
 
