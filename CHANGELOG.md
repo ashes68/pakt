@@ -4,14 +4,15 @@
 
 ## M2（2026-12-22 ~ ）— 压缩竞争力 + 收件人路径
 
-### M2-S8 全量回归、基准汇总、M2 本地签核与 M3 交接（2026-12-23，本地完成；已本地提交、未推送；A11 待远程 CI）
+### M2-S8 全量回归、基准汇总、M2 签核与 M3 交接（2026-12-23，已推送 `f41d33f`；CI run `51217081319` 全绿，M2 关闭）
 
 - 本地全量门禁（Windows 10 19045 / rustc 1.100.1 / `--locked --offline`）：fmt、workspace clippy `-D warnings`、workspace tests **239 passed, 0 failed**、release workspace、Rust 向量 v0–v6（13/1/3/3/2/3/2）、新建干净 venv 独立 Python v0–v6、`verify_content_hash.py` smoke（`OK 2 content hashes`）、`cargo deny check`、`cargo audit --deny warnings`（82 依赖 0 漏洞）、`actionlint` 全过；`docs/spec-pakt-1.md`、`vectors/v0`、`vectors/v1` 自 `33102e3` 无 diff；无源码/依赖/冻结字节变更。
 - fuzz 全量复跑：`docs/fuzz-raw-m2.txt` 11 个入口（superblock/keyslot/brick-frame/manifest-directory/codec-passthrough/multiframe/paktlz/manifest-multibrick/dict-solid/recipient/filters）各 `10^6` 全部 `status=ok`，合计 11,000,000 输入 0 panic；`docs/fuzz记录-m2.md` 汇总；S7 多线程 10^5 记录保留在 `docs/fuzz记录-m2-s7.md`，不冒充 coverage-guided/24h。
 - 字典/固实组补充基准：新增 `tools/bench_m2_s8_dict_solid.py` 与 `docs/bench-results/m2/m2-s8-dict-solid-20261223.json`；因重生成 `m2-codec-v1` 时发现 `structured/records.sqlite` 随 SQLite 版本变化（aggregate 不同、其它文件一致），改用纯确定性 64×125,000 B=`m2-dict-solid-v1`（8,000,000 B、aggregate `3ac85deb…443d0`）。5 对中位：PaktLZ isolate 1,467,599 B/pack 734.594/verify 67.819/extract 996.562 ms，`--dict auto` 1,467,647 B（1.000033×，+48 B）/1,782.070/60.962/810.481 ms；Zstd isolate 1,512,655 B/120.009/57.222/679.420 ms，`--dict auto` 1,725,695 B（1.140838×，+14.08%）/540.703/54.985/606.187 ms；每次提取逐文件聚合 SHA 与语料一致。结论：该同质语料无普遍压缩收益且 pack 变慢 2.4–4.5×，`--dict auto` 维持默认关闭，不替代冻结 G1。
-- 文档产出：新增 `docs/M2签核记录-v1.md`（M2-A1..A10 PASS；A11 本地部分完成，双平台 CI + supply-chain 与 run ID 待闭合，M2 未最终关闭）、`docs/M2基准汇总-v1.md`（全部 M2 基准/资源证据与口径）、`docs/M3交接清单-v1.md`（遗留项/资产/候选范围/建议小步/风险/交接验收）、`docs/fuzz记录-m2.md`；同步 `docs/Pakt-M2-勘误-v0.2.md`（新增 E-M2-13：冻结 `m2-codec-v1` 复现边界与 S8 基准结论）、`docs/M2范围冻结-v1.md` S8 行、`docs/开发进度.md`、README、本文件。
+- 文档产出：新增 `docs/M2签核记录-v1.md`（M2-A1..A11 PASS；后续 `f41d33f` 推送并由 CI run `51217081319` 三作业全绿闭合 A11，M2 已签核并关闭）、`docs/M2基准汇总-v1.md`（全部 M2 基准/资源证据与口径）、`docs/M3交接清单-v1.md`（遗留项/资产/候选范围/建议小步/风险/交接验收）、`docs/fuzz记录-m2.md`；同步 `docs/Pakt-M2-勘误-v0.2.md`（新增 E-M2-13：冻结 `m2-codec-v1` 复现边界与 S8 基准结论）、`docs/M2范围冻结-v1.md` S8 行、`docs/开发进度.md`、README、本文件。
 - CI：`.github/workflows/ci.yml` Rust 向量步骤标题由 v0–v5 更正为 v0–v6（命令此前已跑 v6），CLI smoke 增加 `verify --threads 2`；`actionlint` 通过。
-- 未闭合边界：S8 变更已本地提交、尚未 push；M2-A11 远程 CI/run ID 待用户确认后闭合；Linux `cfg(unix)` keygen 0600/符号链接用例待 Linux CI 实跑；Android/macOS/iOS 未编译未实机；10 GiB 回归仅明文 STORE 默认哈希，未重跑 10 GiB BALANCED/XZ/PaktLZ；0x02 HC 未实现、`--dedupe` M2 no-op；`extract MEMBER` 不重算整档 Merkle 根等 M1 E10 边界保持。
+- 远程 CI 与关闭：`f41d33f`（及此前 `10a5b56..3377fce` 本地提交）已于 2026-12-23 推送 `origin/main`；GitHub Actions CI run **`51217081319`**（https://github.com/ashes68/pakt/actions/runs/51217081319，创建 01:18:41Z、完成 01:23:28Z）的 `gate (windows-latest)`、`gate (ubuntu-latest)`、`supply-chain` 三作业全部 `success`。Linux job 实际执行 `test cli_keygen_posix_permissions_and_symlink_refusal ... ok`（CLI 集成 25 passed），CLI smoke 含 `verify --threads 2`，Rust 与独立 Python v0–v6/content hashes 均通过；M2-A11 闭合，**M2 已签核并关闭**。
+- 未闭合边界：Android/macOS/iOS 未编译未实机；10 GiB 回归仅明文 STORE 默认哈希，未重跑 10 GiB BALANCED/XZ/PaktLZ；0x02 HC 未实现、`--dedupe` M2 no-op；`extract MEMBER` 不重算整档 Merkle 根等 M1 E10 边界保持。以上均登记至签核记录 §5、backlog 与 M3 交接，不影响 M2-A11 关闭。
 
 ### M2-S7 多线程读取（`--threads`、有序槽位窗口、decode-run 预取）与 S7c 本地证据（含 10 GiB 五轮回归，2026-12-23，本地完成；未推送）
 
