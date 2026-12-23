@@ -4,13 +4,18 @@
 
 ## M3（2026-12-23 ~ ）— 安全能力首批：签名 / FEC·repair / rekey
 
-### 规划—实现差异核查与收口（2026-12-23，本地提交）
+### 推送与后续开发节奏规划（2026-12-23）
+
+- 已推送 `c905d5b`（规划—实现差异核查收口）至 `origin/main`；CI run `51242018610`（创建 03:54:56Z、完成 04:00:06Z）的 `gate (windows-latest)`、`gate (ubuntu-latest)`、`supply-chain` 三作业全部 `success`。
+- 新增 `docs/开发节奏与实施计划-v2.md`：按 M3 范围冻结与规格 v0.7 将后续拆为 M3-S2（S2a 冻结 E-M3-04 → S2b 纯数学/格式 → S2c `pack --fec` → S2d 读校验 → S2e `repair` → S2f v8/Python/fuzz）、M3-S3（S3a 冻结 E-M3-05 → S3b 世代核心 → S3c 凭据/签名/FEC 组合 → S3d shred → S3e v9/Python/fuzz）、M3-S4（全量回归与签核交接）；M3 签核后再按规格路线图重新冻结下一里程碑，不自动堆叠暂缓项。`docs/开发节奏与实施计划-v1.md` 标注为历史 M0 计划。
+
+### 规划—实现差异核查与收口（2026-12-23，已推送 `c905d5b`）
 
 - P0 权限映射：解包按清单 `mode` best-effort 映射——Unix `chmod(mode & 0o777)`（不查询 umask）、Windows 仅只读位（无 `0o200`），目录在子项完成且 mtime 设置后后序应用，失败逐条告警；官方打包端保持固定 `0o644/0o755` 规范缺省，不采集源权限位，以保持 v0–v7 归档字节与跨平台确定性。见 `docs/Pakt-M1-勘误-v0.1.md` E06.6、`docs/规划实现差异核查与处置-v1.md`。
 - P0 64 位守卫：`pakt-spec/src/lib.rs` 新增 `compile_error!(...)`，所有 workspace crate 依赖它；实测 `cargo check -p pakt-spec --target wasm32-unknown-unknown` exit 101 并提示仅支持 64 位。
 - P0 许可：新增 `LICENSE-CC-BY-4.0`、`LICENSE-APACHE`、`LICENSE-MIT`、`NOTICE`，README 补充许可章节。
 - P1 版本：workspace 版本 `0.0.0-m3`，`pakt --version` 改为读取 `CARGO_PKG_VERSION`，输出 `pakt 0.0.0-m3 (PAKT-1)`；`Cargo.lock` 内部包版本同步；新增版本与帮助测试。
-- 测试/门禁：Windows workspace **255 passed, 0 failed**（251→255：+2 fsutil 单测、+2 CLI 集成测试）；WSL Ubuntu-26.04 workspace **259 passed, 0 failed**（含 Unix `chmod` 权限断言）；fmt/clippy（`-D warnings`）/release/向量 v0–v7 全过；`wasm32-unknown-unknown` 编译按预期失败并打印 64 位提示；`cargo-deny check` 四类 ok（重复依赖仅 warning）、`cargo audit --deny warnings` 86 依赖 0 漏洞、`actionlint` 通过；无新增依赖、无冻结字节变更。尚未推送远程。
+- 测试/门禁：Windows workspace **255 passed, 0 failed**（251→255：+2 fsutil 单测、+2 CLI 集成测试）；WSL Ubuntu-26.04 workspace **259 passed, 0 failed**（含 Unix `chmod` 权限断言）；fmt/clippy（`-D warnings`）/release/向量 v0–v7 全过；`wasm32-unknown-unknown` 编译按预期失败并打印 64 位提示；`cargo-deny check` 四类 ok（重复依赖仅 warning）、`cargo audit --deny warnings` 86 依赖 0 漏洞、`actionlint` 通过；无新增依赖、无冻结字节变更。已随 `c905d5b` 推送，CI run `51242018610` 三作业全绿。
 - P1/P2 口径留痕：过滤器按内容自动检测明确不实现（仅显式 `--filter`，`--compete` 不猜链）；`--allow-links`、私有实验槽 `slot_kind 16..255`/`--allow-private` 登记 backlog；修正 backlog M3-S1“未推送”陈旧文案；顶层 `pakt --help` 补 `--filter`。未改冻结规范/向量/22 错误码，未开始 M3-S2/S3。
 
 ### M3-S1 SignatureBlock 与双算法签名（Ed25519 + ML-DSA-65）（2026-12-23，Windows 本地 + WSL/云主机 Linux 完成；已推送，CI run 51231463344 全绿）
