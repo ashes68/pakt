@@ -1,0 +1,12 @@
+{
+  "vector_set": "v8",
+  "id": "V8.03",
+  "description": "Repair positive derived from V8.00: one data payload byte and one PARITY brick header byte are damaged; no-key repair with an explicit --missing list and keyed repair with automatic localisation both restore the V8.00 bytes",
+  "source": "V8.00",
+  "source_archive_sha256": "c95f236cf53c7413ff76017a76db1c5d9b413c3bc114a9f1c3db6bc72ea61648",
+  "patches": [{"offset": 3160, "hex": "5a"}, {"offset": 10496, "hex": "09"}],
+  "damaged_bricks": [2, 8],
+  "damaged_archive_sha256": "9e47b84f3a0cef6c755e87ac30b0e2d4c7605ae4623e93971612fea0258c0288",
+  "no_key": {"missing": [2, 8], "expected_repaired_bricks": 2, "expected_repaired_sha256": "c95f236cf53c7413ff76017a76db1c5d9b413c3bc114a9f1c3db6bc72ea61648", "expected_stdout_suffix": "(no-key: structural repair only; authenticity not verified)"},
+  "keyed": {"secret": "plaintext", "expected_repaired_bricks": 2, "expected_repaired_sha256": "c95f236cf53c7413ff76017a76db1c5d9b413c3bc114a9f1c3db6bc72ea61648", "expected_stdout_suffix": "(keyed; archive verified)"}
+}
