@@ -10,13 +10,20 @@
 use crate::cmd::{parse_read_options, resolve_secret, set_once};
 use crate::error::CliError;
 use crate::hexutil;
-use pakt_engine::{read_signing_key, sign_archive, SignOptions};
+use crate::progress::{set_progress_mode, ProgressMode, ProgressReporter};
+use pakt_engine::{read_signing_key, sign_archive_with_control, CancelToken, SignOptions};
 use std::fs;
 use std::path::Path;
 
-const USAGE: &str = "usage: pakt sign ARCHIVE -o OUT (--plaintext | -p PASS | --password-file F | --identity KEYFILE) --sign-key FILE [--threads N]";
+const USAGE: &str = "usage: pakt sign ARCHIVE -o OUT (--plaintext | -p PASS | --password-file F | --identity KEYFILE) --sign-key FILE [--threads N] [--progress | --no-progress]";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
+    run_with_cancel(args, &CancelToken::new())
+}
+
+pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliError> {
+    let mut progress_mode = ProgressMode::Auto;
+    let mut progress_seen = false;
     let mut archive: Option<String> = None;
     let mut output: Option<String> = None;
     let mut plaintext = false;
@@ -80,6 +87,12 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::arg("missing value for --threads"))?;
                 set_once(&mut threads, value.clone(), "--threads")?;
             }
+            "--progress" => {
+                set_progress_mode(&mut progress_mode, &mut progress_seen, ProgressMode::Always)?;
+            }
+            "--no-progress" => {
+                set_progress_mode(&mut progress_mode, &mut progress_seen, ProgressMode::Never)?;
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::arg(format!("unknown option {other}")));
             }
@@ -105,13 +118,17 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     let read_options = parse_read_options(threads)?;
     let secret = resolve_secret(plaintext, password, password_file, identity, &[])?;
     let signing_key = read_signing_key(Path::new(&sign_key))?;
-    let summary = sign_archive(
+    let progress = ProgressReporter::new(progress_mode);
+    let result = sign_archive_with_control(
         archive_path,
         out_path,
         secret.as_secret(),
         &signing_key,
         &SignOptions { read: read_options },
-    )?;
+        progress.control(cancel),
+    );
+    progress.finish(result.is_ok());
+    let summary = result?;
     let fingerprint = hexutil::encode(&summary.key_fingerprint);
     println!(
         "signed {} ({} bytes, key_fingerprint: {fingerprint})",

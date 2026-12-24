@@ -6,9 +6,10 @@
 
 use crate::cmd::{resolve_secret, set_once};
 use crate::error::CliError;
+use crate::progress::{set_progress_mode, ProgressMode, ProgressReporter};
 use pakt_engine::{
-    pack_paths, read_signing_key, Codec, FecParams, FilterSpec, PackOptions, FEC_DEFAULT_K,
-    FEC_DEFAULT_R, NAME_POLICY_LOOSE, NAME_POLICY_PORTABLE,
+    pack_paths_with_control, read_signing_key, CancelToken, Codec, FecParams, FilterSpec,
+    PackOptions, FEC_DEFAULT_K, FEC_DEFAULT_R, NAME_POLICY_LOOSE, NAME_POLICY_PORTABLE,
 };
 use pakt_spec::consts::{
     FILTER_ID_BCJ_ARM64, FILTER_ID_BCJ_X86, FILTER_ID_DELTA, FILTER_ID_NONE, FILTER_ID_SHUFFLE,
@@ -16,9 +17,15 @@ use pakt_spec::consts::{
 };
 use std::path::Path;
 
-const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--sign-key FILE] [--loose-names] [--codec <store|paktlz|zstd|xz>] [--compete] [--content-hash | --no-content-hash] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] [--dict auto] [--isolate] [--dedupe] [--fec | --fec=K,R] INPUT...\nnote: --sign-key FILE emits an M3-S1 dual-algorithm SignatureBlock (Ed25519 + ML-DSA-65); --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); without --compete, --codec defaults to paktlz FAST (4 MiB frames, 8 MiB window); use --codec store for no compression; with --compete the codec is selected per data frame; --content-hash is the default and --no-content-hash opts out; --filter may repeat up to 8 in frame-header order; --dict auto trains a shared dictionary and one solid group when >=64 small files, >=1 MiB eligible data and >=30% of manifest entries (paktlz/zstd only; otherwise one-line fallback); --isolate disables shared dictionary, solid groups and dedupe and conflicts with --dedupe; --dedupe is accepted as a no-op in M2; --fec enables Reed-Solomon FEC (bare --fec = 16,2; --fec=K,R requires k in 4..=64, r in 1..=8, k+r<=255; at least one complete stripe is required)";
+const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--sign-key FILE] [--loose-names] [--codec <store|paktlz|zstd|xz>] [--compete] [--content-hash | --no-content-hash] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] [--dict auto] [--isolate] [--dedupe] [--fec | --fec=K,R] [--progress | --no-progress] INPUT...\nnote: --sign-key FILE emits an M3-S1 dual-algorithm SignatureBlock (Ed25519 + ML-DSA-65); --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); without --compete, --codec defaults to paktlz FAST (4 MiB frames, 8 MiB window); use --codec store for no compression; with --compete the codec is selected per data frame; --content-hash is the default and --no-content-hash opts out; --filter may repeat up to 8 in frame-header order; --dict auto trains a shared dictionary and one solid group when >=64 small files, >=1 MiB eligible data and >=30% of manifest entries (paktlz/zstd only; otherwise one-line fallback); --isolate disables shared dictionary, solid groups and dedupe and conflicts with --dedupe; --dedupe is accepted as a no-op in M2; --fec enables Reed-Solomon FEC (bare --fec = 16,2; --fec=K,R requires k in 4..=64, r in 1..=8, k+r<=255; at least one complete stripe is required)";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
+    run_with_cancel(args, &CancelToken::new())
+}
+
+pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliError> {
+    let mut progress_mode = ProgressMode::Auto;
+    let mut progress_seen = false;
     let mut output: Option<String> = None;
     let mut plaintext = false;
     let mut loose_names = false;
@@ -173,6 +180,12 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                         .map_err(|_| CliError::arg("invalid default --fec parameters"))?,
                 );
             }
+            "--progress" => {
+                set_progress_mode(&mut progress_mode, &mut progress_seen, ProgressMode::Always)?;
+            }
+            "--no-progress" => {
+                set_progress_mode(&mut progress_mode, &mut progress_seen, ProgressMode::Never)?;
+            }
             other if other.starts_with("--fec=") => {
                 if fec.is_some() {
                     return Err(CliError::arg("duplicate option --fec"));
@@ -217,7 +230,16 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         signing_key,
     };
     let out_path = Path::new(&output);
-    let summary = pack_paths(out_path, &positionals, secret.as_secret(), &options)?;
+    let progress = ProgressReporter::new(progress_mode);
+    let result = pack_paths_with_control(
+        out_path,
+        &positionals,
+        secret.as_secret(),
+        &options,
+        progress.control(cancel),
+    );
+    progress.finish(result.is_ok());
+    let summary = result?;
     if let Some(reason) = summary.dict_auto_fallback {
         eprintln!("--dict auto fallback: {reason}");
     }

@@ -28,7 +28,7 @@ impl CliError {
             }
             pakt_engine::EngineError::Io { context, source } => Self::io(context, source),
             pakt_engine::EngineError::Arg(message) => Self::arg(message),
-            pakt_engine::EngineError::Cancelled => Self::arg("operation cancelled"),
+            pakt_engine::EngineError::Cancelled => Self::cancelled(),
         }
     }
 
@@ -36,6 +36,14 @@ impl CliError {
         Self {
             exit_code: 2,
             message: format!("{}: {}", ErrorCode::Arg.name(), message.into()),
+        }
+    }
+
+    /// Conventional SIGINT exit status (128 + 2); not an E_ARG failure.
+    pub fn cancelled() -> Self {
+        Self {
+            exit_code: 130,
+            message: "cancelled".to_string(),
         }
     }
 
@@ -75,7 +83,7 @@ impl From<pakt_engine::EngineError> for CliError {
             pakt_engine::EngineError::Pakt(err) => CliError::pakt(err),
             pakt_engine::EngineError::Io { context, source } => CliError::io(context, source),
             pakt_engine::EngineError::Arg(message) => CliError::arg(message),
-            pakt_engine::EngineError::Cancelled => CliError::arg("operation cancelled"),
+            pakt_engine::EngineError::Cancelled => CliError::cancelled(),
         }
     }
 }
@@ -98,5 +106,12 @@ mod tests {
         ));
         assert_eq!(error.exit_code, 2);
         assert!(!error.message.contains("E_TRUNCATED"));
+    }
+
+    #[test]
+    fn cancelled_maps_to_sigint_exit_without_e_arg() {
+        let error = CliError::from(pakt_engine::EngineError::Cancelled);
+        assert_eq!(error.exit_code, 130);
+        assert_eq!(error.message, "cancelled");
     }
 }

@@ -4,14 +4,21 @@ use crate::cmd::{parse_read_options, resolve_secret, set_once};
 use crate::error::CliError;
 use crate::hexutil;
 use crate::paths::open_archive_source;
-use crate::stream::verify_archive_source_with_options;
+use crate::progress::{set_progress_mode, ProgressMode, ProgressReporter};
+use pakt_engine::{verify_archive_source_with_control, CancelToken};
 use pakt_spec::error::{ErrorCode, PaktError};
 use std::path::Path;
 
 const USAGE: &str =
-    "usage: pakt verify ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--expect-root HEX] [--trust HEX] [--threads N]";
+    "usage: pakt verify ARCHIVE (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--expect-root HEX] [--trust HEX] [--threads N] [--progress | --no-progress]";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
+    run_with_cancel(args, &CancelToken::new())
+}
+
+pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliError> {
+    let mut progress_mode = ProgressMode::Auto;
+    let mut progress_seen = false;
     let mut plaintext = false;
     let mut password: Option<String> = None;
     let mut password_file: Option<String> = None;
@@ -75,6 +82,12 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::arg("missing value for --threads"))?;
                 set_once(&mut threads, value.clone(), "--threads")?;
             }
+            "--progress" => {
+                set_progress_mode(&mut progress_mode, &mut progress_seen, ProgressMode::Always)?;
+            }
+            "--no-progress" => {
+                set_progress_mode(&mut progress_mode, &mut progress_seen, ProgressMode::Never)?;
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::arg(format!("unknown option {other}")));
             }
@@ -102,13 +115,17 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     };
     let secret = resolve_secret(plaintext, password, password_file, identity, &[])?;
     let source = open_archive_source(Path::new(&positionals[0]))?;
-    let verified = verify_archive_source_with_options(
+    let progress = ProgressReporter::new(progress_mode);
+    let verified_result = verify_archive_source_with_control(
         &source,
         source.len(),
         secret.as_secret(),
         expected,
         read_options,
-    )?;
+        progress.control(cancel),
+    );
+    progress.finish(verified_result.is_ok());
+    let verified = verified_result?;
     let signature_trusted = match (verified.signature_fingerprint, trusted) {
         (Some(fingerprint), Some(expected)) if fingerprint == expected => true,
         (Some(_), Some(_)) => {

@@ -6,16 +6,23 @@
 
 use crate::cmd::{parse_read_options, resolve_secret, set_once};
 use crate::error::CliError;
+use crate::progress::{set_progress_mode, ProgressMode, ProgressReporter};
 use pakt_engine::{
-    extract_archive, ExtractOptions, ExtractReport, ExtractWarning, ExtractWarningKind,
-    ExtractedKind,
+    extract_archive_with_control, CancelToken, ExtractOptions, ExtractReport, ExtractWarning,
+    ExtractWarningKind, ExtractedKind,
 };
 use std::path::{Path, PathBuf};
 
 const USAGE: &str =
-    "usage: pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--threads N]";
+    "usage: pakt extract ARCHIVE -C DIR [MEMBER]... (--plaintext | -p PASS | --password-file F | --identity KEYFILE) [--threads N] [--progress | --no-progress]";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
+    run_with_cancel(args, &CancelToken::new())
+}
+
+pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliError> {
+    let mut progress_mode = ProgressMode::Auto;
+    let mut progress_seen = false;
     let mut directory: Option<String> = None;
     let mut plaintext = false;
     let mut password: Option<String> = None;
@@ -71,6 +78,12 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::arg("missing value for --threads"))?;
                 set_once(&mut threads, value.clone(), "--threads")?;
             }
+            "--progress" => {
+                set_progress_mode(&mut progress_mode, &mut progress_seen, ProgressMode::Always)?;
+            }
+            "--no-progress" => {
+                set_progress_mode(&mut progress_mode, &mut progress_seen, ProgressMode::Never)?;
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::arg(format!("unknown option {other}")));
             }
@@ -87,13 +100,17 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     let archive_path = Path::new(&positionals[0]);
     let requested_members = &positionals[1..];
     let options = ExtractOptions { read: read_options };
-    match extract_archive(
+    let progress = ProgressReporter::new(progress_mode);
+    let result = extract_archive_with_control(
         archive_path,
         Path::new(&directory),
         secret.as_secret(),
         requested_members,
         &options,
-    ) {
+        progress.control(cancel),
+    );
+    progress.finish(result.is_ok());
+    match result {
         Ok(report) => {
             print_report(&report, Path::new(&directory));
             Ok(())

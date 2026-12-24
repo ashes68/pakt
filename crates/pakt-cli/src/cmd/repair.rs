@@ -2,12 +2,19 @@
 
 use crate::cmd::{resolve_explicit_secret, set_once};
 use crate::error::CliError;
-use pakt_engine::{repair_keyed, repair_no_key};
+use crate::progress::{set_progress_mode, ProgressMode, ProgressReporter};
+use pakt_engine::{repair_keyed_with_control, repair_no_key_with_control, CancelToken};
 use std::path::Path;
 
-const USAGE: &str = "usage: pakt repair ARCHIVE (--missing IDX [--missing IDX ...] | (--plaintext | -p PASS | --password-file F | --identity KEYFILE))";
+const USAGE: &str = "usage: pakt repair ARCHIVE (--missing IDX [--missing IDX ...] | (--plaintext | -p PASS | --password-file F | --identity KEYFILE)) [--progress | --no-progress]";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
+    run_with_cancel(args, &CancelToken::new())
+}
+
+pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliError> {
+    let mut progress_mode = ProgressMode::Auto;
+    let mut progress_seen = false;
     let mut plaintext = false;
     let mut password: Option<String> = None;
     let mut password_file: Option<String> = None;
@@ -55,6 +62,12 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::arg("missing value for --missing"))?;
                 missing_args.push(value.clone());
             }
+            "--progress" => {
+                set_progress_mode(&mut progress_mode, &mut progress_seen, ProgressMode::Always)?;
+            }
+            "--no-progress" => {
+                set_progress_mode(&mut progress_mode, &mut progress_seen, ProgressMode::Never)?;
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::arg(format!("unknown option {other}")));
             }
@@ -74,7 +87,14 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         }
         let secret = resolve_explicit_secret(plaintext, password, password_file, identity)?;
         let archive = &positionals[0];
-        let outcome = repair_keyed(Path::new(archive), secret.as_secret())?;
+        let progress = ProgressReporter::new(progress_mode);
+        let result = repair_keyed_with_control(
+            Path::new(archive),
+            secret.as_secret(),
+            progress.control(cancel),
+        );
+        progress.finish(result.is_ok());
+        let outcome = result?;
         println!(
             "repaired {} brick(s) in {archive} (keyed; archive verified)",
             outcome.repaired
@@ -104,7 +124,10 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         missing.push(index);
     }
     let archive = &positionals[0];
-    let outcome = repair_no_key(Path::new(archive), &missing)?;
+    let progress = ProgressReporter::new(progress_mode);
+    let result = repair_no_key_with_control(Path::new(archive), &missing, progress.control(cancel));
+    progress.finish(result.is_ok());
+    let outcome = result?;
     println!(
         "repaired {} brick(s) in {archive} (no-key: structural repair only; authenticity not verified)",
         outcome.repaired

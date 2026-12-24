@@ -14,6 +14,7 @@ pub mod cmd;
 pub mod error;
 pub mod fsutil;
 pub mod paths;
+pub(crate) mod progress;
 
 pub use pakt_engine::{
     archive, codec, fec_writer, hexutil, layout, paktlz, pipeline, signature, source, stream,

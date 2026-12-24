@@ -2,14 +2,16 @@
 
 use super::{read_password_file, ParsedSecret};
 use crate::error::CliError;
+use crate::progress::{ProgressMode, ProgressReporter};
 use pakt_crypto::identity::decode_public_key_bech32;
 use pakt_engine::{
-    read_identity_key, read_signing_key, rekey_archive, RekeyOptions, ShredOldSlots,
+    read_identity_key, read_signing_key, rekey_archive_with_control, CancelToken, RekeyOptions,
+    ShredOldSlots,
 };
 use std::path::Path;
 use zeroize::Zeroizing;
 
-pub(crate) const SYNOPSIS: &str = "pakt rekey ARCHIVE -o OUT (--old-plaintext | --old-password-file FILE | --old-identity KEYFILE) (--new-plaintext | --new-password-file FILE | --new-recipient PAKT1... [--new-recipient PAKT1...]) [--sign-key FILE | --drop-signature] [--shred-old-slot --confirm-shred-old-slot]";
+pub(crate) const SYNOPSIS: &str = "pakt rekey ARCHIVE -o OUT (--old-plaintext | --old-password-file FILE | --old-identity KEYFILE) (--new-plaintext | --new-password-file FILE | --new-recipient PAKT1... [--new-recipient PAKT1...]) [--sign-key FILE | --drop-signature] [--shred-old-slot --confirm-shred-old-slot] [--progress | --no-progress]";
 
 #[derive(Clone, Copy)]
 enum Credential<'a> {
@@ -45,6 +47,7 @@ struct Args<'a> {
     sign_key: Option<&'a str>,
     drop_signature: bool,
     shred_old_slots: bool,
+    progress: Option<bool>,
 }
 
 fn set<T>(slot: &mut Option<T>, value: T, error: &'static str) -> Result<(), CliError> {
@@ -65,6 +68,7 @@ fn parse(args: &[String]) -> Result<Args<'_>, CliError> {
     let mut drop_signature = false;
     let mut shred_old_slots = false;
     let mut confirm_shred_old_slots = false;
+    let mut progress_flag: Option<bool> = None;
     let mut args = args.iter().map(String::as_str);
     const OLD: &str = "choose exactly one of --old-plaintext, --old-password-file, --old-identity";
     const NEW: &str = "choose exactly one of --new-plaintext, --new-password-file, --new-recipient";
@@ -93,6 +97,16 @@ fn parse(args: &[String]) -> Result<Args<'_>, CliError> {
             "--confirm-shred-old-slot" => {
                 return Err(CliError::arg("duplicate --confirm-shred-old-slot"));
             }
+            "--progress" => set(
+                &mut progress_flag,
+                true,
+                "duplicate or conflicting --progress/--no-progress",
+            )?,
+            "--no-progress" => set(
+                &mut progress_flag,
+                false,
+                "duplicate or conflicting --progress/--no-progress",
+            )?,
             // Don't echo unrecognized options or unexpected arguments: they
             // could contain a password provided with a non-supported flag.
             other if other.starts_with('-') => return Err(CliError::arg("unknown rekey option")),
@@ -123,10 +137,15 @@ fn parse(args: &[String]) -> Result<Args<'_>, CliError> {
         sign_key,
         drop_signature,
         shred_old_slots,
+        progress: progress_flag,
     })
 }
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
+    run_with_cancel(args, &CancelToken::new())
+}
+
+pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliError> {
     if matches!(args, [flag] if flag == "-h" || flag == "--help") {
         println!("usage: {SYNOPSIS}");
         println!("Passwords must come from files; PAKT_PASSWORD is not used. Prior slots are kept unless both shred flags are set.");
@@ -151,7 +170,13 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         .sign_key
         .map(|path| read_signing_key(Path::new(path)))
         .transpose()?;
-    let summary = rekey_archive(
+    let progress_mode = match args.progress {
+        Some(true) => ProgressMode::Always,
+        Some(false) => ProgressMode::Never,
+        None => ProgressMode::Auto,
+    };
+    let progress = ProgressReporter::new(progress_mode);
+    let result = rekey_archive_with_control(
         args.archive,
         args.output,
         old.as_secret(),
@@ -165,7 +190,10 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 ShredOldSlots::Keep
             },
         },
-    )?;
+        progress.control(cancel),
+    );
+    progress.finish(result.is_ok());
+    let summary = result?;
     if args.shred_old_slots {
         eprintln!("warning: irreversible in OUT: zeroing all historical key slots only; the input, backups, snapshots and SSD/COW remnants are not erased. This is not physical erasure and does not prevent rollback to an unshredded copy.");
     }
