@@ -3,7 +3,6 @@
 
 use crate::hexutil;
 use crate::vectors::{sha256_hex, VectorFile};
-use pakt_cli::rekey::{write_rekey_archive, RekeyOptions};
 use pakt_crypto::hash::{blake3_hash, sb_mac};
 use pakt_crypto::identity::{Identity, PUBLIC_KEY_LEN};
 use pakt_crypto::keyslot::{wrap_recipient_slot_deterministic, RECIPIENT_SLOT_LABEL};
@@ -15,6 +14,7 @@ use pakt_engine::stream::{
     verify_archive_source_full, M1ArchivePlan, M1StreamEntry, M1StreamMeta, M1StreamingArchive,
     StreamError, VerifiedSummary,
 };
+use pakt_engine::{write_rekey_archive, EngineError, RekeyOptions, ShredOldSlots};
 use pakt_spec::consts::{BRICK_DIR_ENTRY_LEN, SUPERBLOCK_MAC_COVERED_LEN, SUPERBLOCK_TAIL_LEN};
 use pakt_spec::error::{ErrorCode, PaktError};
 use pakt_spec::superblock::{select_from_tail, Superblock, SB_FLAG_FEC};
@@ -39,6 +39,14 @@ fn stream_err(err: StreamError) -> PaktError {
     match err {
         StreamError::Pakt(err) => err,
         StreamError::Io(_) => PaktError::new(ErrorCode::Format, "unexpected v9 fixture I/O"),
+    }
+}
+
+fn engine_err(err: EngineError) -> PaktError {
+    match err {
+        EngineError::Pakt(err) => err,
+        EngineError::Arg(_) => PaktError::new(ErrorCode::Arg, "v9 fixture argument rejection"),
+        EngineError::Io { .. } => PaktError::new(ErrorCode::Format, "unexpected v9 fixture I/O"),
     }
 }
 
@@ -120,7 +128,7 @@ fn write_rotation(
         options,
         output,
     )
-    .map_err(stream_err)?;
+    .map_err(engine_err)?;
     require(
         written.archive_len == output.len() as u64,
         "v9 output length",
@@ -141,7 +149,7 @@ fn plain_rotation(
             new_secret: PLAIN,
             signing_key: signer,
             drop_signature,
-            shred_old_slots: false,
+            shred_old_slots: ShredOldSlots::Keep,
         },
         &mut out,
     )?;
@@ -188,7 +196,11 @@ fn recipient_rotation(
             new_secret: Secret::RecipientPublicKeys(&keys),
             signing_key: None,
             drop_signature: false,
-            shred_old_slots: !cleared.is_empty(),
+            shred_old_slots: if cleared.is_empty() {
+                ShredOldSlots::Keep
+            } else {
+                ShredOldSlots::Shred
+            },
         },
         &mut output,
     )?;
@@ -291,7 +303,11 @@ fn reject_rekey(
             new_secret: new,
             signing_key: None,
             drop_signature: false,
-            shred_old_slots: shred,
+            shred_old_slots: if shred {
+                ShredOldSlots::Shred
+            } else {
+                ShredOldSlots::Keep
+            },
         },
         &mut output,
     );

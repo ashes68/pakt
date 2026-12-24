@@ -2,7 +2,7 @@
 
 use crate::cmd::{resolve_explicit_secret, set_once};
 use crate::error::CliError;
-use crate::repair::{repair_keyed, repair_no_key};
+use pakt_engine::{repair_keyed, repair_no_key};
 use std::path::Path;
 
 const USAGE: &str = "usage: pakt repair ARCHIVE (--missing IDX [--missing IDX ...] | (--plaintext | -p PASS | --password-file F | --identity KEYFILE))";
@@ -74,8 +74,11 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         }
         let secret = resolve_explicit_secret(plaintext, password, password_file, identity)?;
         let archive = &positionals[0];
-        let count = repair_keyed(Path::new(archive), secret.as_secret())?;
-        println!("repaired {count} brick(s) in {archive} (keyed; archive verified)");
+        let outcome = repair_keyed(Path::new(archive), secret.as_secret())?;
+        println!(
+            "repaired {} brick(s) in {archive} (keyed; archive verified)",
+            outcome.repaired
+        );
         return Ok(());
     }
     if missing_args.is_empty() {
@@ -101,9 +104,10 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         missing.push(index);
     }
     let archive = &positionals[0];
-    let count = repair_no_key(Path::new(archive), &missing)?;
+    let outcome = repair_no_key(Path::new(archive), &missing)?;
     println!(
-        "repaired {count} brick(s) in {archive} (no-key: structural repair only; authenticity not verified)"
+        "repaired {} brick(s) in {archive} (no-key: structural repair only; authenticity not verified)",
+        outcome.repaired
     );
     Ok(())
 }

@@ -6,9 +6,9 @@
 //! `parity_mac`, reconstructs stripes, and fully re-verifies the temporary
 //! copy before atomically replacing the archive.
 
-use crate::error::CliError;
-use crate::fsutil::random_bytes;
-use crate::hexutil;
+use crate::archive::Secret;
+use crate::error::EngineError;
+use crate::host::{self, TempGuard};
 use crate::layout::{validate_generation_chain, validate_static_directory};
 use crate::pipeline::ReadOptions;
 use crate::source::{BrickSource, FileSource};
@@ -24,9 +24,31 @@ use pakt_spec::fec::{encode_parity_chunk, ErasurePlan, FecTable, FecTableEntry};
 use pakt_spec::superblock::{select_from_tail, Superblock, SB_FLAG_FEC, SB_FLAG_SIGNED};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const FEC_REPAIR_CHUNK_LEN: usize = 65_536;
+
+/// How the repaired archive was verified before publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairMode {
+    /// Keyed repair: every brick and the final archive were re-verified with
+    /// the supplied secret. `verified` is always `true` for a successful
+    /// repair; the field makes the guarantee explicit to callers.
+    Keyed { verified: bool },
+    /// No-key repair: only keyless structure, hashes and the Merkle root were
+    /// checked. Authenticity of encrypted payloads was not verified.
+    NoKeyStructuralOnly,
+}
+
+/// Result of an in-place repair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepairOutcome {
+    /// Number of repaired bricks (FEC-reconstructed data/parity or restored
+    /// headers), as counted by the engine.
+    pub repaired: usize,
+    /// Which verification guarantee holds for the published archive.
+    pub mode: RepairMode,
+}
 
 fn pakt_err(code: ErrorCode, message: &'static str) -> PaktError {
     PaktError::new(code, message)
@@ -60,48 +82,39 @@ fn alloc_bytes(len: usize, context: &'static str) -> Result<Vec<u8>, PaktError> 
     Ok(buf)
 }
 
-pub(crate) fn validate_archive_path(path: &Path) -> Result<(), CliError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| CliError::io("stat archive", e))?;
+fn validate_archive_path(path: &Path) -> Result<(), EngineError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| EngineError::io("stat archive", e))?;
     if meta.file_type().is_symlink() {
-        return Err(CliError::arg("archive must not be a symlink"));
+        return Err(EngineError::arg("archive must not be a symlink"));
     }
     if !meta.is_file() {
-        return Err(CliError::arg("archive path is not a regular file"));
+        return Err(EngineError::arg("archive path is not a regular file"));
     }
     Ok(())
 }
 
 struct TempCopy {
-    file: Option<File>,
-    path: PathBuf,
-    armed: bool,
-}
-
-impl Drop for TempCopy {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
+    file: File,
+    guard: TempGuard,
 }
 
 impl TempCopy {
     fn file_mut(&mut self) -> &mut File {
-        self.file.as_mut().expect("repair temporary file is open")
+        &mut self.file
     }
 
     fn path(&self) -> &Path {
-        &self.path
+        self.guard.path()
     }
 
-    fn commit(mut self, dest: &Path) -> Result<(), CliError> {
-        let file = self.file.take().expect("repair temporary file is open");
+    fn commit(self, dest: &Path) -> Result<(), EngineError> {
+        let TempCopy { file, mut guard } = self;
         file.sync_all()
-            .map_err(|e| CliError::io("sync repaired archive", e))?;
+            .map_err(|e| EngineError::io("sync repaired archive", e))?;
         drop(file);
-        fs::rename(&self.path, dest).map_err(|e| CliError::io("replace repaired archive", e))?;
-        self.armed = false;
+        fs::rename(guard.path(), dest)
+            .map_err(|e| EngineError::io("replace repaired archive", e))?;
+        guard.disarm();
         Ok(())
     }
 }
@@ -110,75 +123,47 @@ fn create_temp_copy(
     archive: &Path,
     source: &FileSource,
     file_len: u64,
-) -> Result<TempCopy, CliError> {
-    let parent = match archive.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let pid = std::process::id();
-    let mut temp = None;
-    for _ in 0..8 {
-        let rnd: [u8; 8] = random_bytes()?;
-        let name = format!(".pakt-tmp-{pid}-{}", hexutil::encode(&rnd));
-        let tmp_path = parent.join(name);
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(file) => {
-                temp = Some(TempCopy {
-                    file: Some(file),
-                    path: tmp_path,
-                    armed: true,
-                });
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(CliError::io("create temporary repair file", err)),
-        }
-    }
-    let mut temp = temp
-        .ok_or_else(|| CliError::message(2, "could not allocate a unique temporary repair file"))?;
+) -> Result<TempCopy, EngineError> {
+    let (file, guard) = host::create_temp_sibling(archive, true, "create temporary repair file")?;
+    let mut temp = TempCopy { file, guard };
     let mut buf = alloc_bytes(FEC_REPAIR_CHUNK_LEN, "repair copy buffer allocation failed")?;
     let mut offset = 0u64;
     while offset < file_len {
         let want = usize::try_from((file_len - offset).min(FEC_REPAIR_CHUNK_LEN as u64))
-            .map_err(|_| CliError::message(1, "internal error: copy length overflow"))?;
+            .map_err(|_| format_err("internal error: copy length overflow"))?;
         source
             .read_at(offset, &mut buf[..want])
-            .map_err(CliError::from)?;
+            .map_err(EngineError::from)?;
         temp.file_mut()
             .write_all(&buf[..want])
-            .map_err(|e| CliError::io("write temporary repair file", e))?;
+            .map_err(|e| EngineError::io("write temporary repair file", e))?;
         offset += want as u64;
     }
     #[cfg(unix)]
     {
         let permissions = fs::metadata(archive)
-            .map_err(|e| CliError::io("stat archive permissions", e))?
+            .map_err(|e| EngineError::io("stat archive permissions", e))?
             .permissions();
         fs::set_permissions(temp.path(), permissions)
-            .map_err(|e| CliError::io("preserve archive permissions", e))?;
+            .map_err(|e| EngineError::io("preserve archive permissions", e))?;
     }
     Ok(temp)
 }
 
-fn ensure_archive_writable(path: &Path) -> Result<(), CliError> {
+fn ensure_archive_writable(path: &Path) -> Result<(), EngineError> {
     let file = OpenOptions::new()
         .write(true)
         .open(path)
-        .map_err(|e| CliError::io("open archive for write", e))?;
+        .map_err(|e| EngineError::io("open archive for write", e))?;
     drop(file);
     Ok(())
 }
 
-fn write_at(file: &mut File, offset: u64, bytes: &[u8]) -> Result<(), CliError> {
+fn write_at(file: &mut File, offset: u64, bytes: &[u8]) -> Result<(), EngineError> {
     file.seek(SeekFrom::Start(offset))
-        .map_err(|e| CliError::io("seek repaired archive", e))?;
+        .map_err(|e| EngineError::io("seek repaired archive", e))?;
     file.write_all(bytes)
-        .map_err(|e| CliError::io("write repaired archive", e))?;
+        .map_err(|e| EngineError::io("write repaired archive", e))?;
     Ok(())
 }
 
@@ -341,14 +326,14 @@ fn recover_stripe_payloads<S: BrickSource + ?Sized>(
     directory: &[DirectoryEntry],
     stripe: &FecTableEntry,
     missing_positions: &[usize],
-) -> Result<(), CliError> {
+) -> Result<(), EngineError> {
     if missing_positions.is_empty() {
         return Ok(());
     }
     let k = usize::from(stripe.data_count);
     let r = usize::from(stripe.parity_count);
     if missing_positions.len() > r {
-        return Err(CliError::from(format_err(
+        return Err(EngineError::from(format_err(
             "FEC erasure count exceeds parity count r",
         )));
     }
@@ -618,27 +603,28 @@ fn load_no_key_structure(source: &FileSource, file_len: u64) -> Result<NoKeyStru
 }
 
 /// Repair a FEC archive without a secret, using caller-supplied missing brick
-/// indices. Returns the number of reconstructed bricks.
-pub fn repair_no_key(path: &Path, missing: &[u64]) -> Result<usize, CliError> {
+/// indices. Returns a typed [`RepairOutcome`] whose mode is always
+/// [`RepairMode::NoKeyStructuralOnly`].
+pub fn repair_no_key(path: &Path, missing: &[u64]) -> Result<RepairOutcome, EngineError> {
     validate_archive_path(path)?;
     if missing.is_empty() {
-        return Err(CliError::arg(
+        return Err(EngineError::arg(
             "no-key repair requires at least one --missing IDX",
         ));
     }
     let mut missing_sorted = missing.to_vec();
     missing_sorted.sort_unstable();
     if missing_sorted.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(CliError::arg("duplicate --missing brick index"));
+        return Err(EngineError::arg("duplicate --missing brick index"));
     }
-    let source = FileSource::open(path).map_err(CliError::from)?;
+    let source = FileSource::open(path).map_err(EngineError::from)?;
     let file_len = source.len();
     let structure = load_no_key_structure(&source, file_len)?;
     let positions =
         stripe_positions_for_missing(&structure.sb, &structure.fec_table, &missing_sorted)?;
     for (stripe_index, stripe) in structure.fec_table.entries.iter().enumerate() {
         if positions[stripe_index].len() > usize::from(stripe.parity_count) {
-            return Err(CliError::from(format_err(
+            return Err(EngineError::from(format_err(
                 "missing bricks exceed FEC parity count r",
             )));
         }
@@ -669,11 +655,11 @@ pub fn repair_no_key(path: &Path, missing: &[u64]) -> Result<usize, CliError> {
     }
     temp.file_mut()
         .flush()
-        .map_err(|e| CliError::io("flush temporary repair file", e))?;
-    let temp_source = FileSource::open(temp.path()).map_err(CliError::from)?;
+        .map_err(|e| EngineError::io("flush temporary repair file", e))?;
+    let temp_source = FileSource::open(temp.path()).map_err(EngineError::from)?;
     let root = compute_merkle_root(&temp_source, &structure.directory, &structure.sb)?;
     if root != structure.sb.merkle_root {
-        return Err(CliError::from(pakt_err(
+        return Err(EngineError::from(pakt_err(
             ErrorCode::Merkle,
             "Merkle root mismatch after repair",
         )));
@@ -681,7 +667,10 @@ pub fn repair_no_key(path: &Path, missing: &[u64]) -> Result<usize, CliError> {
     drop(temp_source);
     drop(source);
     temp.commit(path)?;
-    Ok(missing_sorted.len())
+    Ok(RepairOutcome {
+        repaired: missing_sorted.len(),
+        mode: RepairMode::NoKeyStructuralOnly,
+    })
 }
 
 fn verify_brick_tag_streaming<S: BrickSource + ?Sized>(
@@ -762,10 +751,10 @@ fn encode_parity_chunkwise<S, F>(
     stripe: &FecTableEntry,
     scratch: &mut [u8],
     mut consume: F,
-) -> Result<(), CliError>
+) -> Result<(), EngineError>
 where
     S: BrickSource + ?Sized,
-    F: FnMut(usize, usize, &[&[u8]], &mut [u8]) -> Result<(), CliError>,
+    F: FnMut(usize, usize, &[&[u8]], &mut [u8]) -> Result<(), EngineError>,
 {
     let k = usize::from(stripe.data_count);
     let r = usize::from(stripe.parity_count);
@@ -828,8 +817,8 @@ fn verify_recomputed_parity_matches(
     directory: &[DirectoryEntry],
     stripe: &FecTableEntry,
     scratch: &mut [u8],
-) -> Result<(), CliError> {
-    let temp_source = FileSource::open(temp_path).map_err(CliError::from)?;
+) -> Result<(), EngineError> {
+    let temp_source = FileSource::open(temp_path).map_err(EngineError::from)?;
     let k = usize::from(stripe.data_count);
     encode_parity_chunkwise(
         &temp_source,
@@ -846,7 +835,7 @@ fn verify_recomputed_parity_matches(
                     .ok_or_else(|| format_err("parity payload offset overflow"))?;
                 original.read_at(absolute, &mut scratch[..chunk_len])?;
                 if &scratch[..chunk_len] != *computed {
-                    return Err(CliError::from(brick_auth_err(
+                    return Err(EngineError::from(brick_auth_err(
                         "recomputed parity disagrees with authenticated parity payload",
                     )));
                 }
@@ -862,7 +851,7 @@ fn rewrite_recomputed_parity(
     directory: &[DirectoryEntry],
     stripe: &FecTableEntry,
     scratch: &mut [u8],
-) -> Result<Vec<bool>, CliError> {
+) -> Result<Vec<bool>, EngineError> {
     let k = usize::from(stripe.data_count);
     let r = usize::from(stripe.parity_count);
     let mut changed = vec![false; r];
@@ -898,7 +887,7 @@ fn repair_stripe_keyed(
     stripe: &FecTableEntry,
     dek: &[u8; 32],
     read_buf: &mut [u8],
-) -> Result<usize, CliError> {
+) -> Result<usize, EngineError> {
     let k = usize::from(stripe.data_count);
     let r = usize::from(stripe.parity_count);
     let mut data_payload_ok = Vec::with_capacity(k);
@@ -932,7 +921,7 @@ fn repair_stripe_keyed(
     let parity_mac_ok = parity_mac_streaming_ok(source, dek, stripe, directory, read_buf)?;
     let erased_data = data_payload_ok.iter().filter(|ok| !**ok).count();
     if erased_data > r {
-        return Err(CliError::from(format_err(
+        return Err(EngineError::from(format_err(
             "damaged data bricks exceed FEC parity count r",
         )));
     }
@@ -961,8 +950,8 @@ fn repair_stripe_keyed(
             recover_stripe_payloads(source, temp, directory, stripe, &missing_positions)?;
             temp.file_mut()
                 .flush()
-                .map_err(|e| CliError::io("flush temporary repair file", e))?;
-            let temp_source = FileSource::open(temp.path()).map_err(CliError::from)?;
+                .map_err(|e| EngineError::io("flush temporary repair file", e))?;
+            let temp_source = FileSource::open(temp.path()).map_err(EngineError::from)?;
             for &position in &missing_positions {
                 let (index, entry) = stripe_block(directory, stripe, position)?;
                 let header = expected_header(index, entry)?;
@@ -974,7 +963,7 @@ fn repair_stripe_keyed(
                     read_buf,
                 )?;
                 if !ok {
-                    return Err(CliError::from(brick_auth_err(
+                    return Err(EngineError::from(brick_auth_err(
                         "recovered data brick AEAD verification failed",
                     )));
                 }
@@ -996,7 +985,7 @@ fn repair_stripe_keyed(
     }
 
     if erased_data > 0 {
-        return Err(CliError::from(brick_auth_err(
+        return Err(EngineError::from(brick_auth_err(
             "parity_mac failed with data erasures",
         )));
     }
@@ -1023,11 +1012,11 @@ fn repair_stripe_keyed(
     }
     temp.file_mut()
         .flush()
-        .map_err(|e| CliError::io("flush temporary repair file", e))?;
-    let temp_source = FileSource::open(temp.path()).map_err(CliError::from)?;
+        .map_err(|e| EngineError::io("flush temporary repair file", e))?;
+    let temp_source = FileSource::open(temp.path()).map_err(EngineError::from)?;
     let mac_ok = parity_mac_streaming_ok(&temp_source, dek, stripe, directory, read_buf)?;
     if !mac_ok {
-        return Err(CliError::from(brick_auth_err(
+        return Err(EngineError::from(brick_auth_err(
             "recomputed parity does not match stored parity_mac",
         )));
     }
@@ -1036,9 +1025,11 @@ fn repair_stripe_keyed(
 
 /// Repair a FEC archive with a secret, automatically locating damaged data
 /// and parity bricks stripe by stripe, then fully re-verifying before publish.
-pub fn repair_keyed(path: &Path, secret: crate::archive::Secret<'_>) -> Result<usize, CliError> {
+/// A successful repair always reports [`RepairMode::Keyed`] with
+/// `verified: true`.
+pub fn repair_keyed(path: &Path, secret: Secret<'_>) -> Result<RepairOutcome, EngineError> {
     validate_archive_path(path)?;
-    let source = FileSource::open(path).map_err(CliError::from)?;
+    let source = FileSource::open(path).map_err(EngineError::from)?;
     let file_len = source.len();
     let base = crate::stream::unlock_for_repair(&source, file_len, secret)?;
     ensure_archive_writable(path)?;
@@ -1055,13 +1046,13 @@ pub fn repair_keyed(path: &Path, secret: crate::archive::Secret<'_>) -> Result<u
                 &base.dek,
                 &mut read_buf,
             )?)
-            .ok_or_else(|| CliError::message(1, "internal error: repaired brick count overflow"))?;
+            .ok_or_else(|| format_err("internal error: repaired brick count overflow"))?;
     }
     temp.file_mut()
         .flush()
-        .map_err(|e| CliError::io("flush temporary repair file", e))?;
+        .map_err(|e| EngineError::io("flush temporary repair file", e))?;
     drop(source);
-    let temp_source = FileSource::open(temp.path()).map_err(CliError::from)?;
+    let temp_source = FileSource::open(temp.path()).map_err(EngineError::from)?;
     let _ = crate::stream::verify_archive_source_with_options_unlocked(
         &temp_source,
         file_len,
@@ -1071,7 +1062,10 @@ pub fn repair_keyed(path: &Path, secret: crate::archive::Secret<'_>) -> Result<u
     )?;
     drop(temp_source);
     temp.commit(path)?;
-    Ok(repaired)
+    Ok(RepairOutcome {
+        repaired,
+        mode: RepairMode::Keyed { verified: true },
+    })
 }
 
 #[cfg(test)]

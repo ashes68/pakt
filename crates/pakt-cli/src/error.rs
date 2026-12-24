@@ -11,18 +11,23 @@ pub struct CliError {
 
 impl CliError {
     /// M0 CLI convention: `E_ARG` exits 2; all other Pakt errors exit with their code.
+    /// Source I/O stand-ins are converted to `EngineError::Io` by the engine
+    /// (exit 2 without a protocol code), preserving historical CLI behavior.
     pub fn pakt(err: PaktError) -> Self {
-        if crate::source::is_source_io_error(&err) {
-            return Self::io("archive I/O failed", std::io::Error::other(err.context));
-        }
-        let exit_code = if err.code == ErrorCode::Arg {
-            2
-        } else {
-            i32::from(err.code.code())
-        };
-        Self {
-            exit_code,
-            message: err.to_string(),
+        match pakt_engine::EngineError::from(err) {
+            pakt_engine::EngineError::Pakt(err) => {
+                let exit_code = if err.code == ErrorCode::Arg {
+                    2
+                } else {
+                    i32::from(err.code.code())
+                };
+                Self {
+                    exit_code,
+                    message: err.to_string(),
+                }
+            }
+            pakt_engine::EngineError::Io { context, source } => Self::io(context, source),
+            pakt_engine::EngineError::Arg(message) => Self::arg(message),
         }
     }
 

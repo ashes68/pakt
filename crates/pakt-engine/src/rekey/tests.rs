@@ -92,7 +92,7 @@ fn rotate(
             new_secret: new,
             signing_key: signer,
             drop_signature,
-            shred_old_slots: false,
+            shred_old_slots: ShredOldSlots::Keep,
         },
         &mut out,
     )
@@ -123,12 +123,12 @@ fn fails(
             new_secret: new,
             signing_key: signer,
             drop_signature,
-            shred_old_slots: false,
+            shred_old_slots: ShredOldSlots::Keep,
         },
         &mut out,
     );
     match result.unwrap_err() {
-        StreamError::Pakt(error) => assert_eq!(error.code, expected),
+        EngineError::Pakt(error) => assert_eq!(error.code, expected),
         other => panic!("unexpected error {other:?}"),
     }
     assert_eq!(out, b"unchanged");
@@ -594,12 +594,12 @@ fn writer_and_copy_source_failures_propagate_and_source_bytes_stay_intact() {
                 new_secret: Secret::Plaintext,
                 signing_key: None,
                 drop_signature: false,
-                shred_old_slots: false,
+                shred_old_slots: ShredOldSlots::Keep,
             },
             &mut FailingWriter { remaining: limit },
         )
         .unwrap_err();
-        assert!(matches!(error, StreamError::Io(_)));
+        assert!(matches!(error, EngineError::Io { .. }));
         assert_eq!(first, before);
     }
     struct FailingCopy<'a> {
@@ -631,14 +631,14 @@ fn writer_and_copy_source_failures_propagate_and_source_bytes_stay_intact() {
             new_secret: Secret::Plaintext,
             signing_key: None,
             drop_signature: false,
-            shred_old_slots: false,
+            shred_old_slots: ShredOldSlots::Keep,
         },
         &mut out,
     )
     .unwrap_err();
     assert!(matches!(
         error,
-        StreamError::Pakt(PaktError {
+        EngineError::Pakt(PaktError {
             code: ErrorCode::Truncated,
             ..
         })
@@ -655,7 +655,7 @@ fn shred(
     signing_key: Option<&SigningKeyPair>,
     drop_signature: bool,
     out: &mut Vec<u8>,
-) -> Result<RekeySummary, StreamError> {
+) -> Result<RekeySummary, EngineError> {
     write_rekey_archive(
         &MemorySource::new(bytes),
         bytes.len() as u64,
@@ -664,7 +664,7 @@ fn shred(
             new_secret: new,
             signing_key,
             drop_signature,
-            shred_old_slots: true,
+            shred_old_slots: ShredOldSlots::Shred,
         },
         out,
     )
@@ -789,7 +789,7 @@ fn shred_rejects_deep_ancestor_damage_before_the_first_write() {
         let mut out = b"sentinel".to_vec();
         let error = shred(&damaged, plain, plain, None, false, &mut out).unwrap_err();
         assert!(
-            matches!(error, StreamError::Pakt(error) if error.code == code),
+            matches!(error, EngineError::Pakt(error) if error.code == code),
             "{error:?}"
         );
         assert_eq!(out, b"sentinel");
@@ -822,7 +822,7 @@ fn shred_rejects_invalid_historical_slot_bounds_count_and_mac() {
         let mut out = Vec::new();
         let error = shred(&damaged, plain, plain, None, false, &mut out).unwrap_err();
         assert!(
-            matches!(error, StreamError::Pakt(error) if error.code == code),
+            matches!(error, EngineError::Pakt(error) if error.code == code),
             "{error:?}"
         );
         assert!(out.is_empty());

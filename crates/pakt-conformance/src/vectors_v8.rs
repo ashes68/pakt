@@ -24,6 +24,8 @@ use pakt_engine::stream::{
     verify_archive_source_with_options, ArchiveReader, M1ArchivePlan, M1StreamEntry, M1StreamMeta,
     M1StreamingArchive,
 };
+#[cfg(test)]
+use pakt_engine::{repair_keyed, repair_no_key, RepairMode};
 use pakt_spec::brick::{BrickHeader, BRICK_FLAG_PARITY};
 use pakt_spec::consts::{
     BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, MAX_BRICK_STORED, SUPERBLOCK_CRC_COVERED_LEN,
@@ -1896,8 +1898,11 @@ mod tests {
 
         let no_key_path = temp_archive_path("v803-no-key");
         std::fs::write(&no_key_path, &damaged).expect("write damaged archive");
-        match pakt_cli::repair::repair_no_key(&no_key_path, &positive.missing) {
-            Ok(count) => assert_eq!(count, positive.expected_repaired),
+        match repair_no_key(&no_key_path, &positive.missing) {
+            Ok(outcome) => {
+                assert_eq!(outcome.repaired, positive.expected_repaired);
+                assert_eq!(outcome.mode, RepairMode::NoKeyStructuralOnly);
+            }
             Err(err) => panic!("no-key repair failed: {err}"),
         }
         let repaired = std::fs::read(&no_key_path).expect("read repaired archive");
@@ -1909,8 +1914,11 @@ mod tests {
 
         let keyed_path = temp_archive_path("v803-keyed");
         std::fs::write(&keyed_path, &damaged).expect("write damaged archive");
-        match pakt_cli::repair::repair_keyed(&keyed_path, Secret::Plaintext) {
-            Ok(count) => assert_eq!(count, positive.expected_repaired),
+        match repair_keyed(&keyed_path, Secret::Plaintext) {
+            Ok(outcome) => {
+                assert_eq!(outcome.repaired, positive.expected_repaired);
+                assert_eq!(outcome.mode, RepairMode::Keyed { verified: true });
+            }
             Err(err) => panic!("keyed repair failed: {err}"),
         }
         let repaired = std::fs::read(&keyed_path).expect("read repaired archive");
@@ -1929,9 +1937,9 @@ mod tests {
             let path = temp_archive_path(case.name);
             std::fs::write(&path, &damaged).expect("write damaged archive");
             let result = if case.keyed {
-                pakt_cli::repair::repair_keyed(&path, Secret::Plaintext).map(|_| ())
+                repair_keyed(&path, Secret::Plaintext).map(|_| ())
             } else {
-                pakt_cli::repair::repair_no_key(&path, &case.missing).map(|_| ())
+                repair_no_key(&path, &case.missing).map(|_| ())
             };
             match result {
                 Ok(()) => panic!("case {} unexpectedly repaired", case.name),
@@ -1941,7 +1949,17 @@ mod tests {
                     } else {
                         i32::from(case.expected.code())
                     };
-                    assert_eq!(err.exit_code, expected_exit, "case {}", case.name);
+                    let actual_exit = err
+                        .code()
+                        .map(|code| {
+                            if code == ErrorCode::Arg {
+                                2
+                            } else {
+                                i32::from(code.code())
+                            }
+                        })
+                        .unwrap_or(2);
+                    assert_eq!(actual_exit, expected_exit, "case {}", case.name);
                 }
             }
             let after = std::fs::read(&path).expect("read archive after failed repair");

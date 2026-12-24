@@ -17,12 +17,8 @@ fn source_err(code: ErrorCode, context: &'static str) -> PaktError {
 }
 
 /// Whether `error` is an I/O failure surfaced by [`FileSource`] (mapped to
-/// CLI exit code 2 rather than a protocol error code).
-///
-/// Transitional seam for `pakt-cli`'s error mapping (not part of the v0 public
-/// surface).
-#[doc(hidden)]
-pub fn is_source_io_error(error: &PaktError) -> bool {
+/// [`crate::EngineError::Io`] by the engine's error conversion).
+pub(crate) fn is_source_io_error(error: &PaktError) -> bool {
     matches!(
         error.context,
         SOURCE_IO_OPEN_CONTEXT | SOURCE_IO_STAT_CONTEXT | SOURCE_IO_READ_CONTEXT

@@ -8,7 +8,6 @@ publish = false
 
 [dependencies]
 pakt-engine = { path = "../pakt-engine" }
-pakt-cli = { path = "../pakt-cli" }
 pakt-spec = { path = "../pakt-spec" }
 pakt-crypto = { path = "../pakt-crypto" }
 pakt-filters = { path = "../pakt-filters" }

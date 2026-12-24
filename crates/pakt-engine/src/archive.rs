@@ -54,11 +54,9 @@ const LEGACY_M0_ARGON2: Argon2Params = Argon2Params {
 // D-M2-12 retune (M2-S6): current password archives default to the desktop
 // target profile (256 MiB / t4 / p2). Slots stay self-describing, so archives
 // created with the earlier 64 MiB/t2/p1 default still unlock.
-//
-// Transitional seam for `pakt-cli`'s `rekey` module (not part of the v0 public
-// surface).
-#[doc(hidden)]
-pub const DEFAULT_ARGON2: Argon2Params = Argon2Params {
+// Internal shared default for new password slots (rekey uses the same
+// profile). Not part of the public API surface.
+pub(crate) const DEFAULT_ARGON2: Argon2Params = Argon2Params {
     m_kib: 262_144,
     t: 4,
     p: 2,
@@ -270,20 +268,16 @@ pub fn build_archive(input: &PackInput<'_>) -> Result<Vec<u8>, PaktError> {
     build_archive_with_frames(input, &frames)
 }
 
-/// Transitional seam for `pakt-cli`'s `rekey` module (not part of the v0
-/// public surface).
-#[doc(hidden)]
-pub struct SecretMaterial<'a> {
-    pub dek: &'a [u8; 32],
-    pub sb_flags: u32,
-    pub slots: Vec<u8>,
-    pub key_slot_count: u16,
+// Internal key-slot material used by archive writing and rekey.
+pub(crate) struct SecretMaterial<'a> {
+    pub(crate) dek: &'a [u8; 32],
+    pub(crate) sb_flags: u32,
+    pub(crate) slots: Vec<u8>,
+    pub(crate) key_slot_count: u16,
 }
 
-/// Transitional seam for `pakt-cli`'s `rekey` module (not part of the v0
-/// public surface).
-#[doc(hidden)]
-pub fn secret_material<'a>(
+// Internal helper shared by archive writing and rekey.
+pub(crate) fn secret_material<'a>(
     secret: &Secret<'_>,
     dek: &'a [u8; 32],
     salt: &[u8; 32],
@@ -339,10 +333,8 @@ pub fn secret_material<'a>(
 /// usable slot maps to `E_UNLOCK_FAILED` without distinguishing slot kinds.
 /// Returns `(dek, plain_only_slot)` for the superblock plaintext flag check.
 ///
-/// Transitional seam for `pakt-cli`'s `rekey` module (not part of the v0
-/// public surface).
-#[doc(hidden)]
-pub fn unlock_slots(
+/// Internal helper shared by read/write paths, repair and rekey.
+pub(crate) fn unlock_slots(
     slot_region: &[u8],
     key_slot_count: u16,
     secret: &Secret<'_>,

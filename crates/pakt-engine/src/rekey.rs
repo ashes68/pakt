@@ -3,13 +3,17 @@
 //! The source is fully verified before the first output write. Brick ciphertext
 //! and the DEK are preserved; explicitly requested shredding only changes
 //! historical slot bytes in the destination. The caller supplies a
-//! stable source and an empty destination distinct from it, and owns temporary
-//! output cleanup and atomic publication if copying or writing fails.
+//! stable source and an empty destination distinct from it; [`rekey_archive`]
+//! owns the same-directory temporary output, `sync_all`, and create-if-absent
+//! publication. The generic [`write_rekey_archive`] writes to a caller-supplied
+//! writer and leaves temporary-file/atomic publication to the caller.
 
 use crate::archive::{secret_material, unlock_slots, Secret, DEFAULT_ARGON2};
+use crate::error::EngineError;
+use crate::host;
 use crate::pipeline::ReadOptions;
 use crate::signature::seal_superblock;
-use crate::source::BrickSource;
+use crate::source::{BrickSource, FileSource};
 use crate::stream::{verify_archive_source_with_options_unlocked, StreamError};
 use pakt_crypto::hash::blake3_hash;
 use pakt_crypto::keyslot::RECIPIENT_SLOT_LABEL;
@@ -23,22 +27,44 @@ use pakt_spec::signature::SIGNATURE_BLOCK_LEN;
 use pakt_spec::superblock::{Superblock, SB_FLAG_FEC, SB_FLAG_PLAINTEXT, SB_FLAG_SIGNED};
 use std::io::Write;
 use std::ops::Range;
+use std::path::Path;
 use zeroize::Zeroizing;
 
 mod history;
 
 const COPY_CHUNK_LEN: usize = 65_536;
 
-pub struct RekeyOptions<'a> {
-    pub new_secret: Secret<'a>,
-    pub signing_key: Option<&'a SigningKeyPair>,
-    pub drop_signature: bool,
-    pub shred_old_slots: bool,
+/// Whether rekey zeroes historical key-slot bytes in the new generation.
+///
+/// Shredding only zeroes validated historical slots in OUT; it is not physical
+/// erasure and does not prevent rollback to an unshredded copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShredOldSlots {
+    /// Copy historical slot bytes unchanged.
+    Keep,
+    /// Zero validated historical key slots in OUT.
+    Shred,
 }
 
+/// Options for rekeying an archive into a new generation.
+#[derive(Debug, Clone, Copy)]
+pub struct RekeyOptions<'a> {
+    /// Secret protecting the new generation's key slot region.
+    pub new_secret: Secret<'a>,
+    /// Optional signing key; `None` requires `drop_signature` for a signed source.
+    pub signing_key: Option<&'a SigningKeyPair>,
+    /// Explicitly drop the source signature instead of re-signing.
+    pub drop_signature: bool,
+    /// Whether historical key slots in OUT are zeroed.
+    pub shred_old_slots: ShredOldSlots,
+}
+
+/// Typed summary of a completed rekey.
 #[derive(Debug, Clone, Copy)]
 pub struct RekeySummary {
+    /// Final (new generation) superblock written twice at the archive tail.
     pub superblock: Superblock,
+    /// Total length in bytes of the rekeyed archive.
     pub archive_len: u64,
 }
 
@@ -50,20 +76,58 @@ fn arg_err(message: &'static str) -> PaktError {
     PaktError::new(ErrorCode::Arg, message)
 }
 
+/// Rekey `archive` into a new generation at `out`.
+///
+/// `out` must be distinct from `archive` and must not already exist; an
+/// existing directory entry (including a hard-link alias of the input) fails
+/// with `E_ARG` and leaves both files untouched. The complete, synced output
+/// is published with a single create-if-absent hard link; a filesystem without
+/// hard-link support fails closed and any incomplete temporary file is removed.
+/// On failure, `archive` and any pre-existing `out` remain byte-identical.
+pub fn rekey_archive(
+    archive: &Path,
+    out: &Path,
+    old_secret: Secret<'_>,
+    options: RekeyOptions<'_>,
+) -> Result<RekeySummary, EngineError> {
+    if archive == out {
+        return Err(EngineError::arg("output must differ from input archive"));
+    }
+    match std::fs::symlink_metadata(out) {
+        Ok(_) => return Err(EngineError::arg("rekey output already exists")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(EngineError::io("stat rekey output", err)),
+    }
+    let meta =
+        std::fs::metadata(archive).map_err(|e| EngineError::io("read archive metadata", e))?;
+    if !meta.is_file() {
+        return Err(EngineError::arg("archive path is not a regular file"));
+    }
+    let source = FileSource::open(archive)
+        .map_err(|err| EngineError::io("open archive", std::io::Error::other(err.to_string())))?;
+    let prepared =
+        prepare_rekey(&source, source.len(), old_secret, options).map_err(EngineError::from)?;
+    host::write_new_no_replace_stream(out, |file| {
+        prepared.write_to(file).map_err(EngineError::from)
+    })
+}
+
 /// Copy the archive and append a new metadata generation. Optional shredding
 /// replaces validated historical KeySlot bytes with zeroes in the copy.
 ///
 /// Input validation, credential generation, slot readback and offset checks
 /// finish before writing. A writer/source failure during copying can leave a
-/// partial destination, which the filesystem caller must discard.
+/// partial destination, which the caller must discard.
 pub fn write_rekey_archive<S: BrickSource + ?Sized, W: Write>(
     source: &S,
     file_len: u64,
     old_secret: Secret<'_>,
     options: RekeyOptions<'_>,
     writer: &mut W,
-) -> Result<RekeySummary, StreamError> {
-    prepare_rekey(source, file_len, old_secret, options)?.write_to(writer)
+) -> Result<RekeySummary, EngineError> {
+    let prepared =
+        prepare_rekey(source, file_len, old_secret, options).map_err(EngineError::from)?;
+    prepared.write_to(writer).map_err(EngineError::from)
 }
 
 pub(crate) struct PreparedRekey<'a, S: ?Sized> {
@@ -104,7 +168,7 @@ pub(crate) fn prepare_rekey<'a, S: BrickSource + ?Sized>(
     if new_plaintext != (old.flags & SB_FLAG_PLAINTEXT != 0) {
         return Err(arg_err("changing plaintext protection mode requires repacking").into());
     }
-    let shredded_slots = if options.shred_old_slots {
+    let shredded_slots = if matches!(options.shred_old_slots, ShredOldSlots::Shred) {
         history::enumerate(source, file_len, old, &dek)?
     } else {
         Vec::new()

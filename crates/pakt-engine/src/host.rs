@@ -124,6 +124,42 @@ impl Drop for TempGuard {
     }
 }
 
+/// Create a unique same-directory temporary sibling for `dest`.
+///
+/// `read_write` opens the temp file read+write (used by in-place repair);
+/// otherwise it is write-only. The returned guard removes the file on drop
+/// unless disarmed after publication.
+pub(crate) fn create_temp_sibling(
+    dest: &Path,
+    read_write: bool,
+    context: &'static str,
+) -> Result<(File, TempGuard), EngineError> {
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let rnd: [u8; 8] = random_bytes()?;
+        let name = format!(".pakt-tmp-{pid}-{}", crate::hexutil::encode(&rnd));
+        let tmp_path = parent.join(name);
+        match OpenOptions::new()
+            .read(read_write)
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((file, TempGuard::new(tmp_path))),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(EngineError::io(context, err)),
+        }
+    }
+    Err(EngineError::io(
+        context,
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "8 name collisions"),
+    ))
+}
+
 /// A same-directory temporary file that is atomically renamed into place.
 ///
 /// Creation refuses an existing destination (`E_PATH`). The temporary file is
@@ -152,34 +188,11 @@ impl AtomicFile {
     }
 
     fn create_unique(dest: &Path) -> Result<Self, EngineError> {
-        let parent = match dest.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        let pid = std::process::id();
-        for _ in 0..8 {
-            let rnd: [u8; 8] = random_bytes()?;
-            let name = format!(".pakt-tmp-{pid}-{}", crate::hexutil::encode(&rnd));
-            let tmp_path = parent.join(name);
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-            {
-                Ok(file) => {
-                    return Ok(Self {
-                        file: Some(file),
-                        guard: TempGuard::new(tmp_path),
-                    });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(EngineError::io("create temporary file", err)),
-            }
-        }
-        Err(EngineError::io(
-            "could not allocate a unique temporary file",
-            std::io::Error::new(std::io::ErrorKind::AlreadyExists, "8 name collisions"),
-        ))
+        let (file, guard) = create_temp_sibling(dest, false, "create temporary file")?;
+        Ok(Self {
+            file: Some(file),
+            guard,
+        })
     }
 
     /// Mutable handle to the open temporary file.
@@ -232,6 +245,47 @@ impl AtomicFile {
 /// Write `data` to a new file `dest` in two phases (see [`AtomicFile`]).
 pub fn write_new_atomic(dest: &Path, data: &[u8]) -> Result<(), EngineError> {
     write_new_atomic_with_mtime(dest, data, None)
+}
+
+/// Publish a complete, synced file with a single create-if-absent operation.
+///
+/// Unlike rename, a hard link cannot replace an existing directory entry.
+/// A filesystem without hard-link support fails closed; there is no rename
+/// fallback. The destination is pre-checked and an `E_ARG` is returned when it
+/// already exists (including a concurrent winner). Temporary cleanup is
+/// best-effort; a failed unlink after publication leaves the guard to retry on
+/// drop and never reports the committed publication as failed.
+pub(crate) fn write_new_no_replace_stream<T, F>(dest: &Path, write: F) -> Result<T, EngineError>
+where
+    F: FnOnce(&mut File) -> Result<T, EngineError>,
+{
+    match fs::symlink_metadata(dest) {
+        Ok(_) => return Err(EngineError::arg("rekey output already exists")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(EngineError::io("stat rekey output", err)),
+    }
+    let (file, mut guard) = create_temp_sibling(dest, false, "create temporary file")?;
+    let tmp_path = guard.path();
+    let mut file = file;
+    let result = write(&mut file)?;
+    file.sync_all()
+        .map_err(|err| EngineError::io("sync rekey output", err))?;
+    drop(file);
+    if let Err(err) = fs::hard_link(tmp_path, dest) {
+        if err.kind() == std::io::ErrorKind::AlreadyExists || fs::symlink_metadata(dest).is_ok() {
+            return Err(EngineError::arg("rekey output already exists"));
+        }
+        return Err(EngineError::io(
+            "publish rekey output without replacing",
+            err,
+        ));
+    }
+    // Publication has committed. A failed unlink must not turn it into a
+    // reported failure or remove OUT; the guard retries cleanup on drop.
+    if fs::remove_file(tmp_path).is_ok() {
+        guard.disarm();
+    }
+    Ok(result)
 }
 
 /// Two-phase write with best-effort mtime restoration before the atomic rename.
@@ -324,5 +378,50 @@ mod tests {
         assert_eq!(fs::read(&fresh).unwrap(), b"complete");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn test_output_dir() -> PathBuf {
+        let id = crate::hexutil::encode(&random_bytes::<8>().unwrap());
+        let dir = std::env::temp_dir().join(format!("pakt-publish-{id}"));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn no_replace_publish_refuses_a_target_created_after_precheck() {
+        use std::io::Write;
+        let dir = test_output_dir();
+        let output = dir.join("archive.pakt");
+        let result = write_new_no_replace_stream(&output, |file| {
+            file.write_all(b"new archive").unwrap();
+            fs::write(&output, b"concurrent winner").unwrap();
+            Ok(())
+        });
+        assert_eq!(fs::read(&output).unwrap(), b"concurrent winner");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::Arg));
+        assert!(err.to_string().starts_with("E_ARG:"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_replace_publish_discards_partial_temp_on_writer_failure() {
+        use std::io::Write;
+        let dir = test_output_dir();
+        let output = dir.join("archive.pakt");
+        let result = write_new_no_replace_stream::<(), _>(&output, |file| {
+            file.write_all(b"partial archive").unwrap();
+            Err(EngineError::io(
+                "write output",
+                std::io::Error::other("injected failure"),
+            ))
+        });
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let err = result.unwrap_err();
+        assert!(err.is_io());
+        assert!(!err.to_string().starts_with("E_"));
+        assert!(err.to_string().starts_with("write output:"));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

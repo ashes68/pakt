@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Same-batch A/B for the pakt-engine library split (S1 and S2).
+"""Same-batch A/B for the pakt-engine library split (S1, S2 and S3).
 
 Compares two release `pakt` CLIs (baseline vs candidate working tree) on the
 acceptance scenarios from docs/pakt-engine-API化改造参考方案-v1.md §8.3
-(S1 baseline `6a2d0de`, S2 baseline `7bd8a21`):
+(S1 baseline `6a2d0de`, S2 baseline `7bd8a21`, S3 baseline `03dbbe6`):
 
 * `--version` paired startup probe (lightweight code-layout / startup drift);
 * `pakt verify` 13.65 MB fixture archive, threads 1 and 2;
@@ -180,7 +180,7 @@ def main() -> int:
     parser.add_argument("--workdir", required=True, help="scratch directory for fixtures/outputs")
     parser.add_argument("--out", required=True, help="raw JSON output path")
     parser.add_argument("--label", default="", help="free-form label (platform / host)")
-    parser.add_argument("--phase", choices=("s1", "s2"), default="s1", help="evidence phase / schema tag")
+    parser.add_argument("--phase", choices=("s1", "s2", "s3"), default="s1", help="evidence phase / schema tag")
     args = parser.parse_args()
 
     baseline = os.path.abspath(args.baseline)

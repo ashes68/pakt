@@ -1,4 +1,5 @@
-//! PAKT-1 archive engine: read, verify, pack and extract Pakt archives.
+//! PAKT-1 archive engine: read, verify, pack, extract, sign, repair and rekey
+//! Pakt archives.
 //!
 //! `pakt-engine` is the shared Rust library behind the `pakt` CLI and the
 //! Opakt front end. It owns archive-level behavior: superblock and key-slot
@@ -35,12 +36,20 @@
 //! * host helpers: the [`host`] module (`AtomicFile`, `TempGuard`, atomic
 //!   writers, CSPRNG bytes, timestamp/permission mapping)
 //!
+//! **Signing, repair and rekey (S3):**
+//!
+//! * signed copy: [`SignOptions`], [`SignSummary`], [`sign_archive`]
+//! * in-place FEC repair: [`RepairMode`], [`RepairOutcome`], [`repair_no_key`],
+//!   [`repair_keyed`]
+//! * credential rotation: [`RekeyOptions`], [`RekeySummary`], [`ShredOldSlots`],
+//!   [`rekey_archive`] (path API), [`write_rekey_archive`] (caller-supplied
+//!   writer)
+//!
 //! Everything else in this crate — other module paths, the legacy in-memory
 //! builders in [`archive`], the internal streaming writer in [`stream`],
-//! test helpers and `#[doc(hidden)]` transition seams — is implementation
-//! detail shared with `pakt-cli` for now and is **not** an API promise.
-//! See `docs/pakt-engine-开发指南-v1.md` for the contract and the extension
-//! rules.
+//! `#[doc(hidden)]` test/probe helpers — is implementation detail and is
+//! **not** an API promise. See `docs/pakt-engine-开发指南-v1.md` for the
+//! contract and the extension rules.
 //!
 //! # Security and behavior semantics
 //!
@@ -66,10 +75,28 @@
 //!   destination entries are never overwritten, archive paths are validated
 //!   component-by-component, and mtime/mode restoration failures are reported
 //!   as warnings in [`ExtractReport`] rather than failing the extraction.
-//! * S2 pack/extract operations report source and destination I/O through
-//!   [`EngineError::Io`]. The v0 read APIs keep their original `PaktError` /
-//!   `StreamError` signatures; the legacy `FileSource` I/O mapping remains a
-//!   documented v0 compatibility constraint.
+//! * [`sign_archive`] fully verifies the input with the supplied secret
+//!   before creating `out`; `out` must differ from the input and must not
+//!   exist (`E_ARG` for the same file, `E_PATH` for an existing destination).
+//!   Re-signing replaces the signature block without changing archive length.
+//! * [`repair_no_key`] trusts an explicit missing-brick list and verifies only
+//!   keyless structure/hashes/Merkle root; [`RepairMode::NoKeyStructuralOnly`]
+//!   makes that authenticity limitation explicit. [`repair_keyed`] locates
+//!   damaged bricks through AEAD/`parity_mac`, reconstructs FEC stripes, and
+//!   fully re-verifies the temporary copy before atomic replacement; a
+//!   successful result reports `RepairMode::Keyed { verified: true }`.
+//!   Failed repairs leave the archive byte-identical and remove temporary
+//!   files.
+//! * [`rekey_archive`] fully verifies the input before writing and publishes
+//!   a new generation without replacing an existing destination (hard-link
+//!   create-if-absent; filesystems without hard links fail closed). Shredding
+//!   only zeroes historical key slots in the output; it is not physical
+//!   erasure and does not prevent rollback to an unshredded copy.
+//! * S2/S3 operations report source and destination I/O through
+//!   [`EngineError::Io`] (including legacy `FileSource` positional-read I/O);
+//!   protocol/authentication failures stay in [`EngineError::Pakt`], and
+//!   dynamic caller-argument failures use [`EngineError::Arg`]. The v0 read
+//!   APIs keep their original `PaktError` / `StreamError` signatures.
 
 #![forbid(unsafe_code)]
 
@@ -84,6 +111,9 @@ pub mod layout;
 pub mod pack;
 pub mod paktlz;
 pub mod pipeline;
+pub mod rekey;
+pub mod repair;
+pub mod sign;
 pub mod signature;
 pub mod source;
 pub mod stream;
@@ -108,6 +138,9 @@ pub use pakt_spec::error::{ErrorCode, PaktError};
 pub use pakt_spec::frame::FilterSpec;
 pub use pakt_spec::name_policy::{NAME_POLICY_LOOSE, NAME_POLICY_PORTABLE};
 pub use pipeline::{ReadOptions, DEFAULT_READ_THREADS, DESKTOP_READ_WINDOW_BUDGET_KIB};
+pub use rekey::{rekey_archive, write_rekey_archive, RekeyOptions, RekeySummary, ShredOldSlots};
+pub use repair::{repair_keyed, repair_no_key, RepairMode, RepairOutcome};
+pub use sign::{sign_archive, SignOptions, SignSummary};
 pub use source::{BrickSource, FileSource, MemorySource};
 pub use stream::{
     inspect_archive_source, verify_archive_source_full, verify_archive_source_with_options,

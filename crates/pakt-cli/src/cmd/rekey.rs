@@ -2,10 +2,8 @@
 
 use super::{read_identity_file, read_password_file, read_signing_key, ParsedSecret};
 use crate::error::CliError;
-use crate::fsutil::{ensure_new_output, write_no_replace_stream};
-use crate::paths::open_archive_source;
-use crate::rekey::{prepare_rekey, RekeyOptions};
 use pakt_crypto::identity::decode_public_key_bech32;
+use pakt_engine::{rekey_archive, RekeyOptions, ShredOldSlots};
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -137,9 +135,6 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     if args.archive == args.output {
         return Err(CliError::arg("output must differ from input archive"));
     }
-    // Reject every existing directory entry, which also rejects aliases to
-    // the input (including hard links) without relying on path spelling.
-    ensure_new_output(args.output)?;
     let old = args.old.read()?;
     let new = match args.new {
         Some(credential) => credential.read()?,
@@ -151,22 +146,24 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         ),
     };
     let signing_key = args.sign_key.map(read_signing_key).transpose()?;
-    let source = open_archive_source(args.archive)?;
-    let prepared = prepare_rekey(
-        &source,
-        source.len(),
+    let summary = rekey_archive(
+        args.archive,
+        args.output,
         old.as_secret(),
         RekeyOptions {
             new_secret: new.as_secret(),
             signing_key: signing_key.as_ref(),
             drop_signature: args.drop_signature,
-            shred_old_slots: args.shred_old_slots,
+            shred_old_slots: if args.shred_old_slots {
+                ShredOldSlots::Shred
+            } else {
+                ShredOldSlots::Keep
+            },
         },
     )?;
     if args.shred_old_slots {
         eprintln!("warning: irreversible in OUT: zeroing all historical key slots only; the input, backups, snapshots and SSD/COW remnants are not erased. This is not physical erasure and does not prevent rollback to an unshredded copy.");
     }
-    let summary = write_no_replace_stream(args.output, |file| Ok(prepared.write_to(file)?))?;
     if args.drop_signature {
         eprintln!("warning: signature dropped from the new generation");
     }

@@ -6,25 +6,27 @@
 //! pakt-engine-smoke --roundtrip INPUT_DIR OUT_ARCHIVE OUT_DIR
 //!     (--plaintext | --password PW)
 //!     [--expect-member ARCHIVE_PATH --expect FILE]
+//! pakt-engine-smoke --s3-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)
 //! ```
 //!
 //! Deliberately depends only on `pakt-engine` (and `std`): it is the proof
 //! that the public surface is sufficient to inspect, fully verify, open,
-//! list, stream, pack, verify and extract without `pakt-cli`. Exit status:
-//! `0` on success, the `ErrorCode` numeric value for protocol failures (`2`
-//! for argument errors, `1` for local I/O or usage problems).
+//! list, stream, pack, sign, rekey, verify and extract without `pakt-cli`.
+//! Exit status: `0` on success, the `ErrorCode` numeric value for protocol
+//! failures (`2` for argument errors, `1` for local I/O or usage problems).
 
 use pakt_engine::{
-    extract_archive, inspect_archive_source, pack_paths, verify_archive_source_with_options,
-    ArchiveReader, EngineError, ExtractOptions, FileSource, PackOptions, PaktError, ReadOptions,
-    Secret, StreamError,
+    extract_archive, inspect_archive_source, pack_paths, rekey_archive, sign_archive,
+    verify_archive_source_with_options, ArchiveReader, EngineError, ExtractOptions, FileSource,
+    PackOptions, PaktError, ReadOptions, RekeyOptions, Secret, ShredOldSlots, SignOptions,
+    SigningKeyPair, StreamError,
 };
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: pakt-engine-smoke ARCHIVE (--plaintext | --password PW) [--member PATH] [--out FILE] [--expect FILE]\n       pakt-engine-smoke --roundtrip INPUT_DIR OUT_ARCHIVE OUT_DIR (--plaintext | --password PW) [--expect-member PATH --expect FILE]";
+const USAGE: &str = "usage: pakt-engine-smoke ARCHIVE (--plaintext | --password PW) [--member PATH] [--out FILE] [--expect FILE]\n       pakt-engine-smoke --roundtrip INPUT_DIR OUT_ARCHIVE OUT_DIR (--plaintext | --password PW) [--expect-member PATH --expect FILE]\n       pakt-engine-smoke --s3-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)";
 
 enum SmokeError {
     Pakt(PaktError),
@@ -210,10 +212,115 @@ fn run_roundtrip(args: &[String]) -> Result<(), SmokeError> {
     Ok(())
 }
 
+fn run_s3_ops(args: &[String]) -> Result<(), SmokeError> {
+    let mut plaintext = false;
+    let mut password: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            "--plaintext" => plaintext = true,
+            "--password" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| SmokeError::Local("--password needs a value".into()))?;
+                password = Some(value.clone());
+            }
+            other if other.starts_with('-') => {
+                return Err(SmokeError::Local(format!(
+                    "unknown option {other}: {USAGE}"
+                )));
+            }
+            other => positionals.push(other.to_string()),
+        }
+        i += 1;
+    }
+    if positionals.len() != 2 {
+        return Err(SmokeError::Local(format!(
+            "--s3-ops expects INPUT_DIR WORK_DIR: {USAGE}"
+        )));
+    }
+    let secret = parse_secret(plaintext, password.as_deref())?;
+    let input_dir = PathBuf::from(&positionals[0]);
+    let work_dir = PathBuf::from(&positionals[1]);
+    std::fs::create_dir_all(&work_dir)
+        .map_err(|err| SmokeError::Local(format!("create {}: {err}", work_dir.display())))?;
+    let base = work_dir.join("base.pakt");
+    let signed = work_dir.join("signed.pakt");
+    let rekeyed = work_dir.join("rekeyed.pakt");
+    let packed = pack_paths(
+        &base,
+        std::slice::from_ref(&input_dir),
+        secret,
+        &PackOptions::default(),
+    )?;
+    println!(
+        "pack: ok entries={} archive_len={}",
+        packed.entry_count, packed.archive_len
+    );
+    let signing_key = SigningKeyPair::generate()?;
+    let signed_summary = sign_archive(
+        &base,
+        &signed,
+        secret,
+        &signing_key,
+        &SignOptions::default(),
+    )?;
+    println!(
+        "sign: ok archive_len={} key_fingerprint={}",
+        signed_summary.archive_len,
+        hex(&signed_summary.key_fingerprint)
+    );
+    let rekey_summary = rekey_archive(
+        &signed,
+        &rekeyed,
+        secret,
+        RekeyOptions {
+            new_secret: secret,
+            signing_key: Some(&signing_key),
+            drop_signature: false,
+            shred_old_slots: ShredOldSlots::Keep,
+        },
+    )?;
+    println!(
+        "rekey: ok generation={} archive_len={}",
+        rekey_summary.superblock.generation, rekey_summary.archive_len
+    );
+    let source = FileSource::open(&rekeyed)?;
+    let len = source.len();
+    let verified =
+        verify_archive_source_with_options(&source, len, secret, None, ReadOptions::sequential())?;
+    if verified.signature_fingerprint != Some(signing_key.fingerprint()) {
+        return Err(SmokeError::Local(
+            "rekeyed archive signature fingerprint mismatch".into(),
+        ));
+    }
+    if verified.superblock.generation != 2 {
+        return Err(SmokeError::Local(
+            "rekeyed archive generation mismatch".into(),
+        ));
+    }
+    println!(
+        "s3-verify: ok entries={} generation={} signed={}",
+        verified.entries.len(),
+        verified.superblock.generation,
+        verified.signature_fingerprint.is_some()
+    );
+    Ok(())
+}
+
 fn run() -> Result<(), SmokeError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--roundtrip") {
         return run_roundtrip(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("--s3-ops") {
+        return run_s3_ops(&args[1..]);
     }
     let mut archive: Option<String> = None;
     let mut plaintext = false;

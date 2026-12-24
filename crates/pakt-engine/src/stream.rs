@@ -1105,16 +1105,12 @@ struct UnlockedArchive {
     signature_fingerprint: Option<[u8; 32]>,
 }
 
-/// Validated keyed repair base: the existing unlock/verify prefix through
+/// Internal keyed repair base: the existing unlock/verify prefix through
 /// manifest/FEC cross-field checks, without touching any brick payloads.
-///
-/// Transitional seam for `pakt-cli`'s `repair` module (not part of the v0
-/// public surface; expected to be retired when repair moves into the engine).
-#[doc(hidden)]
-pub struct RepairArchive {
-    pub directory: Vec<DirectoryEntry>,
-    pub fec_table: FecTable,
-    pub dek: Zeroizing<[u8; 32]>,
+pub(crate) struct RepairArchive {
+    pub(crate) directory: Vec<DirectoryEntry>,
+    pub(crate) fec_table: FecTable,
+    pub(crate) dek: Zeroizing<[u8; 32]>,
 }
 
 const FEC_STREAM_CHUNK: usize = 65_536;
@@ -1253,10 +1249,8 @@ fn unlock_source<S: BrickSource + ?Sized>(
     })
 }
 
-/// Transitional seam for `pakt-cli`'s `repair` module (not part of the v0
-/// public surface).
-#[doc(hidden)]
-pub fn unlock_for_repair<S: BrickSource + ?Sized>(
+/// Internal unlock + manifest/FEC validation for keyed repair.
+pub(crate) fn unlock_for_repair<S: BrickSource + ?Sized>(
     source: &S,
     file_len: u64,
     secret: Secret<'_>,
@@ -1682,13 +1676,9 @@ pub fn verify_archive_source_with_options<S: BrickSource + ?Sized>(
     Ok(summary)
 }
 
-/// Verify and additionally return the unlocked DEK for `pakt sign` (crate
-/// internal only; never exposed to CLI output).
-///
-/// Transitional seam for `pakt-cli`'s `rekey` and `sign` glue (not part of the
-/// v0 public surface).
-#[doc(hidden)]
-pub fn verify_archive_source_with_options_unlocked<S: BrickSource + ?Sized>(
+/// Verify and additionally return the unlocked DEK for engine signing and
+/// repair (crate internal only; never exposed in CLI output).
+pub(crate) fn verify_archive_source_with_options_unlocked<S: BrickSource + ?Sized>(
     source: &S,
     file_len: u64,
     secret: Secret<'_>,

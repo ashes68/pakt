@@ -84,7 +84,7 @@ impl EngineError {
 
 impl From<PaktError> for EngineError {
     fn from(value: PaktError) -> Self {
-        Self::Pakt(value)
+        Self::from_source_pakt(value)
     }
 }
 
@@ -154,5 +154,18 @@ mod tests {
             "archive I/O failed: source positional read failed"
         );
         assert_eq!(mapped.code(), None);
+    }
+
+    #[test]
+    fn from_pakt_uses_source_io_mapping_and_keeps_protocol_errors() {
+        let io: EngineError =
+            PaktError::new(ErrorCode::Truncated, "source positional read failed").into();
+        assert!(io.is_io());
+        assert_eq!(io.code(), None);
+
+        let format: EngineError = PaktError::new(ErrorCode::Format, "bad layout").into();
+        assert!(!format.is_io());
+        assert_eq!(format.code(), Some(ErrorCode::Format));
+        assert!(format.to_string().starts_with("E_FORMAT"));
     }
 }

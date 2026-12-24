@@ -551,7 +551,6 @@ dependencies = [
 name = "pakt-fuzz"
 version = "0.0.0-preview.1"
 dependencies = [
- "pakt-cli",
  "pakt-crypto",
  "pakt-engine",
  "pakt-filters",

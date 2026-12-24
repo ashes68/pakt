@@ -19,10 +19,8 @@ fn format_err(context: &'static str) -> PaktError {
 /// verification so T22 signed-owned failures surface as `E_FORMAT` or
 /// `E_SIGNATURE` rather than `E_SB_MAC`. Returns the verified fingerprint.
 ///
-/// Transitional seam for `pakt-cli`'s `rekey`/`repair` modules (not part of
-/// the v0 public surface).
-#[doc(hidden)]
-pub fn verify_signed_superblock<S: BrickSource + ?Sized>(
+/// Internal helper shared by archive reading, repair, rekey and signing.
+pub(crate) fn verify_signed_superblock<S: BrickSource + ?Sized>(
     source: &S,
     sb: &Superblock,
     sb_bytes: &[u8],
@@ -59,10 +57,8 @@ pub fn verify_signed_superblock<S: BrickSource + ?Sized>(
 /// superblock bytes. The caller must already have set `flags`/`signature_*`
 /// consistently with `signer`.
 ///
-/// Transitional seam for `pakt-cli`'s `rekey`/`sign` glue (not part of the v0
-/// public surface).
-#[doc(hidden)]
-pub fn seal_superblock(
+/// Internal helper shared by archive writing, rekey and signing.
+pub(crate) fn seal_superblock(
     mut sb: Superblock,
     dek: &[u8; 32],
     signer: Option<&SigningKeyPair>,

@@ -1,15 +1,15 @@
 //! Deterministic robustness checks of the real rekey planner and writer.
 //! Only synthetic, small plaintext archives are used; no filesystem is touched.
 
-use pakt_cli::rekey::{write_rekey_archive, RekeyOptions, RekeySummary};
 use pakt_engine::archive::Secret;
 use pakt_engine::source::MemorySource;
-use pakt_engine::stream::{verify_archive_source_full, StreamError};
+use pakt_engine::stream::verify_archive_source_full;
+use pakt_engine::{write_rekey_archive, EngineError, RekeyOptions, RekeySummary, ShredOldSlots};
 use pakt_fuzz::{arg_u64, run, SEED_ARCHIVE_V100};
 use pakt_spec::consts::SUPERBLOCK_TAIL_LEN;
 use std::io::{self, Write};
 
-fn rotate(input: &[u8], shred: bool, writer: &mut impl Write) -> Result<RekeySummary, StreamError> {
+fn rotate(input: &[u8], shred: bool, writer: &mut impl Write) -> Result<RekeySummary, EngineError> {
     write_rekey_archive(
         &MemorySource::new(input),
         input.len() as u64,
@@ -18,7 +18,11 @@ fn rotate(input: &[u8], shred: bool, writer: &mut impl Write) -> Result<RekeySum
             new_secret: Secret::Plaintext,
             signing_key: None,
             drop_signature: false,
-            shred_old_slots: shred,
+            shred_old_slots: if shred {
+                ShredOldSlots::Shred
+            } else {
+                ShredOldSlots::Keep
+            },
         },
         writer,
     )
@@ -105,8 +109,11 @@ fn main() {
                         input.len() as u64
                     );
                 }
-                Err(StreamError::Pakt(_)) => assert_eq!(count.0, 0),
-                Err(StreamError::Io(err)) => panic!("unexpected in-memory I/O: {err}"),
+                Err(EngineError::Pakt(_)) => assert_eq!(count.0, 0),
+                Err(EngineError::Arg(message)) => panic!("unexpected argument error: {message}"),
+                Err(EngineError::Io { source, .. }) => {
+                    panic!("unexpected in-memory I/O: {source}")
+                }
             }
         },
     );
