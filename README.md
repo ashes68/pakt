@@ -27,6 +27,7 @@ Set-Content -Path hello.txt -Value 'Hello, Pakt' -Encoding UTF8
 - [PAKT-1 格式规范](docs/spec-pakt-1.md) · [M1](docs/Pakt-M1-勘误-v0.1.md) / [M2](docs/Pakt-M2-勘误-v0.2.md) / [M3](docs/Pakt-M3-勘误-v0.3.md) 勘误
 - [路线图与发布条件](docs/路线图与预览版退出条件-v1.md) · [工程质量标准](docs/工程质量标准-v1.md)
 - [变更日志](CHANGELOG.md) · [开发进度与历史记录](docs/开发进度.md)
+- [安全政策与私密漏洞报告](SECURITY.md)
 
 ## 许可
 
