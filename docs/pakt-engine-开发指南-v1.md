@@ -1,6 +1,6 @@
 # `pakt-engine` 开发指南 v1
 
-> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）+ S4 进度/协作式取消 + 公开 push 式流写入器 + CLI 进度条与 Ctrl+C 取消接入已落地**，随 workspace `0.0.0-preview.1` 预览版线维护
+> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）+ S4 进度/协作式取消 + 公开 push 式流写入器 + CLI 进度条与 Ctrl+C 取消接入 + PaktLZ FAST v2 编码器结构优化（位流/解码器未变）已落地**，随 workspace `0.0.0-preview.1` 预览版线维护
 > 日期：2026-12-24
 > 适用对象：`pakt-engine` 内部维护者、`pakt-cli` 维护者、Opakt（`opakt-bridge`）及其他外部 Rust 消费者
 > 参考：`docs/pakt-engine-API化改造参考方案-v1.md`、`docs/spec-pakt-1.md`、`docs/工程质量标准-v1.md`、`docs/backlog.md`、`docs/pakt-engine-S2实施与证据记录-v1.md`、`docs/pakt-engine-S3实施与证据记录-v1.md`、`docs/pakt-engine-API补遗实施与证据记录-v1.md`、`docs/pakt-engine-S4与公开push写入器实施与证据记录-v1.md`、`docs/CLI进度条与取消接入实施与证据记录-v1.md`
@@ -732,6 +732,7 @@ pakt-engine-smoke --roundtrip INPUT_DIR OUT_ARCHIVE OUT_DIR (--plaintext | --pas
 pakt-engine-smoke --s3-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)
 pakt-engine-smoke --key-ops INPUT_DIR WORK_DIR
 pakt-engine-smoke --s4-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)
+pakt-engine-smoke --neg-ops INPUT_DIR WORK_DIR
 ```
 
 - 读侧模式成功依次打印 `inspect: ok …` / `verify: ok …` / `open: ok …` / `extract: ok …`（带 `--expect` 时 `match: ok`），退出 0；
@@ -739,7 +740,13 @@ pakt-engine-smoke --s4-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)
 - `--s3-ops` 模式只用 `pakt-engine` 完成 `pack_paths` → `sign_archive`（生成签名密钥）→ `rekey_archive`（重签、`ShredOldSlots::Keep`）→ verify，依次打印 `pack: ok …` / `sign: ok …` / `rekey: ok generation=2 …` / `s3-verify: ok …`（断言 generation=2 与签名指纹匹配）；
 - `--key-ops` 模式只用 `pakt-engine` 完成 `keygen_identity` → `read_identity_key` → `keygen_signing_key` → `read_signing_key` → `pack_paths`（收件人公钥加密）→ verify（身份解锁）→ `sign_archive`（加载的签名密钥）→ verify，依次打印 `keygen: ok …` / `pack: ok …` / `verify: ok …` / `sign: ok …` / `key-verify: ok …`（断言公钥/指纹文件与摘要一致、签名指纹匹配）；
 - `--s4-ops` 模式只用 `pakt-engine` 完成 `PushArchiveWriter`（遍历输入目录用 `push_file` 喂数据）→ `verify_archive_source_with_control`（观察 `Verify` 进度）→ 预取消 token 验证返回 `Cancelled`，依次打印 `push: ok …` / `progress: ok …` / `cancel: ok`；
-- `EngineError`：`Pakt` 打印 `error: E_… (0x..): …` 并按 `ErrorCode::code()` 退出；`Arg` 退出 2；`Io`/本地 I/O/用法错误退出 1；`Cancelled` 打印 `error: cancelled: operation cancelled` 并退出 2（smoke 二进制自身的映射，区别于 `pakt` CLI 的 130）。
+- `--neg-ops` 模式（位置参数仅 `INPUT_DIR WORK_DIR`，不接 `--plaintext`/`--password`）只用 `pakt-engine` + `std` 在独立消费端构造负向夹具：内部 scratch 目录固定为 `WORK_DIR/neg-cases`（每次运行先清理重建），依次执行并打印 `hash-mismatch: ok checks=6`、`wrong-password: ok checks=5`、`s3-negative: ok checks=6`、`s4-negative: ok checks=5`、`push-negative: ok checks=5`；任一断言不符或预期失败的操作意外成功都会以退出码 1 报错（stderr 给出期望与实际错误）。覆盖矩阵：
+  - `hash-mismatch`：按 `inspect_archive_source` 返回的 `superblock.brick_dir_offset`/`key_slots_offset` 在内存中翻转砖目录首/尾字节，断言 `verify_archive_source_with_options`、`verify_archive_source_with_control`、`ArchiveReader::open` 均返回 `ErrorCode::HashMismatch`（`E_HASH_MISMATCH`）；另在加密归档上用**正确口令**验证目录篡改仍报 `E_HASH_MISMATCH` 而非口令错误；
+  - `wrong-password`：错误口令访问口令保护归档，`verify`、`ArchiveReader::open`（`PaktError`）与 `extract_archive`、`sign_archive`、`rekey_archive`（`EngineError.code() == Some(ErrorCode::UnlockFailed)`）全部命中 `E_UNLOCK_FAILED`，且目标文件/目录未被创建；
+  - `s3-negative`：`sign_archive` 原地覆盖（`E_ARG`）与目标已存在（`E_PATH`）、`rekey_archive` 目标已存在/原地/已签名档缺签名钥且不 `drop_signature`（`E_ARG`）、`repair_no_key` 空砖索引（`E_ARG`），并断言原文件或预存文件字节完全不变；
+  - `s4-negative`：预取消 token 下 `extract_archive_with_control`（`ExtractFailure.error` 为 `Cancelled` 且报告为空、目标目录未创建）、`stream_file_with_control`（返回 `Cancelled` 且输出缓冲 0 字节）、`pack_paths_with_control`、`sign_archive_with_control`、`rekey_archive_with_control`（返回 `EngineError::Cancelled` 且未留下目标文件）；
+  - `push-negative`：`PushArchiveWriter` 空条目与 `dict_auto=true` 报 `E_ARG`，未 `begin_file` 直接 `push_chunk`、超声明大小 `push_chunk` 报 `E_FORMAT`（`ErrorCode::Format`），短数据 `end_file` 返回包含 `declared size` 的错误；
+- `EngineError`：`Pakt` 打印 `error: E_… (0x..): …` 并按 `ErrorCode::code()` 退出；`Arg` 退出 2；`Io`/本地 I/O/用法错误退出 1；`Cancelled` 打印 `error: cancelled: operation cancelled` 并退出 2（smoke 二进制自身的映射，区别于 `pakt` CLI 的 130）。`--neg-ops` 内部捕获预期错误并返回 `Ok(())`，因此负向断言全部通过时整体退出 **0**。
 
 CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CLI smoke 后）复检：
 
@@ -749,9 +756,10 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 4. `$SMOKE --s3-ops ci-smoke/engine-input ci-smoke/s3-work --plaintext` → grep 断言 `pack: ok `、`sign: ok `、`rekey: ok generation=2 `、`s3-verify: ok `（证明不调 CLI 也能 sign/rekey/verify）；
 5. `$SMOKE --key-ops ci-smoke/engine-input ci-smoke/key-work` → grep 断言 `keygen: ok `、`pack: ok `、`verify: ok `、`sign: ok `、`key-verify: ok `（证明不调 CLI 也能生成/加载密钥并用其 pack/sign/verify）；
 6. `$SMOKE --s4-ops ci-smoke/engine-input ci-smoke/engine-s4 --plaintext` → grep 断言 `push: ok `、`progress: ok `、`cancel: ok`（证明不调 CLI 也能 push 写入、观察进度与协作式取消）；
-7. `cargo tree -p pakt-engine --edges normal --locked`、`-p pakt-engine-smoke` 与 `-p pakt-fuzz` 均不含 `pakt-cli`。
+7. `$SMOKE --neg-ops ci-smoke/engine-input ci-smoke/engine-neg` → grep 断言 `hash-mismatch: ok `、`wrong-password: ok `、`s3-negative: ok `、`s4-negative: ok `、`push-negative: ok `（独立消费端负向夹具：E_HASH_MISMATCH、错误口令 E_UNLOCK_FAILED、S3 写侧负向、S4 取消负向与 push 写入器负向）；
+8. `cargo tree -p pakt-engine --edges normal --locked`、`-p pakt-engine-smoke` 与 `-p pakt-fuzz` 均不含 `pakt-cli`。
 
-`E_HASH_MISMATCH` 负向当前只在 `stream::tests` / CLI 测试与本 crate 集成测试中覆盖，smoke 尚未单独构造该夹具（见 `docs/backlog.md` 记录）。
+`E_HASH_MISMATCH` 与口令错误、S3/S4 负向除单元/集成测试外，现已由 `--neg-ops` 在独立消费端覆盖并纳入 CI。
 
 ### 11.3 依赖方向与源约束（人工复核项）
 
@@ -772,3 +780,4 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 | v1.3 | 2026-12-24 | API 化补遗：新增 `keygen_identity`/`keygen_signing_key`/`read_identity_key`/`read_signing_key`、`IdentityKeySummary`/`SigningKeySummary` 与 `Identity` 根导出；CLI `keygen`/`sign-keygen`/密钥文件读取薄壳化；补 `--key-ops` smoke、`keys_public_api.rs`、错误/边界与测试基线 |
 | v1.4 | 2026-12-24 | S4 与公开 push 流写入器：新增进度/取消控制类型与 `EngineError::Cancelled`、全部 `*_with_control` 受控入口、`PackEntry`/`PushArchiveWriter`；既有签名/错误码/归档字节不变；补 `--s4-ops` smoke、`s4_public_api.rs`、阶段语义与取消副作用边界 |
 | v1.5 | 2026-12-24 | CLI 进度条与取消接入：7 个命令 `--progress`/`--no-progress`、TTY stderr 自动进度条、`run_with_cancel`/`cli::run_with_cancel`、bin 目标 `signal_handler.rs`（SIGINT + Windows SIGBREAK、第二次强退 `_exit(130)`）；`pakt` CLI `Cancelled` 映射由暂定 2 调整为 **130**，smoke 仍为 2；测试基线升至 378/384，补双端 A/B 与证据记录 |
+| v1.6 | 2026-12-24 | PaktLZ FAST v2 编码器结构优化：自适应链早停（16/16）、rep 优先偏置 1B、最小匹配 5B、匹配前缀索引 24B、lazy 阈值 48、跳过步长上限 256、rANS 精确倒数除法、移除预取与运行时实验配置；位流/解码器/向量不变，旧解码器可解；oracle 摘要更新为 `3fdf1938…00abd6`，证据见 [PaktLZ-FAST-v2优化实施与证据记录-v1.md](PaktLZ-FAST-v2优化实施与证据记录-v1.md)（未做 WSL 复核与正式 5 次 ABBA，见记录边界） |

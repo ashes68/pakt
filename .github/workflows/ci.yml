@@ -142,6 +142,12 @@ jobs:
           grep -q '^push: ok ' ci-smoke/engine-s4-smoke.txt
           grep -q '^progress: ok ' ci-smoke/engine-s4-smoke.txt
           grep -q '^cancel: ok$' ci-smoke/engine-s4-smoke.txt
+          "$SMOKE" --neg-ops ci-smoke/engine-input ci-smoke/engine-neg > ci-smoke/engine-neg-smoke.txt
+          grep -q '^hash-mismatch: ok ' ci-smoke/engine-neg-smoke.txt
+          grep -q '^wrong-password: ok ' ci-smoke/engine-neg-smoke.txt
+          grep -q '^s3-negative: ok ' ci-smoke/engine-neg-smoke.txt
+          grep -q '^s4-negative: ok ' ci-smoke/engine-neg-smoke.txt
+          grep -q '^push-negative: ok ' ci-smoke/engine-neg-smoke.txt
           if cargo tree -p pakt-engine --edges normal --locked | grep -q 'pakt-cli'; then
             echo "pakt-engine must not depend on pakt-cli"
             exit 1

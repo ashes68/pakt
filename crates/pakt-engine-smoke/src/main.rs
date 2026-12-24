@@ -9,6 +9,7 @@
 //! pakt-engine-smoke --s3-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)
 //! pakt-engine-smoke --key-ops INPUT_DIR WORK_DIR
 //! pakt-engine-smoke --s4-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)
+//! pakt-engine-smoke --neg-ops INPUT_DIR WORK_DIR
 //! ```
 //!
 //! Deliberately depends only on `pakt-engine` (and `std`): it is the proof
@@ -19,11 +20,13 @@
 //! failures (`2` for argument errors, `1` for local I/O or usage problems).
 
 use pakt_engine::{
-    extract_archive, inspect_archive_source, keygen_identity, keygen_signing_key, pack_paths,
-    read_identity_key, read_signing_key, rekey_archive, sign_archive,
-    verify_archive_source_with_control, verify_archive_source_with_options, ArchiveReader,
-    CancelToken, EngineError, ExtractOptions, FileSource, OperationControl, PackEntry, PackOptions,
-    PaktError, ProgressPhase, PushArchiveWriter, ReadOptions, RekeyOptions, Secret, ShredOldSlots,
+    extract_archive, extract_archive_with_control, inspect_archive_source, keygen_identity,
+    keygen_signing_key, pack_paths, pack_paths_with_control, read_identity_key, read_signing_key,
+    rekey_archive, rekey_archive_with_control, repair_no_key, sign_archive,
+    sign_archive_with_control, verify_archive_source_with_control,
+    verify_archive_source_with_options, ArchiveReader, CancelToken, EngineError, ErrorCode,
+    ExtractOptions, FileSource, MemorySource, OperationControl, PackEntry, PackOptions, PaktError,
+    ProgressPhase, PushArchiveWriter, ReadOptions, RekeyOptions, Secret, ShredOldSlots,
     SignOptions, SigningKeyPair, StreamError,
 };
 use std::fs::File;
@@ -32,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const USAGE: &str = "usage: pakt-engine-smoke ARCHIVE (--plaintext | --password PW) [--member PATH] [--out FILE] [--expect FILE]\n       pakt-engine-smoke --roundtrip INPUT_DIR OUT_ARCHIVE OUT_DIR (--plaintext | --password PW) [--expect-member PATH --expect FILE]\n       pakt-engine-smoke --s3-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)\n       pakt-engine-smoke --key-ops INPUT_DIR WORK_DIR\n       pakt-engine-smoke --s4-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)";
+const USAGE: &str = "usage: pakt-engine-smoke ARCHIVE (--plaintext | --password PW) [--member PATH] [--out FILE] [--expect FILE]\n       pakt-engine-smoke --roundtrip INPUT_DIR OUT_ARCHIVE OUT_DIR (--plaintext | --password PW) [--expect-member PATH --expect FILE]\n       pakt-engine-smoke --s3-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)\n       pakt-engine-smoke --key-ops INPUT_DIR WORK_DIR\n       pakt-engine-smoke --s4-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)\n       pakt-engine-smoke --neg-ops INPUT_DIR WORK_DIR";
 
 enum SmokeError {
     Pakt(PaktError),
@@ -621,6 +624,572 @@ fn run_s4_ops(args: &[String]) -> Result<(), SmokeError> {
     Ok(())
 }
 
+fn expect_pakt_code<T>(
+    result: Result<T, PaktError>,
+    expected: ErrorCode,
+    label: &str,
+) -> Result<(), SmokeError> {
+    match result {
+        Err(err) if err.code == expected => Ok(()),
+        Err(err) => Err(SmokeError::Local(format!(
+            "{label}: expected {expected:?}, got {err}"
+        ))),
+        Ok(_) => Err(SmokeError::Local(format!(
+            "{label}: expected {expected:?}, operation succeeded"
+        ))),
+    }
+}
+
+fn expect_engine_code<T>(
+    result: Result<T, EngineError>,
+    expected: ErrorCode,
+    label: &str,
+) -> Result<(), SmokeError> {
+    match result {
+        Err(err) if err.code() == Some(expected) => Ok(()),
+        Err(err) => Err(SmokeError::Local(format!(
+            "{label}: expected {expected:?}, got {err}"
+        ))),
+        Ok(_) => Err(SmokeError::Local(format!(
+            "{label}: expected {expected:?}, operation succeeded"
+        ))),
+    }
+}
+
+fn expect_cancelled<T>(result: Result<T, EngineError>, label: &str) -> Result<(), SmokeError> {
+    match result {
+        Err(EngineError::Cancelled) => Ok(()),
+        Err(err) => Err(SmokeError::Local(format!(
+            "{label}: expected EngineError::Cancelled, got {err}"
+        ))),
+        Ok(_) => Err(SmokeError::Local(format!(
+            "{label}: expected EngineError::Cancelled, operation succeeded"
+        ))),
+    }
+}
+
+fn read_local(path: &Path) -> Result<Vec<u8>, SmokeError> {
+    std::fs::read(path).map_err(|err| SmokeError::Local(format!("read {}: {err}", path.display())))
+}
+
+fn write_local(path: &Path, bytes: &[u8]) -> Result<(), SmokeError> {
+    std::fs::write(path, bytes)
+        .map_err(|err| SmokeError::Local(format!("write {}: {err}", path.display())))
+}
+
+/// Negative fixtures consumed only through public `pakt-engine` API + `std`.
+/// Covers E_HASH_MISMATCH, E_UNLOCK_FAILED, S3 write-side failures, S4
+/// cooperative cancellation and public push-writer argument/size failures.
+fn run_neg_ops(args: &[String]) -> Result<(), SmokeError> {
+    let mut positionals: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            other if other.starts_with('-') => {
+                return Err(SmokeError::Local(format!(
+                    "unknown option {other}: {USAGE}"
+                )));
+            }
+            other => positionals.push(other.to_string()),
+        }
+    }
+    if positionals.len() != 2 {
+        return Err(SmokeError::Local(format!(
+            "--neg-ops expects INPUT_DIR WORK_DIR: {USAGE}"
+        )));
+    }
+    let input_dir = PathBuf::from(&positionals[0]);
+    let work_dir = PathBuf::from(&positionals[1]);
+    let root = work_dir.join("neg-cases");
+    if root.exists() {
+        std::fs::remove_dir_all(&root)
+            .map_err(|err| SmokeError::Local(format!("clean {}: {err}", root.display())))?;
+    }
+    std::fs::create_dir_all(&root)
+        .map_err(|err| SmokeError::Local(format!("create {}: {err}", root.display())))?;
+
+    // Shared plaintext base archive and password-protected base archive.
+    let base_archive = root.join("base.pakt");
+    pack_paths(
+        &base_archive,
+        std::slice::from_ref(&input_dir),
+        Secret::Plaintext,
+        &PackOptions::default(),
+    )?;
+    let base_bytes = read_local(&base_archive)?;
+
+    let pw_archive = root.join("pw.pakt");
+    pack_paths(
+        &pw_archive,
+        std::slice::from_ref(&input_dir),
+        Secret::Password("neg-right-pass"),
+        &PackOptions::default(),
+    )?;
+
+    // 1. E_HASH_MISMATCH: brick directory tamper (hash checked before parsing
+    // entries and independent of brick payload auth).
+    let src = FileSource::open(&base_archive)?;
+    let base_info = inspect_archive_source(&src, src.len())?;
+    drop(src);
+    let dir_start = usize::try_from(base_info.superblock.brick_dir_offset)
+        .map_err(|_| SmokeError::Local("brick_dir_offset exceeds usize".into()))?;
+    let dir_end = usize::try_from(base_info.superblock.key_slots_offset)
+        .map_err(|_| SmokeError::Local("key_slots_offset exceeds usize".into()))?;
+    if dir_start >= dir_end || dir_end > base_bytes.len() {
+        return Err(SmokeError::Local(
+            "unexpected brick directory bounds in base archive".into(),
+        ));
+    }
+    for (label, offset) in [
+        ("dir-first-byte", dir_start),
+        ("dir-last-byte", dir_end - 1),
+    ] {
+        let mut tampered = base_bytes.clone();
+        tampered[offset] ^= 0x5a;
+        let len = tampered.len() as u64;
+        let src = MemorySource::new(&tampered);
+        expect_pakt_code(
+            verify_archive_source_with_options(
+                &src,
+                len,
+                Secret::Plaintext,
+                None,
+                ReadOptions::sequential(),
+            ),
+            ErrorCode::HashMismatch,
+            &format!("hash-mismatch verify {label}"),
+        )?;
+        expect_engine_code(
+            verify_archive_source_with_control(
+                &src,
+                len,
+                Secret::Plaintext,
+                None,
+                ReadOptions::sequential(),
+                OperationControl::default(),
+            ),
+            ErrorCode::HashMismatch,
+            &format!("hash-mismatch verify_control {label}"),
+        )?;
+        expect_pakt_code(
+            ArchiveReader::open(src, len, Secret::Plaintext),
+            ErrorCode::HashMismatch,
+            &format!("hash-mismatch open {label}"),
+        )?;
+    }
+    println!("hash-mismatch: ok checks=6");
+
+    // Correct password on a brick-directory-tampered password archive must also
+    // surface E_HASH_MISMATCH rather than E_UNLOCK_FAILED.
+    let pw_bytes = read_local(&pw_archive)?;
+    let src = FileSource::open(&pw_archive)?;
+    let pw_info = inspect_archive_source(&src, src.len())?;
+    drop(src);
+    let pw_dir_start = usize::try_from(pw_info.superblock.brick_dir_offset)
+        .map_err(|_| SmokeError::Local("pw brick_dir_offset exceeds usize".into()))?;
+    let mut pw_tampered = pw_bytes.clone();
+    let first_byte = pw_tampered
+        .get_mut(pw_dir_start)
+        .ok_or_else(|| SmokeError::Local("pw brick_dir_offset out of bounds".into()))?;
+    *first_byte ^= 0x5a;
+    expect_pakt_code(
+        verify_archive_source_with_options(
+            &MemorySource::new(&pw_tampered),
+            pw_tampered.len() as u64,
+            Secret::Password("neg-right-pass"),
+            None,
+            ReadOptions::sequential(),
+        ),
+        ErrorCode::HashMismatch,
+        "hash-mismatch password archive correct secret",
+    )?;
+
+    // 2. Wrong password -> E_UNLOCK_FAILED across read/write entry points, with
+    // no destination file created.
+    let wrong_pw = Secret::Password("neg-wrong-pass");
+    expect_pakt_code(
+        verify_archive_source_with_options(
+            &MemorySource::new(&pw_bytes),
+            pw_bytes.len() as u64,
+            wrong_pw,
+            None,
+            ReadOptions::sequential(),
+        ),
+        ErrorCode::UnlockFailed,
+        "wrong-password verify",
+    )?;
+    expect_pakt_code(
+        ArchiveReader::open(
+            MemorySource::new(&pw_bytes),
+            pw_bytes.len() as u64,
+            wrong_pw,
+        ),
+        ErrorCode::UnlockFailed,
+        "wrong-password open",
+    )?;
+    let wrong_extract_dir = root.join("wrong-extract-out");
+    match extract_archive(
+        &pw_archive,
+        &wrong_extract_dir,
+        wrong_pw,
+        &[],
+        &ExtractOptions::default(),
+    ) {
+        Err(failure) if failure.error.code() == Some(ErrorCode::UnlockFailed) => {
+            if !failure.report.extracted.is_empty() || wrong_extract_dir.exists() {
+                return Err(SmokeError::Local(
+                    "wrong-password extract touched destination".into(),
+                ));
+            }
+        }
+        Err(failure) => {
+            return Err(SmokeError::Local(format!(
+                "wrong-password extract: expected E_UNLOCK_FAILED, got {}",
+                failure.error
+            )));
+        }
+        Ok(_) => {
+            return Err(SmokeError::Local(
+                "wrong-password extract unexpectedly succeeded".into(),
+            ));
+        }
+    }
+    let sign_key = SigningKeyPair::generate()?;
+    let sign_wrong_out = root.join("sign-wrong-pw.pakt");
+    expect_engine_code(
+        sign_archive(
+            &pw_archive,
+            &sign_wrong_out,
+            wrong_pw,
+            &sign_key,
+            &SignOptions::default(),
+        ),
+        ErrorCode::UnlockFailed,
+        "wrong-password sign",
+    )?;
+    if sign_wrong_out.exists() {
+        return Err(SmokeError::Local(
+            "wrong-password sign created destination file".into(),
+        ));
+    }
+    let rekey_wrong_out = root.join("rekey-wrong-pw.pakt");
+    expect_engine_code(
+        rekey_archive(
+            &pw_archive,
+            &rekey_wrong_out,
+            wrong_pw,
+            RekeyOptions {
+                new_secret: Secret::Plaintext,
+                signing_key: None,
+                drop_signature: false,
+                shred_old_slots: ShredOldSlots::Keep,
+            },
+        ),
+        ErrorCode::UnlockFailed,
+        "wrong-password rekey",
+    )?;
+    if rekey_wrong_out.exists() {
+        return Err(SmokeError::Local(
+            "wrong-password rekey created destination file".into(),
+        ));
+    }
+    println!("wrong-password: ok checks=5");
+
+    // 3. S3 negatives: sign in-place, sign existing output, rekey existing
+    // output, rekey in-place, rekey signed archive without signer, repair with
+    // empty indices. Pre-existing / source bytes must stay untouched.
+    expect_engine_code(
+        sign_archive(
+            &base_archive,
+            &base_archive,
+            Secret::Plaintext,
+            &sign_key,
+            &SignOptions::default(),
+        ),
+        ErrorCode::Arg,
+        "sign in-place",
+    )?;
+    if read_local(&base_archive)? != base_bytes {
+        return Err(SmokeError::Local("sign in-place modified source".into()));
+    }
+
+    let existing_signed = root.join("existing-signed.pakt");
+    write_local(&existing_signed, b"sentinel-signed")?;
+    expect_engine_code(
+        sign_archive(
+            &base_archive,
+            &existing_signed,
+            Secret::Plaintext,
+            &sign_key,
+            &SignOptions::default(),
+        ),
+        ErrorCode::Path,
+        "sign existing destination",
+    )?;
+    if read_local(&existing_signed)? != b"sentinel-signed" {
+        return Err(SmokeError::Local(
+            "sign existing destination overwrote file".into(),
+        ));
+    }
+
+    let rekey_opts = || RekeyOptions {
+        new_secret: Secret::Plaintext,
+        signing_key: None,
+        drop_signature: false,
+        shred_old_slots: ShredOldSlots::Keep,
+    };
+    let existing_rekey = root.join("existing-rekey.pakt");
+    write_local(&existing_rekey, b"keep me")?;
+    expect_engine_code(
+        rekey_archive(
+            &base_archive,
+            &existing_rekey,
+            Secret::Plaintext,
+            rekey_opts(),
+        ),
+        ErrorCode::Arg,
+        "rekey existing destination",
+    )?;
+    if read_local(&existing_rekey)? != b"keep me" {
+        return Err(SmokeError::Local("rekey overwrote existing output".into()));
+    }
+    expect_engine_code(
+        rekey_archive(
+            &base_archive,
+            &base_archive,
+            Secret::Plaintext,
+            rekey_opts(),
+        ),
+        ErrorCode::Arg,
+        "rekey in-place",
+    )?;
+    if read_local(&base_archive)? != base_bytes {
+        return Err(SmokeError::Local("rekey in-place modified source".into()));
+    }
+
+    let signed_archive = root.join("signed.pakt");
+    sign_archive(
+        &base_archive,
+        &signed_archive,
+        Secret::Plaintext,
+        &sign_key,
+        &SignOptions::default(),
+    )?;
+    let unsigned_out = root.join("rekey-drop-missing-key.pakt");
+    expect_engine_code(
+        rekey_archive(
+            &signed_archive,
+            &unsigned_out,
+            Secret::Plaintext,
+            rekey_opts(),
+        ),
+        ErrorCode::Arg,
+        "rekey signed without signer and without drop_signature",
+    )?;
+    if unsigned_out.exists() {
+        return Err(SmokeError::Local(
+            "failed rekey created destination file".into(),
+        ));
+    }
+
+    let repair_copy = root.join("repair-empty-indices.pakt");
+    write_local(&repair_copy, &base_bytes)?;
+    expect_engine_code(
+        repair_no_key(&repair_copy, &[]),
+        ErrorCode::Arg,
+        "repair_no_key empty indices",
+    )?;
+    if read_local(&repair_copy)? != base_bytes {
+        return Err(SmokeError::Local("failed repair modified archive".into()));
+    }
+    println!("s3-negative: ok checks=6");
+
+    // 4. S4 negatives: cooperative cancellation across extract/stream/pack/
+    // sign/rekey leaves uncommitted destinations absent (or empty writer).
+    let pre_cancelled = CancelToken::new();
+    pre_cancelled.cancel();
+    let cancel_ctl = || OperationControl {
+        progress: None,
+        cancel: Some(&pre_cancelled),
+    };
+
+    let cancel_extract_dir = root.join("cancel-extract-out");
+    match extract_archive_with_control(
+        &base_archive,
+        &cancel_extract_dir,
+        Secret::Plaintext,
+        &[],
+        &ExtractOptions::default(),
+        cancel_ctl(),
+    ) {
+        Err(failure) if failure.error.is_cancelled() => {
+            if !failure.report.extracted.is_empty() || cancel_extract_dir.exists() {
+                return Err(SmokeError::Local(
+                    "pre-cancelled extract touched destination".into(),
+                ));
+            }
+        }
+        Err(failure) => {
+            return Err(SmokeError::Local(format!(
+                "pre-cancelled extract returned wrong error: {}",
+                failure.error
+            )));
+        }
+        Ok(_) => {
+            return Err(SmokeError::Local(
+                "pre-cancelled extract unexpectedly succeeded".into(),
+            ));
+        }
+    }
+
+    let base_reader = ArchiveReader::open(
+        MemorySource::new(&base_bytes),
+        base_bytes.len() as u64,
+        Secret::Plaintext,
+    )?;
+    let file_index = base_reader
+        .entries()
+        .iter()
+        .position(|entry| entry.kind == 1)
+        .ok_or_else(|| {
+            SmokeError::Local("--neg-ops INPUT_DIR needs at least one regular file".into())
+        })?;
+    let mut partial = Vec::new();
+    expect_cancelled(
+        base_reader.stream_file_with_control(
+            file_index,
+            &mut partial,
+            ReadOptions::sequential(),
+            cancel_ctl(),
+        ),
+        "pre-cancelled stream_file",
+    )?;
+    if !partial.is_empty() {
+        return Err(SmokeError::Local(
+            "pre-cancelled stream_file wrote bytes".into(),
+        ));
+    }
+
+    let cancel_pack_out = root.join("cancel-pack.pakt");
+    expect_cancelled(
+        pack_paths_with_control(
+            &cancel_pack_out,
+            std::slice::from_ref(&input_dir),
+            Secret::Plaintext,
+            &PackOptions::default(),
+            cancel_ctl(),
+        ),
+        "pre-cancelled pack",
+    )?;
+    if cancel_pack_out.exists() {
+        return Err(SmokeError::Local(
+            "pre-cancelled pack left output file".into(),
+        ));
+    }
+
+    let cancel_sign_out = root.join("cancel-sign.pakt");
+    expect_cancelled(
+        sign_archive_with_control(
+            &base_archive,
+            &cancel_sign_out,
+            Secret::Plaintext,
+            &sign_key,
+            &SignOptions::default(),
+            cancel_ctl(),
+        ),
+        "pre-cancelled sign",
+    )?;
+    if cancel_sign_out.exists() {
+        return Err(SmokeError::Local(
+            "pre-cancelled sign left output file".into(),
+        ));
+    }
+
+    let cancel_rekey_out = root.join("cancel-rekey.pakt");
+    expect_cancelled(
+        rekey_archive_with_control(
+            &base_archive,
+            &cancel_rekey_out,
+            Secret::Plaintext,
+            rekey_opts(),
+            cancel_ctl(),
+        ),
+        "pre-cancelled rekey",
+    )?;
+    if cancel_rekey_out.exists() {
+        return Err(SmokeError::Local(
+            "pre-cancelled rekey left output file".into(),
+        ));
+    }
+    println!("s4-negative: ok checks=5");
+
+    // 5. Public push writer negatives (part of S4 public surface).
+    let entries = vec![PackEntry::file("neg/a.bin", 64, 0)];
+    expect_engine_code(
+        PushArchiveWriter::new(Vec::new(), &[], Secret::Plaintext, &PackOptions::default()),
+        ErrorCode::Arg,
+        "push empty entries",
+    )?;
+    expect_engine_code(
+        PushArchiveWriter::new(
+            Vec::new(),
+            &entries,
+            Secret::Plaintext,
+            &PackOptions {
+                dict_auto: true,
+                ..PackOptions::default()
+            },
+        ),
+        ErrorCode::Arg,
+        "push dict_auto unsupported",
+    )?;
+    let mut writer = PushArchiveWriter::new(
+        Vec::new(),
+        &entries,
+        Secret::Plaintext,
+        &PackOptions::default(),
+    )?;
+    expect_engine_code(
+        writer.push_chunk(b"no-active-file"),
+        ErrorCode::Format,
+        "push chunk without begin_file",
+    )?;
+    writer.begin_file(0)?;
+    expect_engine_code(
+        writer.push_chunk(&[7u8; 65]),
+        ErrorCode::Format,
+        "push chunk exceeds declared size",
+    )?;
+
+    let mut short_writer = PushArchiveWriter::new(
+        Vec::new(),
+        &entries,
+        Secret::Plaintext,
+        &PackOptions::default(),
+    )?;
+    short_writer.begin_file(0)?;
+    short_writer.push_chunk(b"short")?;
+    match short_writer.end_file() {
+        Err(err) if err.to_string().contains("declared size") => {}
+        Err(err) => {
+            return Err(SmokeError::Local(format!(
+                "push short end_file returned unexpected error: {err}"
+            )));
+        }
+        Ok(()) => {
+            return Err(SmokeError::Local(
+                "push short end_file unexpectedly succeeded".into(),
+            ));
+        }
+    }
+    println!("push-negative: ok checks=5");
+
+    Ok(())
+}
+
 fn run() -> Result<(), SmokeError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--roundtrip") {
@@ -634,6 +1203,9 @@ fn run() -> Result<(), SmokeError> {
     }
     if args.first().map(String::as_str) == Some("--s4-ops") {
         return run_s4_ops(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("--neg-ops") {
+        return run_neg_ops(&args[1..]);
     }
     let mut archive: Option<String> = None;
     let mut plaintext = false;

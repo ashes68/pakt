@@ -1,0 +1,122 @@
+{
+  "file": "C:\\Users\\ashes68\\Desktop\\pakt\\ci-smoke\\paktlz-prof\\final-ab-windows.json",
+  "baseline_sha256": "95494edf100e3b81d7e19f13a6b1eae9a517773c883169fb13dc8d86378ddbca",
+  "candidate_sha256": "36db1be31156a09a3c4fae079f05724abddd57156aa5834c15bc6bf553dc3af1",
+  "n_pairs": 7,
+  "runs_per_invocation": 5,
+  "bootstrap_rounds": 20000,
+  "bootstrap_seed": "0x5A17",
+  "thresholds": {
+    "target_corpora": [
+      "random",
+      "logs",
+      "code",
+      "mixed"
+    ],
+    "accept_rel_lower_pct": 3.0,
+    "guard_rel_upper_pct": 2.0
+  },
+  "corpora": {
+    "random": {
+      "role": "target",
+      "A_process_median_of_medians_ms": 2482.208,
+      "B_process_median_of_medians_ms": 2083.848,
+      "A_pooled_raw_median_ms": 2483.342,
+      "B_pooled_raw_median_ms": 2083.483,
+      "point_improvement_pct_proc_medians": 16.048614781678253,
+      "improvement_pct_pooled_raw": 16.101648504313943,
+      "improvement_ci95_pct": [
+        15.51880443508229,
+        16.35958791527544
+      ],
+      "A_min_max_ms": [
+        2468.942,
+        2491.347
+      ],
+      "B_min_max_ms": [
+        2067.8,
+        2118.063
+      ],
+      "compressed_bytes_A": 16847058,
+      "compressed_bytes_B": 16847058,
+      "rule": "target: CI_lo(15.52%) > 3.0%",
+      "pass": true
+    },
+    "logs": {
+      "role": "target",
+      "A_process_median_of_medians_ms": 1880.269,
+      "B_process_median_of_medians_ms": 1297.225,
+      "A_pooled_raw_median_ms": 1881.592,
+      "B_pooled_raw_median_ms": 1297.917,
+      "point_improvement_pct_proc_medians": 31.00854186289303,
+      "improvement_pct_pooled_raw": 31.02027432089423,
+      "improvement_ci95_pct": [
+        30.750258305727456,
+        31.340811204838992
+      ],
+      "A_min_max_ms": [
+        1876.706,
+        1890.142
+      ],
+      "B_min_max_ms": [
+        1295.636,
+        1300.773
+      ],
+      "compressed_bytes_A": 3452719,
+      "compressed_bytes_B": 3452719,
+      "rule": "target: CI_lo(30.75%) > 3.0%",
+      "pass": true
+    },
+    "code": {
+      "role": "target",
+      "A_process_median_of_medians_ms": 1235.772,
+      "B_process_median_of_medians_ms": 853.055,
+      "A_pooled_raw_median_ms": 1235.174,
+      "B_pooled_raw_median_ms": 851.345,
+      "point_improvement_pct_proc_medians": 30.969871464962793,
+      "improvement_pct_pooled_raw": 31.074893091985416,
+      "improvement_ci95_pct": [
+        30.499688552455158,
+        31.46357094998106
+      ],
+      "A_min_max_ms": [
+        1230.641,
+        1250.867
+      ],
+      "B_min_max_ms": [
+        845.422,
+        875.808
+      ],
+      "compressed_bytes_A": 5668162,
+      "compressed_bytes_B": 5668162,
+      "rule": "target: CI_lo(30.50%) > 3.0%",
+      "pass": true
+    },
+    "mixed": {
+      "role": "target",
+      "A_process_median_of_medians_ms": 1069.859,
+      "B_process_median_of_medians_ms": 995.726,
+      "A_pooled_raw_median_ms": 1069.674,
+      "B_pooled_raw_median_ms": 995.98,
+      "point_improvement_pct_proc_medians": 6.92923086126302,
+      "improvement_pct_pooled_raw": 6.889388729650338,
+      "improvement_ci95_pct": [
+        6.537028910722846,
+        7.446871821003548
+      ],
+      "A_min_max_ms": [
+        1061.811,
+        1082.333
+      ],
+      "B_min_max_ms": [
+        993.849,
+        999.813
+      ],
+      "compressed_bytes_A": 8431799,
+      "compressed_bytes_B": 8431799,
+      "rule": "target: CI_lo(6.54%) > 3.0%",
+      "pass": true
+    }
+  },
+  "overall_accept": true
+}
