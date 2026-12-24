@@ -2,6 +2,17 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 未发布 — pakt-engine S2 写侧/目录提取与 host（2026-12-24，本地完成；未推送）
+
+- 新增统一 **`EngineError::{Pakt, Io, Arg}`**：`Pakt` 透传 22 个冻结 `ErrorCode` 的 `PaktError`，`Io { context, source }` 区分宿主 I/O，`Arg(String)` 表示调用参数/前置条件错误；不新增或修改错误码。`pakt-cli::error` 增加 `From<EngineError> for CliError` 保持既有退出码映射。
+- 新增 **`pakt-engine::host`**：时间/权限映射（`system_time_to_ns`/`now_ns`/`ns_to_system_time`、Unix/Windows mode 映射）、`random_bytes`（CSPRNG）、`TempGuard`、`AtomicFile` 与 `write_new_atomic*`（同目录 `.pakt-tmp-{pid}-{hex16}` 临时文件、不覆盖、mtime 尽力回填→`sync_all`→原子 `rename`）；不读环境变量、不打印、`#![forbid(unsafe_code)]`。`pakt-cli/src/fsutil.rs` 改为 `host` 兼容外壳，保留 `rekey` 无覆盖发布辅助。
+- 新增写侧公共 API：**`pack_paths`**、`PackOptions`（库默认 `Store`；`compete`/`content_hash`/`filters`/`dict_auto`/`isolate`/`fec`/`name_policy`/`signing_key`）、`PackSummary`；CLI `pack` 迁入的遍历/排序/NFC、`dict auto` 训练与回退、FEC/签名、流式写入与原子输出均由引擎执行，CLI 只保留参数、默认 codec 策略（无 `--compete` 时 PaktLZ FAST）、fallback 打印与结果输出。
+- 新增提取公共 API：**`extract_archive`**、`ExtractOptions`、`ExtractReport`、`ExtractedEntry`/`ExtractedKind`、`ExtractWarning`/`ExtractWarningKind`、`ExtractFailure`；全量先整档 `verify` 再触碰目标、选定成员局部校验、安全路径 join、Windows loose 大小写/NFC/祖先碰撞检查、默认不覆盖、同目录临时文件+原子 `rename`、文件/目录 mtime/mode 逐项告警、目录元数据深度逆序回填；CLI `extract` 只保留参数解析、报告打印/告警兼容映射（继续输出历史文案与历史目标路径）与退出码映射。
+- 根导出新增 S2 公共面：`EngineError`、`Codec`（`M1Codec` 别名）、`FecParams`/`FEC_DEFAULT_K`/`FEC_DEFAULT_R`、`pack_paths`/`PackOptions`/`PackSummary`、`SigningKeyPair`/`FilterSpec`/`NAME_POLICY_LOOSE`/`NAME_POLICY_PORTABLE`、`extract_archive`/`ExtractOptions`/`ExtractReport`/`ExtractedEntry`/`ExtractedKind`/`ExtractWarning`/`ExtractWarningKind`/`ExtractFailure`；`pakt-engine` 仍不依赖 `pakt-cli`。
+- 测试与 CI：新增 `crates/pakt-engine/tests/s2_public_api.rs`（6 项只用根导出）与 host/error/extract/pack 单测（共 12 项）；CLI 新增告警兼容单测 1 项；`pakt-engine-smoke` 新增 `--roundtrip`（打包→整档校验→提取→字节比对），CI "Engine consumer smoke" 增加 roundtrip 运行与 4 条断言。
+- 门禁与性能：Windows **349 passed, 0 failed**（WSL **354 passed, 0 failed**），fmt/clippy `-D warnings`/release、Rust 与独立 Python v0–v9、release smoke 正向/单成员/中点篡改 → `E_BRICK_AUTH`、`actionlint`、`cargo tree` 无 `pakt-cli`、`git diff --check` 均通过。同批 release A/B（`tools/bench_engine_s1_ab.py --phase s2`，Windows + WSL，原始 JSON `docs/bench-results/pakt-engine/s2-ab-{windows,wsl}-20261224.json`）：`--version`、verify t1/t2、10 GiB STORE 单成员提取 t2、默认 PaktLZ FAST pack 中位差两端均在 ±1.4% 内，无稳定越线、无需 `#[inline]`/回退；归档字节 5,674,287 B 与提取产物 SHA-256 `e44395c1…67bb92` 双版本一致、双向 cross-verify rc=0。
+- 文档与边界：更新 [`pakt-engine 开发指南`](docs/pakt-engine-开发指南-v1.md) 至 S2 状态，新增 [`docs/pakt-engine-S2实施与证据记录-v1.md`](docs/pakt-engine-S2实施与证据记录-v1.md)，同步 README、进度、backlog、实施计划 §6 与参考方案状态；不改规范/向量/22 错误码/第三方依赖（`Cargo.lock` 无变化）；CLI 参数/默认 codec/stdout/退出码/归档字节保持不变；签名/repair/rekey（S3）与进度/取消（S4）未开工；未本地推送，无远端 CI run，D-1 仍待拍板。
+
 ## 未发布 — pakt-engine S1 读侧库化（2026-12-24，本地完成；已本地提交，未推送）
 
 - 新增 workspace crate **`pakt-engine`**：原 `pakt-cli` 的 10 个内核文件（`archive`/`codec`/`fec_writer`/`hexutil`/`layout`/`paktlz`/`pipeline`/`signature`/`source`/`stream`，约 1.41 万行）与 `testutil`、`xz_dict_probe` 示例经 `git mv` 迁入；`#![forbid(unsafe_code)]`，依赖沿用精确 pin。crate 根 re-export **v0 读侧承诺面**：`Secret`、`InspectInfo`、`ReadOptions`/`DEFAULT_READ_THREADS`/`DESKTOP_READ_WINDOW_BUDGET_KIB`、`PaktError`/`ErrorCode`/`StreamError`、`BrickSource`/`MemorySource`/`FileSource`、`inspect_archive_source`、`verify_archive_source_with_options`/`verify_archive_source_full`、`ArchiveReader`/`ManifestFileMeta`、`VerifiedSummary`/`VerifiedSummaryEntry`。

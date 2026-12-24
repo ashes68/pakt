@@ -1,12 +1,12 @@
 # Pakt API 化（pakt-engine 库化）改造参考方案 v1
 
-> 性质：**已采纳并完成 S1**（S1 = 读侧 `pakt-engine` 库 + v0 承诺面 + 独立消费端 `pakt-engine-smoke`；S2–S4 尚未开工，按触发条件暂缓）
+> 性质：**已采纳并完成 S1 与 S2**（S1 = 读侧 `pakt-engine` 库 + v0 承诺面 + 独立消费端 `pakt-engine-smoke`；S2 = 写侧 `pack_paths`、目录提取 `extract_archive`、`pakt-engine::host` 与统一 `EngineError`；S3–S4 尚未开工，按触发条件暂缓）
 > 日期：2026-12-24
 > 基线：`main@6a2d0de`（相对预览候选 `214952d` 只多 7 个文档文件改动），workspace `0.0.0-preview.1`；M3 已签核，首个私有源码预发行版已发布
 > 依据：`docs/开发节奏与实施计划-v2.md` §6、`docs/backlog.md`、`docs/路线图与预览版退出条件-v1.md`、`docs/工程质量标准-v1.md`、`../Opakt/docs/Opakt技术方案与实施路线-v1.md`
 > 读者：Pakt 维护者、Opakt P1 设计者
 
-> **实施状态（2026-12-24）**：用户决定**现在启动 S1**，并明确 Pakt 后续开源、API 将对外开放，开发者文档与实现同步维护。S1 已落地：`crates/pakt-engine`（v0 读侧承诺面）、`pakt-cli` 薄壳化并保留 `pakt_cli::*` 旧路径 re-export、`crates/pakt-engine-smoke` 独立消费端、`crates/pakt-engine/tests/v0_public_api.rs`、CI "Engine consumer smoke" 步骤；开发者文档见 [`pakt-engine-开发指南-v1.md`](pakt-engine-开发指南-v1.md)，实施与证据见 [`pakt-engine-S1实施与证据记录-v1.md`](pakt-engine-S1实施与证据记录-v1.md)。S1 范围按 §6 收紧（不做 C ABI/FFI、不做进度取消、不顺手优化）。D-1（crates.io / git tag / path）**仍未拍板**，当前为方案 C 本地 path 原型形态；S2–S4 未开工。
+> **实施状态（2026-12-24）**：用户决定**现在启动 S1**，并明确 Pakt 后续开源、API 将对外开放，开发者文档与实现同步维护。S1 已落地：`crates/pakt-engine`（v0 读侧承诺面）、`pakt-cli` 薄壳化并保留 `pakt_cli::*` 旧路径 re-export、`crates/pakt-engine-smoke` 独立消费端、`crates/pakt-engine/tests/v0_public_api.rs`、CI "Engine consumer smoke" 步骤；开发者文档见 [`pakt-engine-开发指南-v1.md`](pakt-engine-开发指南-v1.md)，实施与证据见 [`pakt-engine-S1实施与证据记录-v1.md`](pakt-engine-S1实施与证据记录-v1.md)。S1 范围按 §6 收紧（不做 C ABI/FFI、不做进度取消、不顺手优化）。随后按计划完成 **S2**：`pack_paths`/`PackOptions`/`PackSummary`、`extract_archive`/`ExtractOptions`/`ExtractReport`/`ExtractWarning`/`ExtractFailure`、`pakt-engine::host`、统一 `EngineError`、CLI `pack`/`extract` 薄壳化、`s2_public_api.rs`（6 项）与 `pakt-engine-smoke --roundtrip` + CI 断言；实施与证据见 [`pakt-engine-S2实施与证据记录-v1.md`](pakt-engine-S2实施与证据记录-v1.md)。D-1（crates.io / git tag / path）**仍未拍板**，当前为方案 C 本地 path 原型形态；S3–S4 未开工。
 
 ## 0. 结论摘要
 

@@ -1,14 +1,14 @@
 # `pakt-engine` 开发指南 v1
 
-> 状态：**v0 读侧 API 已落地（S1）**，随 workspace `0.0.0-preview.1` 预览版线维护
+> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host API 已落地**，随 workspace `0.0.0-preview.1` 预览版线维护
 > 日期：2026-12-24
 > 适用对象：`pakt-engine` 内部维护者、`pakt-cli` 维护者、Opakt（`opakt-bridge`）及其他外部 Rust 消费者
-> 参考：`docs/pakt-engine-API化改造参考方案-v1.md`、`docs/spec-pakt-1.md`、`docs/工程质量标准-v1.md`、`docs/backlog.md`
+> 参考：`docs/pakt-engine-API化改造参考方案-v1.md`、`docs/spec-pakt-1.md`、`docs/工程质量标准-v1.md`、`docs/backlog.md`、`docs/pakt-engine-S2实施与证据记录-v1.md`
 
 本指南同时承担两份职责：
 
-1. **对外开发者文档**：告诉调用方 v0 承诺了哪些 API、保证什么、不保证什么、怎么接。
-2. **维护者扩展手册**：说明 crate 的结构、兼容规则、测试门禁和"加一个新功能"的固定动作，保证后续增量功能（写侧、提取、repair/rekey、进度/取消）能小步、可回归地加进来。
+1. **对外开发者文档**：告诉调用方公开 API 承诺了哪些能力、保证什么、不保证什么、怎么接。
+2. **维护者扩展手册**：说明 crate 的结构、兼容规则、测试门禁和"加一个新功能"的固定动作，保证后续增量功能（repair/rekey/签名写入、进度/取消等）能小步、可回归地加进来。
 
 > 当前仓库仍为私有，`pakt-engine` 尚未发布到 crates.io（外部可消费形态 D-1 待拍板，见 §8）。本指南里的接入示例在原型期使用 workspace 内 path 依赖。
 
@@ -24,8 +24,10 @@
 | 目录 / 清单 / FEC 表 / 字典表校验 | 终端输出文案、退出码映射 |
 | 压缩编解码、过滤器、砖 AEAD 校验、Merkle 根 | UI 状态机、任务队列、`operation_id`、进度事件 |
 | 位置读源（`BrickSource` / `MemorySource` / `FileSource`） | 异步运行时（不引 tokio / async） |
-| 整档验证、随机访问流式读取指定成员 | 文件系统原子发布、权限/mtime 回填（S2 起才迁入） |
-| （S2+）打包、目录提取、repair、rekey、签名写入 | C ABI / FFI、CLI `--json` / JSON-RPC（明确不做） |
+| 整档验证、随机访问流式读取指定成员 | C ABI / FFI、CLI `--json` / JSON-RPC（明确不做） |
+| 路径打包（`pack_paths`，含 dict auto/FEC/签名） | 参数语义（如 `--dedupe` no-op、CLI 默认 codec） |
+| 目录/成员提取（`extract_archive`，安全路径、原子写、mtime/mode 回填与告警） | 逐条打印文案、环境变量口令解析 |
+| 宿主基础件（`host`：原子写/临时文件/随机/权限 mtime） | repair / rekey / 签名写入（S3 迁入承诺面） |
 
 **架构约束（不可破）**
 
@@ -53,11 +55,12 @@
 pakt-engine = { path = "../pakt/crates/pakt-engine" }
 ```
 
-v0 根导出已包含读侧全部所需类型：
+v0 根导出已包含读侧全部所需类型；S2 起写侧/提取的选项类型也由根导出：
 
 - 明文 / 口令：只依赖 `pakt-engine` 即可（`Secret::Plaintext` / `Secret::Password(&str)`）。
 - 收件人公钥：`Secret::RecipientPublicKeys(&[[u8; 32]])`，只需 `pakt-engine`。
-- 身份文件（`Secret::Identity(&Identity)`）：`Identity` 类型来自 `pakt-crypto`（v0 未 re-export），需要同名同位 crate 级依赖 `pakt-crypto` 并按 workspace 精确 pin 同版本；**不要自己解析 `PAKTKEY1` 格式**。
+- 身份文件（`Secret::Identity(&Identity)`）：`Identity` 类型来自 `pakt-crypto`（根导出未包含），需要同名同位 crate 级依赖 `pakt-crypto` 并按 workspace 精确 pin 同版本；**不要自己解析 `PAKTKEY1` 格式**。
+- 打包选项：`Codec`、`FecParams`、`FilterSpec`、`SigningKeyPair`、`NAME_POLICY_LOOSE`/`NAME_POLICY_PORTABLE`、`FEC_DEFAULT_K`/`FEC_DEFAULT_R` 均从 `pakt-engine` 根导出；使用 `FilterSpec` 构造过滤器时需要 `pakt-spec::consts::FILTER_ID_*` 常量，可加同版本 `pakt-spec` 依赖（或只依赖 `pakt-engine` 并在需要过滤器时显式加 `pakt-spec`）。
 - 函数返回/字段里的 `Superblock`、`Argon2Params` 等格式类型同样来自 `pakt-spec` / `pakt-crypto`；正常字段访问无需显式命名类型，需要命名时再加对应依赖。
 
 依赖规则：整个 workspace 第三方依赖用 `=` 精确 pin 且 `Cargo.lock` 入库，**不要**在调用方追加不同版本。
@@ -131,8 +134,53 @@ fn read_member(archive: &Path, password: Option<&str>, member: &str) -> Result<V
 
 更多可运行示例见：
 
-- `crates/pakt-engine-smoke/src/main.rs`（只依赖 `pakt-engine` 的独立消费端 CLI）
-- `crates/pakt-engine/tests/v0_public_api.rs`（公共面集成测试）
+- `crates/pakt-engine-smoke/src/main.rs`（只依赖 `pakt-engine` 的独立消费端 CLI，含读侧与 `--roundtrip` 打包/验证/提取）
+- `crates/pakt-engine/tests/v0_public_api.rs`（v0 读侧公共面集成测试）
+- `crates/pakt-engine/tests/s2_public_api.rs`（S2 打包/提取公共面集成测试）
+
+### 3.1 打包与提取最小流程（S2）
+
+```rust
+use pakt_engine::{
+    extract_archive, pack_paths, EngineError, ExtractOptions, PackOptions, Secret,
+};
+use std::path::Path;
+
+fn pack_and_extract(
+    input: &Path,
+    out_archive: &Path,
+    out_dir: &Path,
+) -> Result<(), EngineError> {
+    // 库默认：Codec::Store、content_hash=true、portable 名称策略。
+    let summary = pack_paths(
+        out_archive,
+        &[input.to_path_buf()],
+        Secret::Plaintext,
+        &PackOptions::default(),
+    )?;
+    let _ = (summary.archive_len, summary.entry_count);
+
+    // 不选成员 = 先整档 verify 再触碰输出目录；已存在目标一律拒绝（E_PATH）。
+    let report = extract_archive(
+        out_archive,
+        out_dir,
+        Secret::Plaintext,
+        &[],
+        &ExtractOptions::default(),
+    )
+    .map_err(|failure| failure.error)?;
+    let _ = (report.extracted, report.warnings);
+    Ok(())
+}
+```
+
+要点：
+
+- `pack_paths` 的输出目标是"新建"：目标已存在返回 `E_PATH`；先写同目录 `.pakt-tmp-*` 临时文件，成功 fsync 后才原子 rename，失败自动清理临时文件。
+- 库默认 codec 是 `Store`（与 CLI `pack` 默认 PaktLz FAST 不同）；需要压缩时显式传 `Codec::PaktLz` 等。非 `compete` 且 `PaktLz`/`Zstd` 时自动用 4 MiB 帧上限（对齐 CLI FAST 语义）。
+- `ExtractOptions::default()` 是顺序读（`ReadOptions::sequential()`）；可用 `ReadOptions::with_threads(n)` 启用所选成员的并行读取。
+- 提取失败时 `extract_archive` 返回 `ExtractFailure { error, report }`：`report` 里包含失败前已完成的条目/告警；单个文件不会留下半成品（临时文件自动删除、目标未覆盖）。
+- 不选成员的全量提取先整档 verify（含 Merkle 根）；选成员只校验所选普通文件，不能把部分提取当整档认证。
 
 ---
 
@@ -154,6 +202,16 @@ fn read_member(archive: &Path, password: Option<&str>, member: &str) -> Result<V
 - `Secret<'a>` 只借用凭据（`Plaintext` / `Password(&str)` / `RecipientPublicKeys(&[[u8; 32]])` / `Identity(&Identity)`），不复制、不序列化；口令/身份的生命周期由调用方管理，调用方不要在日志/错误里打印口令。
 - DEK 只在 `ArchiveReader` 内部持有（`Zeroizing`），不对外暴露；解锁派生临时 key 用完清零。
 
+**S2 写侧/提取语义（`pack_paths` / `extract_archive`）**：
+
+- **写侧原子性**：`pack_paths` 先检查目标不存在（`E_PATH`），在同目录创建唯一临时文件，写入完整归档并 `sync_all` 后原子 rename；任何失败都会删除临时文件且不触碰已有目标。路径遍历拒绝 symlink、非 UTF-8 名称、空名、深度 >256、成员/归档路径 >4096 B；portable 策略做 NFC 规范化。
+- **全量提取安全**：`members` 为空时先对整档做完整 `verify`（认证全部砖、Merkle 根、FEC parity_mac、签名块、sb_mac）再创建输出目录或写任何文件。
+- **成员提取安全边界**：`members` 非空时只校验目录/清单/静态结构和所选普通文件；未选砖/未选成员损坏、整档截断或替换不会被发现（同 CLI 既有语义）；成员不存在、非普通文件、重复在创建输出目录前返回 `E_ARG`。
+- **不覆盖**：提取默认从不覆盖已存在目标（文件/目录占位冲突均为 `E_PATH`），不提供 overwrite 开关；需要覆盖策略由调用方在隔离目录完成。
+- **安全路径**：成员路径按 `/` 组件校验，拒绝空组件、`.`、`..` 与尾随空格/点；`name_policy=0`（loose）在 Windows 上检查大小写折叠/NFC 碰撞与文件/目录祖先碰撞（`E_PATH`）。
+- **权限/mtime**：文件 mtime/mode、目录 mtime/mode 均为 best-effort；失败不使提取失败，而是写入 `ExtractReport::warnings`（`FileMtime`/`FileMode`/`DirectoryMtime`/`DirectoryMode`）。目录元数据按深度逆序回填，先 mtime 后 mode。
+- **I/O 错误**：S2 API 用 `EngineError::Io` 区分宿主 I/O；协议/认证错误仍是 `PaktError`（冻结 22 码），动态参数错误是 `EngineError::Arg`（显示 `E_ARG`）。
+
 ---
 
 ## 5. 错误模型
@@ -168,15 +226,23 @@ pub struct PaktError {
 - **`code` 是契约**（数值与 `name()` 冻结）；`context` 只用于日志/调试，调用方**不要解析 `context` 做分支**。
 - `PaktError` 为 `Copy`，`Display` 形如 `E_BRICK_AUTH (0x0d): brick AEAD authentication failed`。
 - `StreamError::{Pakt(PaktError), Io(std::io::Error)}`：`ArchiveReader::stream_file*` 与写侧流式接口用它区分"协议/认证错误"与"调用方提供的 `Write` 失败"。
+- `EngineError::{Pakt(PaktError), Io { context: &'static str, source: std::io::Error }, Arg(String)}`（S2 新增，统一打包/提取操作的错误）：
+  - `Pakt`：协议/认证/格式/静态参数错误，携带冻结 `ErrorCode`；
+  - `Io`：宿主/文件系统 I/O 失败，`context` 仅诊断用，`is_io() == true`，`code() == None`；
+  - `Arg`：动态参数错误，`code() == Some(ErrorCode::Arg)`，`Display` 以 `E_ARG: ` 开头；
+  - `code()` 返回 `Option<ErrorCode>`，`Display` 对 `Pakt` 透传 `PaktError` 显示、对 `Io` 为 `context: source`，`std::error::Error::source()` 对 `Io` 返回底层 I/O 错误。
+  - 不新增冻结错误码：`Io` 是引擎层错误类别，不占用 22 个协议错误码。
 
-**错误类型出现位置（v0 现状，S2/S3 统一前如此）**
+**错误类型出现位置**
 
 | 入口 | 错误类型 | 说明 |
 |---|---|---|
-| `FileSource::open` | `PaktError` | 已知债务：打开/stat 的 I/O 失败被映射成 `E_TRUNCATED` + 固定 `context`（见 §9） |
-| `ArchiveReader::open` / `find_file`+边界检查 | `PaktError` | 源 I/O 失败同样以 `PaktError` 形式返回 |
-| `inspect_archive_source` / `verify_archive_source_with_options` / `verify_archive_source_full` | `PaktError` | 含源读 I/O（以 `PaktError` 形式） |
+| `FileSource::open` | `PaktError` | 已知 v0 债务：打开/stat 的 I/O 失败被映射成 `E_TRUNCATED` + 固定 `context`（见 §9） |
+| `ArchiveReader::open` / `find_file`+边界检查 | `PaktError` | v0 读侧源 I/O 失败同样以 `PaktError` 形式返回 |
+| `inspect_archive_source` / `verify_archive_source_with_options` / `verify_archive_source_full` | `PaktError` | v0 读侧含源读 I/O（以 `PaktError` 形式） |
 | `stream_file` / `stream_file_with_options` | `StreamError` | `Io` 仅指 `out.write` 失败 |
+| `pack_paths` / `extract_archive` | `EngineError`（`extract_archive` 失败返回 `ExtractFailure`，`error` 为 `EngineError`） | S2 新接口：源打开/读、目标 I/O 为 `Io`；协议/认证为 `Pakt`；成员缺失/冲突等动态参数为 `Arg` |
+| `host::*`（`AtomicFile`/`write_new_atomic*`/`random_bytes`） | `EngineError` | 目标已存在等为 `Pakt(Path)`；I/O 失败为 `Io`；随机源失败为 `Io` |
 
 **22 个冻结错误码**（`ErrorCode::code()` / `name()`）：
 
@@ -207,15 +273,15 @@ pub struct PaktError {
 
 > 在真机运行时尚未全部有负向断言的码，覆盖状态以 `docs/错误码负向覆盖表-v2.md` 为准；本表只描述语义。
 >
-> CLI 的退出码映射（**留给调用方**）：`E_ARG` → `2`，其他 `E_*` → `code()` 数值，源 I/O 失败 → `2`。Opakt 应把 `ErrorCode` 映射成 UI 文案与建议，不要透传 `context` 原文。
+> CLI 的退出码映射（**留给调用方**）：`E_ARG` → `2`，其他 `E_*` → `code()` 数值，源 I/O 失败 → `2`。S2 起 `CliError::from(EngineError)` 直接映射：`Pakt` 走 `CliError::pakt`，`Io` 退出 2，`Arg` 退出 2 且带 `E_ARG:`。Opakt 应把 `ErrorCode` 映射成 UI 文案与建议，不要透传 `context` 原文。
 
 ---
 
-## 6. v0 公共 API 参考（crate 根 re-export）
+## 6. 公共 API 参考（crate 根 re-export）
 
-`crates/pakt-engine/src/lib.rs` 根部的 `pub use` 即 v0 承诺面。其余 `pub` 项（模块路径下的 legacy `archive` 构建器、`M1StreamingArchive`、`stream::open_archive_path`、`OwnedManifest`、`layout::VerifyPhase`、`testutil`、`#[doc(hidden)]` 过渡缝）**不承诺**，随实现调整。
+`crates/pakt-engine/src/lib.rs` 根部的 `pub use` 即公开承诺面：v0 读侧符号（S1，签名不变）与 S2 新增的写侧/提取符号。其余 `pub` 项（模块路径下的 legacy `archive` 构建器、`M1StreamingArchive`、`stream::open_archive_path`、`OwnedManifest`、`layout::VerifyPhase`、`testutil`、`#[doc(hidden)]` 过渡缝、`host` 模块内未在根导出的实现）**不承诺**，随实现调整。
 
-### 6.1 符号总表
+### 6.1 v0 读侧符号总表
 
 | 符号 | 签名 / 形态 | 说明 |
 |---|---|---|
@@ -251,7 +317,7 @@ pub struct PaktError {
 `FileSource` / `MemorySource` 覆盖桌面常见场景。若 Opakt 要让引擎直接读自己持有的文件描述符/内存映射，实现 `BrickSource`：
 
 - `read_at(offset, buf)` 必须把 `buf` **完整填满**或返回错误；不得改变共享游标（可并发调用，`Sync`）。
-- 偏移或长度越界建议返回 `E_TRUNCATED` 或 `E_FORMAT`（`MemorySource` 越界为 `E_FORMAT`）；v0 没有独立 `Io` 错误类别。
+- 偏移或长度越界建议返回 `E_TRUNCATED` 或 `E_FORMAT`（`MemorySource` 越界为 `E_FORMAT`）；`BrickSource::read_at` 的签名仍是 `PaktError`（v0 不变），S2 的 `EngineError::Io` 是操作层错误类别，不改变该 trait。
 - 调用方负责保证源长度稳定；`file_len` 参数由调用方传入，`ArchiveReader` 不会重新 stat。
 
 ### 6.4 `ReadOptions`：并发上限与内存预算
@@ -282,6 +348,53 @@ pub struct PaktError {
 - `stream_file(entry_index, out)`：等价 `stream_file_with_options(..., ReadOptions::sequential())`。
 - `name_policy()`：清单的名称策略字节（1=严格规范；0=loose，v0 引擎不拒绝，由宿主的平台策略决定是否能落盘——参考 `pakt-spec::name_policy`）；`used_mirror()` / `superblock()` 暴露打开时的超块来源。
 
+### 6.6 S2 写侧/提取符号（根导出）
+
+| 符号 | 签名 / 形态 | 说明 |
+|---|---|---|
+| `EngineError` | `Pakt(PaktError)` / `Io { context: &'static str, source: std::io::Error }` / `Arg(String)` | S2 操作错误；方法 `arg(msg)`、`io(context, source)`、`code() -> Option<ErrorCode>`、`is_io() -> bool`；`From<PaktError>`、`From<StreamError>`、`From<std::io::Error>` |
+| `Codec` | `pakt_engine::Codec`（即 `M1Codec`） | 变体 `Store` / `PaktLz` / `Zstd` / `Xz`；`parse_cli(&str)` 保留 CLI 解析语义 |
+| `FecParams` | 字段 `data_count: u16`、`parity_count: u16`；`FecParams::new(k, r) -> Result<Self, PaktError>`、`validate()` | k∈4..=64，r∈1..=8，k+r<=255 |
+| `FEC_DEFAULT_K` / `FEC_DEFAULT_R` | `16` / `2` | CLI 裸 `--fec` 与库默认推荐值 |
+| `FilterSpec` | re-export 自 `pakt-spec::frame::FilterSpec { id: u8, param: u8 }` | 过滤器链元素；常量在 `pakt-spec::consts::FILTER_ID_*` |
+| `NAME_POLICY_LOOSE` / `NAME_POLICY_PORTABLE` | `0` / `1` | 归档名称策略常量 |
+| `SigningKeyPair` | re-export 自 `pakt-crypto::signature::SigningKeyPair` | `generate()`、`from_file_bytes(&[u8])`、`fingerprint()`（CLI 密钥文件格式见 `pakt sign-keygen`） |
+| `PackOptions` | 字段：`codec: Codec`（默认 `Store`）、`compete: bool`、`content_hash: bool`（默认 `true`）、`filters: Vec<FilterSpec>`、`dict_auto: bool`、`isolate: bool`、`fec: Option<FecParams>`、`name_policy: u8`（默认 portable）、`signing_key: Option<SigningKeyPair>`；`Default` + 脱敏 `Debug`（只显示签名密钥指纹） | 写侧全部选项；后续新增字段走 `Default` 扩展（调用方用 `..Default::default()` 构造） |
+| `PackSummary` | `archive_len`、`entry_count`、`total_bricks`、`data_bricks`、`manifest_brick`、`manifest_brick_count`、`logical_input_bytes`、`merkle_root`、`dictionary_bytes`、`dict_auto_fallback: Option<&'static str>`、`signed: bool` | 成功打包摘要；`dict_auto_fallback` 供调用方转发回退原因 |
+| `pack_paths` | `fn(out_path: &Path, inputs: &[impl AsRef<Path>], secret: Secret<'_>, options: &PackOptions) -> Result<PackSummary, EngineError>` | 收集路径（排序、NFC/loose、拒 symlink）、可选 dict auto 训练/FEC/签名，流式写入并原子发布；目标已存在 `E_PATH` |
+| `ExtractOptions` | 字段 `read: ReadOptions`（默认 `ReadOptions::sequential()`）；`Default` | 提取读取并发/预算 |
+| `ExtractedKind` | `File` / `Directory` | 提取结果条目类型 |
+| `ExtractedEntry` | `path: String`、`kind: ExtractedKind`、`bytes: u64` | 按清单/选择顺序成功落盘的条目 |
+| `ExtractWarningKind` | `FileMtime` / `FileMode` / `DirectoryMtime` / `DirectoryMode` | 非致命元数据告警类别 |
+| `ExtractWarning` | `path: String`（归档路径）、`kind`、`detail: String` | 逐条告警；调用方可自行展示 |
+| `ExtractReport` | `extracted: Vec<ExtractedEntry>`、`warnings: Vec<ExtractWarning>`；`Default` | 成功报告；失败时同样结构随 `ExtractFailure` 返回 |
+| `ExtractFailure` | `{ error: EngineError, report: ExtractReport }`；`Display`/`Error` | 失败与已完成的条目/告警（单文件不留半成品） |
+| `extract_archive` | `fn(archive_path: &Path, dest_dir: &Path, secret: Secret<'_>, members: &[String], options: &ExtractOptions) -> Result<ExtractReport, ExtractFailure>` | 全量/选成员提取；安全路径、Windows loose 碰撞检查、不覆盖、同目录临时文件 + 原子 rename、mtime/mode 告警 |
+
+> 库默认值 vs CLI 默认值：`PackOptions::default()` 的 `codec` 是 `Store`；CLI `pack` 无 `--codec` 且无 `--compete` 时用 `PaktLz`（4 MiB FAST 帧），`--compete` 缺省 codec 为 `Store`。库在 `!compete` 且 `PaktLz`/`Zstd` 时与 CLI 一样把 `max_frame_raw` 设为 `M2_FAST_MAX_FRAME_RAW`（4 MiB）。
+>
+> `pack_paths` 目前是**路径打包入口**（内部复用 `M1StreamingArchive` 的 `begin_file`/`push_file_chunk`/`end_file`）。公开的 push 流式写入器（从调用方 `Read`/迭代器直接喂数据、不落输入临时文件）暂未承诺；如 Opakt 需要从内存/网络流直接打包，在 S3 以新增入口加入，不破坏现有 `pack_paths`。
+>
+> `extract_archive` 的 `members` 类型固定为 `&[String]`（非泛型），避免空切片类型推断问题；调用方可用 `&[]` 表示全量提取。
+
+### 6.7 `host` 模块（S2 根导出之外的公开模块）
+
+`pakt_engine::host` 是从 CLI `fsutil` 析出的宿主基础件，供引擎内部、CLI 与需要自定义落盘流程的调用方复用；它不打印、不读环境变量、不退出进程：
+
+| 符号 | 形态 | 说明 |
+|---|---|---|
+| `system_time_to_ns` / `now_ns` / `ns_to_system_time` | 时间转换函数 | Unix epoch 纳秒（`i64`）与 `SystemTime` 互转；负值支持到 epoch 前 |
+| `archive_unix_mode(mode)` | `u16 -> u32` | `mode & 0o777` |
+| `archive_mode_readonly(mode)` | `u16 -> bool` | `(mode & 0o200) == 0`，Windows 只读位映射 |
+| `apply_archive_mode(path, mode)` | `-> std::io::Result<()>` | Unix 设置 `mode & 0o777`；Windows 设置只读位；其他平台 no-op；目录需调用方按后序应用 |
+| `random_bytes::<N>()` | `-> Result<[u8; N], EngineError>` | OS CSPRNG；失败为 `EngineError::Io { context: "OS CSPRNG unavailable", .. }` |
+| `TempGuard` | `new(path)`、`path()`、`disarm()`；`Drop` 删除仍 armed 的文件 | 临时文件清理守卫；只有 armed 时删除，发布成功后 `disarm()` |
+| `AtomicFile` | `create(dest) -> Result<Self, EngineError>`、`file_mut()`、`path()`、`commit(self, dest, mtime_ns) -> Result<Option<std::io::Error>, EngineError>` | 创建同目录唯一 `.pakt-tmp-{pid}-{hex16}`；`create` 先检查 `dest` 不存在（`E_PATH`）；`commit` 尽力设置 mtime（返回告警错误）、`sync_all`、原子 rename；未 commit 或失败时 `Drop` 清理临时文件 |
+| `write_new_atomic` / `write_new_atomic_with_mtime` | `(dest, data[, mtime_ns]) -> Result<(), EngineError>` | 整块数据的两阶段写入 |
+| `write_new_atomic_stream` | `(dest, mtime_ns, FnOnce(&mut File) -> Result<T, EngineError>) -> Result<T, EngineError>` | 流式生成内容的两阶段写入；闭包失败自动清理临时文件；mtime 告警被忽略（需要告警时直接用 `AtomicFile::commit`） |
+
+> `pakt-cli/src/fsutil.rs` 现在只是 `pakt_engine::host` 的兼容外壳 + 尚未迁走的 `rekey` 无覆盖发布辅助（`ensure_new_output`/`write_no_replace_stream`）。S3 迁走 `rekey` 后应删除 CLI 重复部分。
+
 ---
 
 ## 7. 与 CLI 的对应关系
@@ -291,12 +404,13 @@ pub struct PaktError {
 | `pakt inspect ARCHIVE` | `inspect_archive_source(&FileSource, len)` | 参数、`PAKT_PASSWORD` 规则、文本输出 |
 | `pakt verify ARCHIVE [--threads N] [--expect-root] [--trust]` | `verify_archive_source_with_options` | 根/指纹解析、`--trust` 信任判定、退出码、文本 |
 | `pakt list ARCHIVE` | `ArchiveReader::open` + `entries()` | 输出格式 |
-| `pakt extract ARCHIVE -C DIR MEMBER...` | `ArchiveReader::open` + `find_file` + `stream_file_with_options` | 安全路径 join、覆盖策略、临时文件/原子发布、权限/mtime（S2 起迁引擎） |
-| `pakt pack` / `pakt repair` / `pakt rekey` / `pakt sign` | **S1 仍直接调用 `pakt-cli` 内的宿主代码**（内部经 `pakt_engine` 模块或过渡缝） | 这些写/修复/轮换接口尚未进入 v0 承诺面（S2/S3） |
+| `pakt extract ARCHIVE -C DIR MEMBER...` | `extract_archive`（安全 join、Windows loose 碰撞、原子写、mtime/mode 告警、`ExtractReport`） | 参数/口令解析、报告逐条打印、退出码 |
+| `pakt pack` | `pack_paths` + `PackOptions`（CLI 填默认 codec：无 `--compete` 时 `PaktLz` FAST 4 MiB；无 `--codec` 且 `--compete` 时 `Store`） | 参数解析、`--dedupe` no-op/冲突、`--dict auto` 回退 stderr 文案、stdout |
+| `pakt repair` / `pakt rekey` / `pakt sign` | **S2 仍直接调用 `pakt-cli` 内的宿主代码**（内部经 `pakt_engine` 模块或过渡缝） | 这些修复/轮换/签名写入接口尚未进入公开承诺面（S3） |
 
-- `pakt-cli` 现在只是薄壳：`crates/pakt-cli/src/lib.rs` 用 `pub use pakt_engine::{archive, codec, fec_writer, hexutil, layout, paktlz, pipeline, signature, source, stream};` 保留旧路径（供既有测试、`pakt-conformance`、`pakt-fuzz`）。
+- `pakt-cli` 现在只是薄壳：`crates/pakt-cli/src/lib.rs` 用 `pub use pakt_engine::{archive, codec, fec_writer, hexutil, layout, paktlz, pipeline, signature, source, stream};` 保留旧路径（供既有测试、`pakt-conformance`、`pakt-fuzz`）；`cmd/pack.rs` 与 `cmd/extract.rs` 只做参数解析、默认值/打印/退出码；`fsutil.rs` 是 `pakt_engine::host` 兼容外壳 + `rekey` 用的无覆盖发布辅助。
 - `pakt-conformance` 与 `pakt-fuzz` 已改为直接依赖 `pakt-engine`；仅 `cli::run`、`repair`、`rekey` 仍用 `pakt-cli`。
-- 退出码映射在 `pakt-cli/src/error.rs`：`CliError::pakt` 对 `E_ARG` 映射 2、其余映射 `code()`；`CliError::io` 映射 2；源 I/O 通过内部 `is_source_io_error` 识别的过渡逻辑留在 CLI。
+- 退出码映射在 `pakt-cli/src/error.rs`：`CliError::pakt` 对 `E_ARG` 映射 2、其余映射 `code()`；`CliError::io` 映射 2；`From<EngineError>` 对 `Pakt` 复用 `CliError::pakt`、对 `Io`/`Arg` 映射 2；源 I/O 通过内部 `is_source_io_error` 识别的过渡逻辑仍留给仍走 v0 `PaktError` 的遗留命令。
 
 ---
 
@@ -314,16 +428,20 @@ Opakt 要开源而 `ashes68/pakt` 目前私有，**开源 Opakt 的 clean clone 
 
 ---
 
-## 9. 当前限制与已知接口债务（S1 记录，不装成已解决）
+## 9. 当前限制与已知接口债务（S2 记录，不装成已解决）
 
-1. **`FileSource::open` 的 I/O 错误伪装成协议错误**：打开/stat 失败返回 `E_TRUNCATED` + 固定 `context`（`"failed to open brick source"` 等），源读失败返回 `E_TRUNCATED` + `"source positional read failed"`。Opakt 目前无法仅凭 v0 API 区分"磁盘权限/拔盘"与"归档截断"；CLI 通过内部 `is_source_io_error` 转 exit 2。S2/S3 引入引擎级 `Io` 错误时统一并单独冻结，调用方在此之前可先用 `std::fs::metadata` 预检存在性与类型（CLI 的 `paths::open_archive_source` 即如此）。
-2. **错误风格不统一**：`verify_archive_source_with_options` 返回 `PaktError`（源 I/O 也在其中），`ArchiveReader::stream_file_with_options` 返回 `StreamError`（`Io` 可区分写出失败）。
+1. **v0 读侧 `FileSource` 的 I/O 错误仍伪装成协议错误**：`FileSource::open`/源读失败仍返回 `E_TRUNCATED` + 固定 `context`（`"failed to open brick source"`、`"source positional read failed"` 等），v0 签名保持不变；S2 的 `pack_paths`/`extract_archive`/`host` 通过 `EngineError::Io` 暴露 I/O，并在操作层把上述历史 context 转为 `Io`（`"archive I/O failed"`），不再要求调用方解析 `context`。直接使用 v0 读 API 的调用方仍可按 §9 旧建议用 `std::fs::metadata` 做存在性/类型预检；公开的"读侧统一 `EngineError`"接口尚未承诺（后续以新增方法/新版本解决，不破坏 v0）。
+2. **两代错误类型并存**：v0 读侧是 `PaktError`/`StreamError`；S2 写侧/提取/host 是 `EngineError`。CLI 映射已统一（`From<EngineError>`），Opakt 应按调用的入口区分错误类型，不能假设所有函数返回同一错误。
 3. **`InspectInfo` 的偏移/长度为 `usize`**：64 位限定下无碍；若将来 FFI 需要改 `u64`（破坏性，走 minor）。
 4. **`verify_archive_source_observed` 与 `VerifyPhase` 未进入 v0 承诺面**：目前只提供粗阶段（`Other/Read/Open/Decode/Filter/Aggregate`），不是百分比进度；S4 进度接口以新方法加入。
 5. **`ArchiveReader::open` 不做整档校验**、`stream_file` 只保证目标成员——调用方必须按 §4 四态展示，不能把 "open ok" 写为"完整校验通过"。
 6. **`Identity` / `Superblock` 等字段类型未全部 re-export**：需要显式命名时加同版本 `pakt-crypto` / `pakt-spec` 依赖（见 §2.2）。
-7. **没有异步/取消/进度**：同步阻塞 API；Opakt 需在 `opakt-bridge` 的阻塞线程池/后台任务中调用，并自行承接取消语义（v0 无法中途取消）。
-8. **写侧、提取落盘、repair、rekey、sign 未进承诺面**：它们随文件进入了 `pakt-engine` 但签名/行为未冻结为公开契约（`M1StreamingArchive`、`archive` legacy 构建器等）；Opakt 不得直接调用，等 S2/S3 正式收口。
+7. **没有异步/取消/进度**：同步阻塞 API；Opakt 需在 `opakt-bridge` 的阻塞线程池/后台任务中调用，并自行承接取消语义（目前无法中途取消）。
+8. **写侧仅公开路径打包入口**：`pack_paths` 要求输入位于本地文件系统并可重复读取（dict auto 会多读一次训练语料）；公开的 push 流式 writer（从调用方 `Read`/网络流直接喂数据）未承诺，内部 `M1StreamingArchive` 保留为实现细节。
+9. **提取只有"不覆盖"语义**：`extract_archive` 不提供 overwrite 开关；目标存在一律 `E_PATH`。按成员提取不做整档校验；全量提取先 verify 再创建输出目录，但提取过程中若后续条目失败，之前已完成的条目保留（不做输出目录级回滚），`ExtractFailure.report` 记录已完成部分。
+10. **`ExtractWarning.path` 使用归档路径**：文件/目录告警的 `path` 是归档内的 `/` 路径（不是宿主绝对路径）；需要展示宿主路径时由调用方拼 `dest_dir` + 安全组件。
+11. **`repair`/`rekey`/`sign` 写入未进公开承诺面**：仍由 `pakt-cli` 通过 7 组过渡缝调用，S3 收回并类型化；`fsutil` 里 `ensure_new_output`/`write_no_replace_stream` 也是 S3 前的 CLI 私有辅助。
+12. **`host` 模块是公开的 S2 基础件，但不是完整"事务存储层"**：只提供同目录单文件原子发布、临时文件守卫、时间/权限/CSPRNG 映射；不做目录级事务、跨文件回滚、符号链接安全策略或 Windows ACL 继承控制。
 
 ---
 
@@ -331,21 +449,25 @@ Opakt 要开源而 `ashes68/pakt` 目前私有，**开源 Opakt 的 clean clone 
 
 ### 10.1 crate 结构
 
-| 文件（`crates/pakt-engine/src/`） | 职责 | v0 状态 |
+| 文件（`crates/pakt-engine/src/`） | 职责 | 承诺状态 |
 |---|---|---|
-| `lib.rs` | crate 文档、模块声明、**v0 承诺面 re-export** | 承诺面入口 |
-| `stream.rs` | 解锁、整档验证、`ArchiveReader`、`inspect`、`M1StreamingArchive`（写侧 push 模型）、过渡缝 | 读侧符号已承诺；写侧未承诺 |
+| `lib.rs` | crate 文档、模块声明、**公开面 re-export** | 承诺面入口 |
+| `stream.rs` | 解锁、整档验证、`ArchiveReader`、`inspect`、内部 `M1StreamingArchive`（写侧 push 模型）、过渡缝 | 读侧符号已承诺；写侧内部实现 |
 | `archive.rs` | `Secret`、`InspectInfo`、legacy 内存构建/验证器、槽位/密钥材料辅助 | 仅 `Secret` / `InspectInfo` 承诺 |
+| `error.rs` | `EngineError`（`Pakt`/`Io`/`Arg`）与操作层错误转换 | 承诺（S2） |
+| `host.rs` | `AtomicFile`/`TempGuard`/原子写/CSPRNG/时间与权限映射 | 承诺（S2，`pakt_engine::host`） |
+| `pack.rs` | 输入遍历、dict auto 训练规划、FEC/签名选项、`pack_paths`/`PackOptions`/`PackSummary` | 承诺（S2） |
+| `extract.rs` | 全量/选成员提取、安全路径、Windows loose 碰撞、原子文件、元数据告警、`ExtractReport`/`extract_archive` | 承诺（S2） |
 | `source.rs` | `BrickSource`、`MemorySource`、`FileSource`、`is_source_io_error`（过渡缝） | 承诺（除过渡缝） |
 | `pipeline.rs` | `ReadOptions`、并发调度窗口 | 承诺（除内部项） |
 | `layout.rs` | 静态布局校验、`VerifyPhase` | 内部 |
-| `codec.rs` / `paktlz.rs` / `fec_writer.rs` | 压缩编解码、PaktLZ、FEC 写出 | 内部 |
+| `codec.rs` / `paktlz.rs` / `fec_writer.rs` | 压缩编解码、PaktLZ、FEC 写出 | 内部（`Codec`/`FecParams` 根导出值类型） |
 | `signature.rs` | 签名块封装/验证、`seal_superblock`/`verify_signed_superblock`（过渡缝） | 内部 |
 | `hexutil.rs` / `rand.rs` | 十六进制/随机字节小工具 | 内部 |
 | `testutil.rs` | 测试用夹具构建器（feature `testutil`，`#[doc(hidden)]`） | 内部 |
-| `tests/v0_public_api.rs` | 只走 crate 根导出的公共面集成测试 | 门禁 |
+| `tests/v0_public_api.rs` / `tests/s2_public_api.rs` | 只走 crate 根导出的 v0/S2 公共面集成测试 | 门禁 |
 
-`pakt-cli` 里尚未迁入 engine 的宿主代码：`fsutil.rs`（原子写/权限/mtime/`TempGuard`）、`repair.rs`、`rekey.rs`、`rekey/`、`cmd/`（参数解析、输出、退出码）、`paths.rs`、`error.rs`。S2/S3 逐步把 `fsutil`、`repair`、`rekey`、签名胶水搬入 engine。
+`pakt-cli` 里尚未迁入 engine 的宿主代码：`fsutil.rs`（现为 `pakt_engine::host` 外壳 + `rekey` 无覆盖发布辅助）、`repair.rs`、`rekey.rs`、`rekey/`、`cmd/`（参数解析、输出、退出码）、`paths.rs`、`error.rs`。S3 逐步把 `repair`、`rekey`、签名写入及其过渡缝依赖收回 engine。
 
 ### 10.2 过渡缝（`#[doc(hidden)] pub`，S3 收回）
 
@@ -362,14 +484,14 @@ S3 把这些操作本身迁入 engine 后收回为 `pub(crate)` 私有。
 
 1. **判阶段**：读侧增强 → 直接做；写侧/提取/签名/repair/rekey → 等对应 S2/S3 范围；进度/取消 → 等 S4 事件模型。不要在 S1 风格下顺手加空 trait/占位参数。
 2. **定承诺面**：是否必须从 crate 根导出？优先**新增**符号，不改既有签名；默认最小面。公开前先写清四件事：签名、错误码与失败语义、安全语义（哪些保证/哪些不保证）、内存/并发/预算影响。内部辅助保持 `pub(crate)` 或 `#[doc(hidden)]` 并加注释。
-3. **错误**：只能复用 22 个冻结 `ErrorCode`；确需新类别 → 先走勘误/规范流程升 `vector_set`，不能私自在 engine 新增错误码。新接口优先统一返回 `PaktError`；涉及调用方 `Write` 时用 `StreamError`。
-4. **实现与可见性**：不引入 `unsafe`、不新增第三方依赖；新增宿主行为（临时文件/原子发布）先在 engine 内建 `host` 模块（S2 计划），不要从 `pakt-cli` 反向依赖。
+3. **错误**：只能复用 22 个冻结 `ErrorCode`；确需新类别 → 先走勘误/规范流程升 `vector_set`，不能私自在 engine 新增错误码。S2 起新操作层接口统一返回 `EngineError`（协议/认证用 `Pakt`、宿主 I/O 用 `Io`、动态参数用 `Arg`）；沿用 v0 的读侧接口保持 `PaktError`/`StreamError` 签名不变，设计新转发方法时再映射到 `EngineError`。
+4. **实现与可见性**：不引入 `unsafe`、不新增第三方依赖；宿主行为（临时文件/原子发布/权限 mtime/CSPRNG）统一用 `pakt-engine::host`，不要从 `pakt-cli` 反向依赖，也不要在新模块另写一套临时文件逻辑。
 5. **测试（三层）**：
    - `src/` 内单测：内部逻辑、负向分支、边界；
-   - 若进根承诺面：在 `crates/pakt-engine/tests/` 新增/扩展集成测试，**只 `use pakt_engine::{...}` 根导出**（自造夹具如需 builder 请继续用 `archive::` 内部实现或 feature `testutil`，并在测试注释声明它是实现细节）；
-   - 若改读侧消费链：更新 `crates/pakt-engine-smoke` 并在 CI "Engine consumer smoke" step 跑通（正向 + 负向）。
+   - 若进公开承诺面：在 `crates/pakt-engine/tests/` 新增/扩展集成测试，**只 `use pakt_engine::{...}` 根导出**（S2 的 `s2_public_api.rs` 即模板）；集成测试用 `std::env::temp_dir` + 唯一名创建临时夹具，用完清理；
+   - 若改消费链：更新 `crates/pakt-engine-smoke`（读侧、`--roundtrip` 打包/提取）并在 CI "Engine consumer smoke" step 跑通（正向 + 负向）。
 6. **回归与门禁**（见 §11）：`fmt`、`clippy -D warnings`、`cargo test --workspace --locked --offline`、`release` 构建、Rust 向量 `v0..v9`、独立 Python `verify_vectors*.py`、Windows + WSL 双端。**不得修改 `vectors/` 或既有断言**（只增测试）。
-7. **性能**：动到热路径（`stream.rs` 读侧、`codec`/`paktlz`、`pipeline` 调度）时做同机同批 A/B：基线 vs 候选 release，每项 5 次交替，保留原始 JSON 到 `docs/bench-results/`，报中位并区分库读/CLI 读、热缓存、文件系统；越线口径（吞吐 −5% / 耗时 +5% / 体积 +3%）触发复查；无效优化回退。
+7. **性能**：动到热路径（`stream.rs` 读侧、`pack.rs`/`extract.rs` 落盘路径、`host` 原子写、`codec`/`paktlz`、`pipeline` 调度）时做同机同批 A/B：基线 vs 候选 release，每项 5 次交替，保留原始 JSON 到 `docs/bench-results/`，报中位并区分库读/CLI 读、热缓存、文件系统；越线口径（吞吐 −5% / 耗时 +5% / 体积 +3%）触发复查；无效优化回退。
 8. **文档同步（同一提交）**：
    - 本指南 §6/§9 更新 API 表与债务；
    - `CHANGELOG.md` 写一条（含是否破坏 0.x API、是否需要同步 Opakt pin）；
@@ -385,13 +507,13 @@ S3 把这些操作本身迁入 engine 后收回为 `pub(crate)` 私有。
 - CLI 的默认值/输出/退出码保持不变；CLI 侧保留 `pub use pakt_engine::{...}` 兼容旧路径，直到确认 conformance/fuzz/测试全部切到直接依赖。
 - 过渡缝每收回一项：删 `#[doc(hidden)]`、改回 `pub(crate)`、确认 `pakt-cli` 不再引用、更新 §10.2 表。
 
-### 10.5 后续里程碑预留（尚未实现，现在不写代码）
+### 10.5 后续里程碑预留（S2 已交付；S3/S4 尚未实现，现在不写占位代码）
 
-| 阶段 | 范围 | 预留接口方向 |
+| 阶段 | 范围 | 状态 / 预留接口方向 |
 |---|---|---|
-| S2 | 写侧打包、目录提取与本地发布、`host` 模块（原子写/临时文件/权限 mtime）、统一引擎 `Io` 错误 | `PackOptions`（**codec 默认 STORE**）、push 或路径入口、`PackSummary`、`ExtractReport`；`fsutil` 析出 `pakt-engine::host`；I/O 错误不再借用 `E_TRUNCATED` |
-| S3 | 签名写入、`repair`、`rekey` 公开类型化接口，收回 §10.2 过渡缝 | `RepairOutcome { repaired, mode: Keyed(verified) \| NoKeyStructuralOnly }`、`RekeyOptions`/`RekeySummary` |
-| S4 | 进度与协作式取消 | 以新方法/新选项加入 `ProgressObserver`/`CancelToken`，只在砖/条带/64 KiB 边界检查；不破坏 v0 |
+| S2（已交付 2026-12-24） | 写侧路径打包、目录提取与本地发布、`host` 模块、`EngineError`（`Io`） | 已公开 `PackOptions`（默认 STORE）/`PackSummary`/`pack_paths`、`ExtractOptions`/`ExtractReport`/`ExtractFailure`/`extract_archive`、`pakt_engine::host`；`FileSource` 的 v0 读侧债务保留（见 §9） |
+| S3 | 签名写入、`repair`、`rekey` 公开类型化接口，收回 §10.2 过渡缝 | `RepairOutcome { repaired, mode: Keyed(verified) \| NoKeyStructuralOnly }`、`RekeyOptions`/`RekeySummary`；可补公开 push 流式 writer；收回过渡缝为 `pub(crate)` |
+| S4 | 进度与协作式取消 | 以新方法/新选项加入 `ProgressObserver`/`CancelToken`，只在砖/条带/64 KiB 边界检查；不破坏既有签名 |
 | 不做 | C ABI / FFI、CLI `--json` / JSON-RPC、`pakt-core`/`pakt-host` 拆分 | 确需 FFI 时放 Opakt `opakt-bridge` 或独立 `pakt-capi` 薄层 |
 
 ---
@@ -410,7 +532,7 @@ cargo run --release --locked --offline -p pakt-conformance --bin pakt-vectors --
 .venv\Scripts\python.exe tools\verify_vectors_v1.py                                   # … v9 同 CI
 ```
 
-- WSL Ubuntu-26.04 副本 `~/pakt` 同样跑一遍（含 `cfg(unix)` 用例；WSL 基线 334 项，Windows 329 项）。
+- WSL Ubuntu-26.04 副本 `~/pakt` 同样跑一遍（含 `cfg(unix)` 用例；S2 当前基线 Windows **349** 项、WSL **354** 项，差异来自平台条件编译用例）。
 - 改了 `.github/workflows/ci.yml`：`actionlint .github/workflows/ci.yml`。
 - 本地 `git diff --check`。
 
@@ -420,24 +542,28 @@ cargo run --release --locked --offline -p pakt-conformance --bin pakt-vectors --
 
 ```text
 pakt-engine-smoke ARCHIVE (--plaintext | --password PW) [--member PATH] [--out FILE] [--expect FILE]
+pakt-engine-smoke --roundtrip INPUT_DIR OUT_ARCHIVE OUT_DIR (--plaintext | --password PW) [--expect-member ARCHIVE_PATH --expect FILE]
 ```
 
-- 成功依次打印 `inspect: ok …` / `verify: ok …` / `open: ok …` / `extract: ok …`（带 `--expect` 时 `match: ok`），退出 0；
-- 协议错误打印 `error: E_… (0x..): …`，退出码为 `ErrorCode::code()` 数值；本地 I/O / 用法错误退出 1。
+- 读侧模式成功依次打印 `inspect: ok …` / `verify: ok …` / `open: ok …` / `extract: ok …`（带 `--expect` 时 `match: ok`），退出 0；
+- `--roundtrip` 模式只用 `pakt-engine` 完成 `pack_paths` → `verify_archive_source_with_options(Some(merkle_root))` → `extract_archive`，依次打印 `pack: ok …` / `verify: ok …` / `extract: ok …`（带 `--expect-member/--expect` 时 `match: ok`）；
+- `EngineError`：`Pakt` 打印 `error: E_… (0x..): …` 并按 `ErrorCode::code()` 退出；`Arg` 退出 2；`Io`/本地 I/O/用法错误退出 1。
 
 CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CLI smoke 后）复检：
 
-1. 用 release `pakt pack` 造夹具 → smoke 正向：inspect/verify/open/list/extract 字节一致；
+1. 用 release `pakt pack` 造夹具 → smoke 读侧正向：inspect/verify/open/list/extract 字节一致；
 2. 翻转归档中点字节 → smoke 必须非零退出且 stderr 含 `E_BRICK_AUTH`；
-3. `cargo tree -p pakt-engine --edges normal --locked` 与 `-p pakt-engine-smoke` 均不含 `pakt-cli`。
+3. `$SMOKE --roundtrip ci-smoke/engine-input ci-smoke/engine-api.pakt ci-smoke/engine-api-out --plaintext --expect-member engine-input/hello.txt --expect ci-smoke/engine-input/hello.txt` → `pack: ok` / `verify: ok` / `extract: ok` / `match: ok`（证明不调 CLI 也能 pack/extract）；
+4. `cargo tree -p pakt-engine --edges normal --locked` 与 `-p pakt-engine-smoke` 均不含 `pakt-cli`。
 
 `E_HASH_MISMATCH` 负向当前只在 `stream::tests` / CLI 测试与本 crate 集成测试中覆盖，smoke 尚未单独构造该夹具（见 `docs/backlog.md` 记录）。
 
 ### 11.3 依赖方向与源约束（人工复核项）
 
 - `cargo tree -p pakt-engine --edges normal --locked` 不含 `pakt-cli`。
-- `crates/pakt-engine/src/` 扫描：无 `CliError`、无 `println!`/`eprintln!`、无 `std::env::var`、无 `process::exit`（`fec_writer.rs` 的 `temp_dir`/`pid` 例外，属临时 spool 文件命名）。
+- `crates/pakt-engine/src/` 扫描：无 `CliError`、无 `println!`/`eprintln!`、无 `std::env::var`、无 `process::exit`（`fec_writer.rs` 的 `temp_dir`/`pid` 是临时 spool 命名，`host.rs` 的 `pid` 是临时兄弟文件名，`host.rs` 与 `source.rs` 的 `temp_dir`/`pid` 仅 `#[cfg(test)]` 测试内出现）。
 - `pakt-engine` `Cargo.toml` 只有 feature `testutil`（空 feature，仅打开 `#[doc(hidden)] pub mod testutil`）。
+- 集成测试 `tests/s2_public_api.rs` 只 `use pakt_engine::{...}` 根导出（不直接依赖 `pakt-spec`/`pakt-crypto`/`pakt-cli`）。
 
 ---
 
@@ -446,3 +572,4 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 | 版本 | 日期 | 内容 |
 |---|---|---|
 | v1 | 2026-12-24 | 首版：S1 读侧 v0 承诺面、安全四态、错误模型、并发/内存预算、CLI 对应、D-1 形态、已知债务、扩展 checklist 与门禁 |
+| v1.1 | 2026-12-24 | S2：新增 `EngineError`/`host`/`pack_paths`/`extract_archive` 公共面、默认值差异、落盘语义、错误矩阵、已知限制与 smoke/门禁同步 |
