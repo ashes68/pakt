@@ -4,6 +4,10 @@
 
 ## M3（2026-12-23 ~ ）— 安全能力首批：签名 / FEC·repair / rekey
 
+### PaktLZ / Zstd / XZ CLI 横向实测（2026-12-23，本地 Windows）
+
+- 同一 13,652,786 B 冻结语料、当前 release CLI、三种 codec 各 5 轮交替；pack / verify / extract 中位和完整样本见 `docs/bench-results/m3/m3-s4a-codec-compare-20261223.json`。PaktLZ FAST 归档 5,674,287 B、Zstd 5,764,399 B、XZ 5,280,975 B；PaktLZ pack 比 Zstd 慢约 14.6×，XZ 归档比 PaktLZ 小 6.93% 但 pack 慢约 2.81×。含启动和 I/O，只代表该语料/本机，不是纯 codec 吞吐或普遍排序。所有提取哈希与输入一致。
+
 ### M3-S3e `rekey` 一致性验证（2026-12-23）
 
 - 新增 `vectors/v9`（V9.00–V9.06），Rust 逐字节生成与校验、独立 Python 复验多代归档和负向错误映射；不改变生产 rekey 写出或随机数路径。

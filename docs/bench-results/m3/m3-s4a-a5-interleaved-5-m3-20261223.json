@@ -1,0 +1,463 @@
+{
+  "schema": "pakt-m2-s7-threads-bench-v1",
+  "timestamp_utc": "2026-12-23T12:37:14.283333+00:00",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "architecture": "AMD64",
+  "python": "3.15.3",
+  "binaries": {
+    "pakt": {
+      "path": "C:\\Users\\ashes68\\Desktop\\pakt\\target\\tmp\\m3-s4a-a5-m3\\target\\release\\pakt.exe",
+      "sha256": "85130fdf19b3a5e8862d9546881fa293c0ee16c6a8ff50497a2deab8ee7ee3bb"
+    },
+    "probe": {
+      "path": "C:\\Users\\ashes68\\Desktop\\pakt\\target\\tmp\\m3-s4a-a5-m3\\target\\release\\examples\\archive_threads_probe.exe",
+      "sha256": "ca59ae32e2f53cd99a4f0f327de837b8d117aa96d4ac4dab08dde29dd0ca172e"
+    }
+  },
+  "threads": [
+    1,
+    2,
+    4,
+    8
+  ],
+  "pairs": 1,
+  "member": "big.bin",
+  "member_size": 54611144,
+  "method": "Fresh process per sample. For each pair, thread ceilings are visited in ascending order on odd pairs and descending on even pairs. Each sample measures one operation: probe verify (working set, Rust heap, slots), CLI verify, full extract, or member extract. Wall time includes process startup, stdout/stderr capture, archive I/O and output writes/sync. No warm-up and no filesystem cache eviction; earlier samples can prime the OS cache. The probe heap metric tracks requested sizes from Rust global allocations; RSS includes startup, stacks, allocator retention and page cache in the process working set.",
+  "limits": "Window reserved ceiling is effective_slots * single_brick_limit_kib, not process RSS. Effective slots are capped by 64, total bricks and the 96 MiB desktop window budget. Worker stacks are platform defaults and excluded from the window budget. Full-extract checks compare extracted tree bytes with archive raw_bytes; member_extract checks existence and, when --member-size is given, exact byte size (not per-file content hashes).",
+  "cases": [
+    {
+      "label": "paktlz",
+      "archive_bytes": 22677263,
+      "archive_sha256": "01d956c9f962b42450a5013f216f2c52efc238b28ab76161b320c95c225b120e",
+      "summary": {
+        "probe_verify:threads=1": {
+          "operation": "probe_verify",
+          "threads_requested": 1,
+          "runs": 1,
+          "median_wall_ms": 209.1638,
+          "min_wall_ms": 209.1638,
+          "max_wall_ms": 209.1638,
+          "wall_ms_samples": [
+            209.1638
+          ],
+          "effective_slots": 1,
+          "worker_threads_spawned": 0,
+          "worker_stack_bytes": "platform_default_unset",
+          "single_brick_limit_kib": 24576,
+          "window_budget_kib": 98304,
+          "window_reserved_ceiling_kib": 24576,
+          "total_bricks": 15,
+          "manifest_bricks": 1,
+          "entries": 1,
+          "raw_bytes": 54611144,
+          "median_internal_verify_ms": 194.1033,
+          "median_peak_rss_kib": 12400.0,
+          "max_peak_rss_kib": 12400.0,
+          "median_heap_peak_kib": 8036.6220703125,
+          "max_heap_peak_kib": 8036.6220703125
+        },
+        "probe_verify:threads=2": {
+          "operation": "probe_verify",
+          "threads_requested": 2,
+          "runs": 1,
+          "median_wall_ms": 104.1682,
+          "min_wall_ms": 104.1682,
+          "max_wall_ms": 104.1682,
+          "wall_ms_samples": [
+            104.1682
+          ],
+          "effective_slots": 2,
+          "worker_threads_spawned": 2,
+          "worker_stack_bytes": "platform_default_unset",
+          "single_brick_limit_kib": 24576,
+          "window_budget_kib": 98304,
+          "window_reserved_ceiling_kib": 49152,
+          "total_bricks": 15,
+          "manifest_bricks": 1,
+          "entries": 1,
+          "raw_bytes": 54611144,
+          "median_internal_verify_ms": 91.6123,
+          "median_peak_rss_kib": 15788.0,
+          "max_peak_rss_kib": 15788.0,
+          "median_heap_peak_kib": 13042.4599609375,
+          "max_heap_peak_kib": 13042.4599609375
+        },
+        "probe_verify:threads=4": {
+          "operation": "probe_verify",
+          "threads_requested": 4,
+          "runs": 1,
+          "median_wall_ms": 72.8301,
+          "min_wall_ms": 72.8301,
+          "max_wall_ms": 72.8301,
+          "wall_ms_samples": [
+            72.8301
+          ],
+          "effective_slots": 4,
+          "worker_threads_spawned": 4,
+          "worker_stack_bytes": "platform_default_unset",
+          "single_brick_limit_kib": 24576,
+          "window_budget_kib": 98304,
+          "window_reserved_ceiling_kib": 98304,
+          "total_bricks": 15,
+          "manifest_bricks": 1,
+          "entries": 1,
+          "raw_bytes": 54611144,
+          "median_internal_verify_ms": 59.2422,
+          "median_peak_rss_kib": 26700.0,
+          "max_peak_rss_kib": 26700.0,
+          "median_heap_peak_kib": 24751.7822265625,
+          "max_heap_peak_kib": 24751.7822265625
+        },
+        "probe_verify:threads=8": {
+          "operation": "probe_verify",
+          "threads_requested": 8,
+          "runs": 1,
+          "median_wall_ms": 68.5773,
+          "min_wall_ms": 68.5773,
+          "max_wall_ms": 68.5773,
+          "wall_ms_samples": [
+            68.5773
+          ],
+          "effective_slots": 4,
+          "worker_threads_spawned": 4,
+          "worker_stack_bytes": "platform_default_unset",
+          "single_brick_limit_kib": 24576,
+          "window_budget_kib": 98304,
+          "window_reserved_ceiling_kib": 98304,
+          "total_bricks": 15,
+          "manifest_bricks": 1,
+          "entries": 1,
+          "raw_bytes": 54611144,
+          "median_internal_verify_ms": 55.5409,
+          "median_peak_rss_kib": 27732.0,
+          "max_peak_rss_kib": 27732.0,
+          "median_heap_peak_kib": 24751.7822265625,
+          "max_heap_peak_kib": 24751.7822265625
+        },
+        "cli_verify:threads=1": {
+          "operation": "cli_verify",
+          "threads_requested": 1,
+          "runs": 1,
+          "median_wall_ms": 221.0244,
+          "min_wall_ms": 221.0244,
+          "max_wall_ms": 221.0244,
+          "wall_ms_samples": [
+            221.0244
+          ]
+        },
+        "cli_verify:threads=2": {
+          "operation": "cli_verify",
+          "threads_requested": 2,
+          "runs": 1,
+          "median_wall_ms": 128.8545,
+          "min_wall_ms": 128.8545,
+          "max_wall_ms": 128.8545,
+          "wall_ms_samples": [
+            128.8545
+          ]
+        },
+        "cli_verify:threads=4": {
+          "operation": "cli_verify",
+          "threads_requested": 4,
+          "runs": 1,
+          "median_wall_ms": 92.8168,
+          "min_wall_ms": 92.8168,
+          "max_wall_ms": 92.8168,
+          "wall_ms_samples": [
+            92.8168
+          ]
+        },
+        "cli_verify:threads=8": {
+          "operation": "cli_verify",
+          "threads_requested": 8,
+          "runs": 1,
+          "median_wall_ms": 93.8606,
+          "min_wall_ms": 93.8606,
+          "max_wall_ms": 93.8606,
+          "wall_ms_samples": [
+            93.8606
+          ]
+        },
+        "full_extract:threads=1": {
+          "operation": "full_extract",
+          "threads_requested": 1,
+          "runs": 1,
+          "median_wall_ms": 445.8998,
+          "min_wall_ms": 445.8998,
+          "max_wall_ms": 445.8998,
+          "wall_ms_samples": [
+            445.8998
+          ]
+        },
+        "full_extract:threads=2": {
+          "operation": "full_extract",
+          "threads_requested": 2,
+          "runs": 1,
+          "median_wall_ms": 270.7986,
+          "min_wall_ms": 270.7986,
+          "max_wall_ms": 270.7986,
+          "wall_ms_samples": [
+            270.7986
+          ]
+        },
+        "full_extract:threads=4": {
+          "operation": "full_extract",
+          "threads_requested": 4,
+          "runs": 1,
+          "median_wall_ms": 180.8762,
+          "min_wall_ms": 180.8762,
+          "max_wall_ms": 180.8762,
+          "wall_ms_samples": [
+            180.8762
+          ]
+        },
+        "full_extract:threads=8": {
+          "operation": "full_extract",
+          "threads_requested": 8,
+          "runs": 1,
+          "median_wall_ms": 215.4066,
+          "min_wall_ms": 215.4066,
+          "max_wall_ms": 215.4066,
+          "wall_ms_samples": [
+            215.4066
+          ]
+        },
+        "member_extract:threads=1": {
+          "operation": "member_extract",
+          "threads_requested": 1,
+          "runs": 1,
+          "median_wall_ms": 294.6998,
+          "min_wall_ms": 294.6998,
+          "max_wall_ms": 294.6998,
+          "wall_ms_samples": [
+            294.6998
+          ]
+        },
+        "member_extract:threads=2": {
+          "operation": "member_extract",
+          "threads_requested": 2,
+          "runs": 1,
+          "median_wall_ms": 165.2911,
+          "min_wall_ms": 165.2911,
+          "max_wall_ms": 165.2911,
+          "wall_ms_samples": [
+            165.2911
+          ]
+        },
+        "member_extract:threads=4": {
+          "operation": "member_extract",
+          "threads_requested": 4,
+          "runs": 1,
+          "median_wall_ms": 129.0995,
+          "min_wall_ms": 129.0995,
+          "max_wall_ms": 129.0995,
+          "wall_ms_samples": [
+            129.0995
+          ]
+        },
+        "member_extract:threads=8": {
+          "operation": "member_extract",
+          "threads_requested": 8,
+          "runs": 1,
+          "median_wall_ms": 131.1685,
+          "min_wall_ms": 131.1685,
+          "max_wall_ms": 131.1685,
+          "wall_ms_samples": [
+            131.1685
+          ]
+        }
+      },
+      "runs": [
+        {
+          "pair": 1,
+          "threads_requested": 1,
+          "operation": "probe_verify",
+          "sequence": 1,
+          "wall_ns": 209163800,
+          "probe": {
+            "threads_requested": 1,
+            "effective_slots": 1,
+            "single_brick_limit_kib": 24576,
+            "window_budget_kib": 98304,
+            "window_reserved_ceiling_kib": 24576,
+            "total_bricks": 15,
+            "manifest_bricks": 1,
+            "entries": 1,
+            "raw_bytes": 54611144,
+            "worker_threads_spawned": 0,
+            "worker_stack_bytes": "platform_default_unset",
+            "verify_internal_nanos": 194103300,
+            "baseline_rss_bytes": 3231744,
+            "post_rss_bytes": 3788800,
+            "peak_rss_bytes": 12697600,
+            "heap_baseline_bytes": 299,
+            "heap_peak_bytes": 8229501
+          }
+        },
+        {
+          "pair": 1,
+          "threads_requested": 1,
+          "operation": "cli_verify",
+          "sequence": 2,
+          "wall_ns": 221024400
+        },
+        {
+          "pair": 1,
+          "threads_requested": 1,
+          "operation": "full_extract",
+          "sequence": 3,
+          "wall_ns": 445899800
+        },
+        {
+          "pair": 1,
+          "threads_requested": 1,
+          "operation": "member_extract",
+          "sequence": 4,
+          "wall_ns": 294699800
+        },
+        {
+          "pair": 1,
+          "threads_requested": 2,
+          "operation": "probe_verify",
+          "sequence": 5,
+          "wall_ns": 104168200,
+          "probe": {
+            "threads_requested": 2,
+            "effective_slots": 2,
+            "single_brick_limit_kib": 24576,
+            "window_budget_kib": 98304,
+            "window_reserved_ceiling_kib": 49152,
+            "total_bricks": 15,
+            "manifest_bricks": 1,
+            "entries": 1,
+            "raw_bytes": 54611144,
+            "worker_threads_spawned": 2,
+            "worker_stack_bytes": "platform_default_unset",
+            "verify_internal_nanos": 91612300,
+            "baseline_rss_bytes": 3219456,
+            "post_rss_bytes": 3821568,
+            "peak_rss_bytes": 16166912,
+            "heap_baseline_bytes": 299,
+            "heap_peak_bytes": 13355479
+          }
+        },
+        {
+          "pair": 1,
+          "threads_requested": 2,
+          "operation": "cli_verify",
+          "sequence": 6,
+          "wall_ns": 128854500
+        },
+        {
+          "pair": 1,
+          "threads_requested": 2,
+          "operation": "full_extract",
+          "sequence": 7,
+          "wall_ns": 270798600
+        },
+        {
+          "pair": 1,
+          "threads_requested": 2,
+          "operation": "member_extract",
+          "sequence": 8,
+          "wall_ns": 165291100
+        },
+        {
+          "pair": 1,
+          "threads_requested": 4,
+          "operation": "probe_verify",
+          "sequence": 9,
+          "wall_ns": 72830100,
+          "probe": {
+            "threads_requested": 4,
+            "effective_slots": 4,
+            "single_brick_limit_kib": 24576,
+            "window_budget_kib": 98304,
+            "window_reserved_ceiling_kib": 98304,
+            "total_bricks": 15,
+            "manifest_bricks": 1,
+            "entries": 1,
+            "raw_bytes": 54611144,
+            "worker_threads_spawned": 4,
+            "worker_stack_bytes": "platform_default_unset",
+            "verify_internal_nanos": 59242200,
+            "baseline_rss_bytes": 3239936,
+            "post_rss_bytes": 4079616,
+            "peak_rss_bytes": 27340800,
+            "heap_baseline_bytes": 299,
+            "heap_peak_bytes": 25345825
+          }
+        },
+        {
+          "pair": 1,
+          "threads_requested": 4,
+          "operation": "cli_verify",
+          "sequence": 10,
+          "wall_ns": 92816800
+        },
+        {
+          "pair": 1,
+          "threads_requested": 4,
+          "operation": "full_extract",
+          "sequence": 11,
+          "wall_ns": 180876200
+        },
+        {
+          "pair": 1,
+          "threads_requested": 4,
+          "operation": "member_extract",
+          "sequence": 12,
+          "wall_ns": 129099500
+        },
+        {
+          "pair": 1,
+          "threads_requested": 8,
+          "operation": "probe_verify",
+          "sequence": 13,
+          "wall_ns": 68577300,
+          "probe": {
+            "threads_requested": 8,
+            "effective_slots": 4,
+            "single_brick_limit_kib": 24576,
+            "window_budget_kib": 98304,
+            "window_reserved_ceiling_kib": 98304,
+            "total_bricks": 15,
+            "manifest_bricks": 1,
+            "entries": 1,
+            "raw_bytes": 54611144,
+            "worker_threads_spawned": 4,
+            "worker_stack_bytes": "platform_default_unset",
+            "verify_internal_nanos": 55540900,
+            "baseline_rss_bytes": 3239936,
+            "post_rss_bytes": 4206592,
+            "peak_rss_bytes": 28397568,
+            "heap_baseline_bytes": 299,
+            "heap_peak_bytes": 25345825
+          }
+        },
+        {
+          "pair": 1,
+          "threads_requested": 8,
+          "operation": "cli_verify",
+          "sequence": 14,
+          "wall_ns": 93860600
+        },
+        {
+          "pair": 1,
+          "threads_requested": 8,
+          "operation": "full_extract",
+          "sequence": 15,
+          "wall_ns": 215406600
+        },
+        {
+          "pair": 1,
+          "threads_requested": 8,
+          "operation": "member_extract",
+          "sequence": 16,
+          "wall_ns": 131168500
+        }
+      ]
+    }
+  ]
+}

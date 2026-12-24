@@ -1,0 +1,246 @@
+{
+  "schema": "pakt-m3-a5-desktop-kdf-v1",
+  "environment": {
+    "utc_start": "2026-12-23T10:47:13.180601+00:00",
+    "git": "aef7d0d7b73064d066511a45262204705c7324e7",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "machine": "AMD64",
+    "cpu": "Intel64 Family 6 Model 165 Stepping 3, GenuineIntel",
+    "logical_cpus": 12,
+    "python": "3.15.3",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.1\nLLVM version: 23.1.5",
+    "build": "cargo build --release --locked --offline -p pakt-cli --bin pakt --example archive_rss_probe --example archive_threads_probe",
+    "filesystem": "NTFS",
+    "bin_sha256": {
+      "pakt.exe": "5722f6067a468016828f1771821ed87f12a2cecde00a7a660effa98b684687f0",
+      "archive_rss_probe.exe": "013f2a422d15f763615aa4fc1bbbc8cf0ea20142f91ede99bbab8630fa72ab33",
+      "archive_threads_probe.exe": "e8701ae330c61dcf7eec89c58100cc84713e9dc3150d9b349aa85e08f9600b1d"
+    },
+    "limits": "Local Windows host, VM/host load not controlled; no filesystem cache eviction, hence warm/reused data is possible; no concurrent A5 suites; no end-to-end KDF/crypto security or general performance claim."
+  },
+  "method": "Built-in public test fixture and desktop profile only. Same-process --runs 5 and five fresh processes --runs 1 reported separately; internal timing excludes CLI startup. M2 measured desktop after other tiers in the same process; this run selects desktop only.",
+  "command": "pakt bench kdf --tier desktop --json --runs N",
+  "m2_desktop": {
+    "tier": "desktop",
+    "m_kib": 262144,
+    "t": 4,
+    "p": 2,
+    "samples_ms": [
+      690.62,
+      653.915,
+      669.014,
+      704.749,
+      669.161
+    ],
+    "median_ms": 669.161,
+    "target_ms": [
+      500,
+      1000
+    ],
+    "within_target": true
+  },
+  "same_process": {
+    "wall_ns": 3325801300,
+    "stdout": "{\"command\":\"bench kdf\",\"password\":\"pakt-bench-kdf\",\"salt\":\"00..1f\",\"runs\":5,\"tiers\":[{\"tier\":\"desktop\",\"m_kib\":262144,\"t\":4,\"p\":2,\"samples_ms\":[680.092,655.450,653.519,649.785,648.682],\"median_ms\":653.519,\"target_ms\":[500,1000],\"within_target\":true}]}\n",
+    "stderr": "",
+    "json": {
+      "command": "bench kdf",
+      "password": "pakt-bench-kdf",
+      "salt": "00..1f",
+      "runs": 5,
+      "tiers": [
+        {
+          "tier": "desktop",
+          "m_kib": 262144,
+          "t": 4,
+          "p": 2,
+          "samples_ms": [
+            680.092,
+            655.45,
+            653.519,
+            649.785,
+            648.682
+          ],
+          "median_ms": 653.519,
+          "target_ms": [
+            500,
+            1000
+          ],
+          "within_target": true
+        }
+      ]
+    }
+  },
+  "fresh_processes": [
+    {
+      "wall_ns": 689502900,
+      "stdout": "{\"command\":\"bench kdf\",\"password\":\"pakt-bench-kdf\",\"salt\":\"00..1f\",\"runs\":1,\"tiers\":[{\"tier\":\"desktop\",\"m_kib\":262144,\"t\":4,\"p\":2,\"samples_ms\":[651.053],\"median_ms\":651.053,\"target_ms\":[500,1000],\"within_target\":true}]}\n",
+      "stderr": "",
+      "json": {
+        "command": "bench kdf",
+        "password": "pakt-bench-kdf",
+        "salt": "00..1f",
+        "runs": 1,
+        "tiers": [
+          {
+            "tier": "desktop",
+            "m_kib": 262144,
+            "t": 4,
+            "p": 2,
+            "samples_ms": [
+              651.053
+            ],
+            "median_ms": 651.053,
+            "target_ms": [
+              500,
+              1000
+            ],
+            "within_target": true
+          }
+        ]
+      }
+    },
+    {
+      "wall_ns": 712916600,
+      "stdout": "{\"command\":\"bench kdf\",\"password\":\"pakt-bench-kdf\",\"salt\":\"00..1f\",\"runs\":1,\"tiers\":[{\"tier\":\"desktop\",\"m_kib\":262144,\"t\":4,\"p\":2,\"samples_ms\":[671.902],\"median_ms\":671.902,\"target_ms\":[500,1000],\"within_target\":true}]}\n",
+      "stderr": "",
+      "json": {
+        "command": "bench kdf",
+        "password": "pakt-bench-kdf",
+        "salt": "00..1f",
+        "runs": 1,
+        "tiers": [
+          {
+            "tier": "desktop",
+            "m_kib": 262144,
+            "t": 4,
+            "p": 2,
+            "samples_ms": [
+              671.902
+            ],
+            "median_ms": 671.902,
+            "target_ms": [
+              500,
+              1000
+            ],
+            "within_target": true
+          }
+        ]
+      }
+    },
+    {
+      "wall_ns": 689019900,
+      "stdout": "{\"command\":\"bench kdf\",\"password\":\"pakt-bench-kdf\",\"salt\":\"00..1f\",\"runs\":1,\"tiers\":[{\"tier\":\"desktop\",\"m_kib\":262144,\"t\":4,\"p\":2,\"samples_ms\":[651.547],\"median_ms\":651.547,\"target_ms\":[500,1000],\"within_target\":true}]}\n",
+      "stderr": "",
+      "json": {
+        "command": "bench kdf",
+        "password": "pakt-bench-kdf",
+        "salt": "00..1f",
+        "runs": 1,
+        "tiers": [
+          {
+            "tier": "desktop",
+            "m_kib": 262144,
+            "t": 4,
+            "p": 2,
+            "samples_ms": [
+              651.547
+            ],
+            "median_ms": 651.547,
+            "target_ms": [
+              500,
+              1000
+            ],
+            "within_target": true
+          }
+        ]
+      }
+    },
+    {
+      "wall_ns": 689343900,
+      "stdout": "{\"command\":\"bench kdf\",\"password\":\"pakt-bench-kdf\",\"salt\":\"00..1f\",\"runs\":1,\"tiers\":[{\"tier\":\"desktop\",\"m_kib\":262144,\"t\":4,\"p\":2,\"samples_ms\":[650.616],\"median_ms\":650.616,\"target_ms\":[500,1000],\"within_target\":true}]}\n",
+      "stderr": "",
+      "json": {
+        "command": "bench kdf",
+        "password": "pakt-bench-kdf",
+        "salt": "00..1f",
+        "runs": 1,
+        "tiers": [
+          {
+            "tier": "desktop",
+            "m_kib": 262144,
+            "t": 4,
+            "p": 2,
+            "samples_ms": [
+              650.616
+            ],
+            "median_ms": 650.616,
+            "target_ms": [
+              500,
+              1000
+            ],
+            "within_target": true
+          }
+        ]
+      }
+    },
+    {
+      "wall_ns": 699857300,
+      "stdout": "{\"command\":\"bench kdf\",\"password\":\"pakt-bench-kdf\",\"salt\":\"00..1f\",\"runs\":1,\"tiers\":[{\"tier\":\"desktop\",\"m_kib\":262144,\"t\":4,\"p\":2,\"samples_ms\":[662.475],\"median_ms\":662.475,\"target_ms\":[500,1000],\"within_target\":true}]}\n",
+      "stderr": "",
+      "json": {
+        "command": "bench kdf",
+        "password": "pakt-bench-kdf",
+        "salt": "00..1f",
+        "runs": 1,
+        "tiers": [
+          {
+            "tier": "desktop",
+            "m_kib": 262144,
+            "t": 4,
+            "p": 2,
+            "samples_ms": [
+              662.475
+            ],
+            "median_ms": 662.475,
+            "target_ms": [
+              500,
+              1000
+            ],
+            "within_target": true
+          }
+        ]
+      }
+    }
+  ],
+  "elapsed_ms_same_process": {
+    "samples": [
+      680.092,
+      655.45,
+      653.519,
+      649.785,
+      648.682
+    ],
+    "median": 653.519,
+    "min": 648.682,
+    "max": 680.092
+  },
+  "elapsed_ms_fresh_process": {
+    "samples": [
+      651.053,
+      671.902,
+      651.547,
+      650.616,
+      662.475
+    ],
+    "median": 651.547,
+    "min": 650.616,
+    "max": 671.902
+  },
+  "target_ms": [
+    500,
+    1000
+  ],
+  "same_process_within_target": true,
+  "fresh_process_within_target": true
+}
