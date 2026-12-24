@@ -248,7 +248,7 @@ pub use stream::{
 
 - **进度**：新增 `ProgressObserver`（`ProgressEvent`：阶段、砖/stripe 计数与字节快照），以 `*_with_control` 新方法加入，不破坏既有签名。
 - **取消**：协作式 `CancelToken`，只在砖 / 条带 / 64 KiB chunk 边界检查；取消 = 停止派发并返回 `EngineError::Cancelled`，整档 pack/sign/repair/rekey 清理临时文件、不发布；目录提取保留已 rename 成员并返回已提交清单/报告。
-- 交付：控制类型与受控入口见开发指南 §6.10；未做异步/墙钟超时，CLI 尚未接进度条/取消。
+- 交付：控制类型与受控入口见开发指南 §6.10；未做异步/墙钟超时。`pakt` CLI 已接 `--progress`/`--no-progress` 进度条与 Ctrl+C（Windows 另支持 Ctrl+Break）取消，取消退出码 130；smoke 未接信号、取消仍为退出码 2。
 
 ## 6. 分阶段改造路线
 
@@ -288,6 +288,7 @@ pub use stream::{
 - 在 `verify` / `stream_file` / `extract` / `pack` / `sign` / `repair` / `rekey` 的砖 / 条带 / 64 KiB 边界打点，新增 `*_with_control` 入口，不破坏既有签名。
 - 写清取消语义（哪些输出已提交、临时文件如何清理、不能续跑）；`PushArchiveWriter` 以调用方驱动、停止 push 即取消，不内建控制对象。
 - 交付事实：`ProgressPhase`/`ProgressEvent`/`ProgressObserver`/`CancelToken`/`OperationControl`、`EngineError::Cancelled`、`verify_archive_source_with_control`、`stream_file_with_control`、`extract_archive_with_control`、`pack_paths_with_control`、`sign_archive_with_control`、`rekey_archive_with_control`/`write_rekey_archive_with_control`、`repair_*_with_control`、`PackEntry`/`PushArchiveWriter`；集成测试 `s4_public_api.rs` 6 项、`--s4-ops` smoke 与 CI 断言。
+- CLI 后续接入（2026-12-24 已完成本地验收）：7 个命令 `--progress`/`--no-progress`、默认 TTY stderr 进度条、`cli::run_with_cancel`、SIGINT/Windows SIGBREAK 信号适配（首次协作取消、第二次 `_exit(130)`），`pakt` CLI `Cancelled` 退出码调整为 **130**；详见 [`CLI进度条与取消接入实施与证据记录-v1.md`](CLI进度条与取消接入实施与证据记录-v1.md)。
 
 ## 7. 外部可消费形态与版本（D-1，请在 S1 开工前拍板）
 

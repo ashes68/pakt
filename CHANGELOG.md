@@ -2,6 +2,17 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 未发布 — CLI 进度条与 Ctrl+C 取消接入（2026-12-24，本地完成；未推送）
+
+- `pakt` CLI 在 `pack`、`extract`、`verify`、`list`、`sign`、`rekey`、`repair` 上接入 S4 `*_with_control`：支持 `--progress` / `--no-progress`（重复或冲突报 `E_ARG` 退出 2），默认仅当 stderr 为 TTY 时自动绘制纯 ASCII 进度条（`\r` 原地刷新，100 ms 节流；管道下 `--progress` 以换行分隔快照、500 ms 节流）；进度只写 stderr，stdout 文案不变。`verify`/`list` 按砖数显示百分比（避免逻辑字节大于压缩归档字节），`list` 进度标签显示 `verify`（因其先做全档验证）。`inspect`/`keygen`/`sign-keygen`/`bench` 不接进度参数。
+- 新增 `pakt_cli::cli::run_with_cancel(args, &CancelToken)` 与各命令 `run_with_cancel`；既有 `cli::run` / `cmd::*::run` 签名不变并委托新 `CancelToken`。
+- 信号与取消：Unix 监听 `SIGINT`，Windows 同时监听 `SIGINT` 与 `SIGBREAK`（Ctrl+Break）。首次信号仅置位 `CancelToken` 由引擎在粗边界协作取消，输出 `pakt: cancelled`、退出 **130**（128+SIGINT 惯例；`pakt` CLI 的 `EngineError::Cancelled` 映射由上一轮暂定的 2 改为 130，22 个冻结错误码不变，`pakt-engine-smoke` 仍为 2）。第二次信号直接 `_exit(130)` 强制退出（绕过 Drop，可能遗留 `.pakt-tmp-*` 孤儿临时文件）。
+- 取消清理语义沿用 engine：pack/sign/rekey 清理未发布临时文件且不创建目标，repair 在临时副本操作、取消不动原档，extract 保留已 rename 成员；Ctrl+C 不受 `--no-progress` 影响始终生效。零新增第三方依赖（`ctrlc` 镜像源 504 后改用 C 运行时 `signal`/`_exit`，unsafe 代码仅在 bin 目标专属 `src/signal_handler.rs`），`pakt-engine` 与 `pakt-cli` 库 `#![forbid(unsafe_code)]`、`Cargo.toml`/`Cargo.lock` 均未改。
+- 测试与门禁：新增 `progress.rs` 5 单测、`error.rs` 1 单测、`signal_handler.rs` 2 单测与 `crates/pakt-cli/tests/progress_cancel.rs` 5 项集成测试（含 Unix `kill -INT` 与 Windows `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)` 真实子进程取消与临时文件清理断言）。Windows **378 passed, 0 failed**、WSL **384 passed, 0 failed**；双端 fmt/clippy/release、Rust 与独立 Python v0–v9、release smoke、Windows `actionlint`（WSL 未装）、`cargo tree`、源约束扫描、`git diff --check` 通过；WSL `pty` 实测 TTY 默认 `
+` 进度条渲染。
+- 性能：CLI 非 TTY 默认路径交错 10 次中位 A/B（基线 `0ac41e9`，独立 target 目录并校验二进制身份）Windows pack/verify/extract 为 +0.38% / −0.71% / −1.43%，WSL 为 −0.55% / −0.64% / −2.01%，均无回退越线；`pakt-engine` 源码零改动。
+- 文档与边界：开发指南升至 v1.5，新增 [`docs/CLI进度条与取消接入实施与证据记录-v1.md`](docs/CLI进度条与取消接入实施与证据记录-v1.md) 并同步 README/参考方案/进度/backlog/计划。代码提交 `1654c60`。**未推送、无远端 CI**；第二次信号真实双信号进程测试与 Windows `CTRL_C_EVENT` 独立端到端测试未做（Windows 用同一 handler 的 `CTRL_BREAK_EVENT` 验证）；未重跑 deny/audit 与百万轮 fuzz；D-1 待拍板。
+
 ## 未发布 — pakt-engine S4 进度/取消与公开 push 流写入器（2026-12-24，本地完成；未推送）
 
 - 新增公开 **push 式流写入器**：`PackEntry`（`path`/`kind`/`size`/`mode`/`mtime_ns`，`file`/`directory`/`with_mode`）与 `PushArchiveWriter<W: Write>`（`new`/`begin_file`/`push_chunk`/`end_file`/`push_file`/`input_bytes`/`emitted_brick_count`/`finish -> (W, PackSummary)`）。调用方预先声明按路径字节排序的清单，从任意 `Read` 或分块喂数据；拒绝空 entries、`Secret::Identity`、`dict_auto`（`E_ARG`），其余 `PackOptions` 能力（codec/compete/filters/FEC/内容哈希/名称策略/签名）沿用内部流式写入；sink 清理/原子发布由调用方负责，取消=停止 push 并丢弃 writer。
