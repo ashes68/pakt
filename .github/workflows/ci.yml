@@ -138,6 +138,10 @@ jobs:
           grep -q '^verify: ok ' ci-smoke/engine-keys-smoke.txt
           grep -q '^sign: ok ' ci-smoke/engine-keys-smoke.txt
           grep -q '^key-verify: ok ' ci-smoke/engine-keys-smoke.txt
+          "$SMOKE" --s4-ops ci-smoke/engine-input ci-smoke/engine-s4 --plaintext > ci-smoke/engine-s4-smoke.txt
+          grep -q '^push: ok ' ci-smoke/engine-s4-smoke.txt
+          grep -q '^progress: ok ' ci-smoke/engine-s4-smoke.txt
+          grep -q '^cancel: ok$' ci-smoke/engine-s4-smoke.txt
           if cargo tree -p pakt-engine --edges normal --locked | grep -q 'pakt-cli'; then
             echo "pakt-engine must not depend on pakt-cli"
             exit 1

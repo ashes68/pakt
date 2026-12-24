@@ -109,11 +109,24 @@
 //!   with POSIX `0600` (no Windows ACL claim), synced, and removed if writing
 //!   the optional sidecar fails. [`read_identity_key`] and
 //!   [`read_signing_key`] reject symlinks and non-regular files before reading.
+//! * [`PushArchiveWriter`] / [`PackEntry`] stream a declared manifest from any
+//!   caller-supplied `Read` or chunk source without input paths; `dict_auto`
+//!   is rejected (`E_ARG`) because dictionary training needs a second pass.
+//!   Cancellation is caller-driven (stop pushing and discard the writer/sink).
+//! * S4 control APIs ([`OperationControl`], [`CancelToken`],
+//!   [`ProgressObserver`]) are opt-in `*_with_control` entry points; existing
+//!   signatures and archive bytes are unchanged. Cancellation is checked only
+//!   at brick/stripe/entry/64 KiB boundaries, returns [`EngineError::Cancelled`],
+//!   removes uncommitted temporary files, and never publishes a partial
+//!   archive. Directory extraction keeps members already renamed into place
+//!   and returns them in [`ExtractFailure::report`]; `ArchiveReader::
+//!   stream_file_with_control` may leave bytes already written to `out`.
 
 #![forbid(unsafe_code)]
 
 pub mod archive;
 pub mod codec;
+pub mod control;
 pub mod error;
 pub mod extract;
 pub mod fec_writer;
@@ -124,6 +137,7 @@ pub mod layout;
 pub mod pack;
 pub mod paktlz;
 pub mod pipeline;
+pub mod push;
 pub mod rekey;
 pub mod repair;
 pub mod sign;
@@ -139,28 +153,37 @@ pub mod testutil;
 
 pub use archive::{InspectInfo, Secret};
 pub use codec::M1Codec as Codec;
+pub use control::{CancelToken, OperationControl, ProgressEvent, ProgressObserver, ProgressPhase};
 pub use error::EngineError;
 pub use extract::{
-    extract_archive, ExtractFailure, ExtractOptions, ExtractReport, ExtractWarning,
-    ExtractWarningKind, ExtractedEntry, ExtractedKind,
+    extract_archive, extract_archive_with_control, ExtractFailure, ExtractOptions, ExtractReport,
+    ExtractWarning, ExtractWarningKind, ExtractedEntry, ExtractedKind,
 };
 pub use fec_writer::{FecParams, FEC_DEFAULT_K, FEC_DEFAULT_R};
 pub use keys::{
     keygen_identity, keygen_signing_key, read_identity_key, read_signing_key, IdentityKeySummary,
     SigningKeySummary,
 };
-pub use pack::{pack_paths, PackOptions, PackSummary};
+pub use pack::{pack_paths, pack_paths_with_control, PackOptions, PackSummary};
 pub use pakt_crypto::identity::Identity;
 pub use pakt_crypto::signature::SigningKeyPair;
 pub use pakt_spec::error::{ErrorCode, PaktError};
 pub use pakt_spec::frame::FilterSpec;
 pub use pakt_spec::name_policy::{NAME_POLICY_LOOSE, NAME_POLICY_PORTABLE};
 pub use pipeline::{ReadOptions, DEFAULT_READ_THREADS, DESKTOP_READ_WINDOW_BUDGET_KIB};
-pub use rekey::{rekey_archive, write_rekey_archive, RekeyOptions, RekeySummary, ShredOldSlots};
-pub use repair::{repair_keyed, repair_no_key, RepairMode, RepairOutcome};
-pub use sign::{sign_archive, SignOptions, SignSummary};
+pub use push::{PackEntry, PushArchiveWriter};
+pub use rekey::{
+    rekey_archive, rekey_archive_with_control, write_rekey_archive,
+    write_rekey_archive_with_control, RekeyOptions, RekeySummary, ShredOldSlots,
+};
+pub use repair::{
+    repair_keyed, repair_keyed_with_control, repair_no_key, repair_no_key_with_control, RepairMode,
+    RepairOutcome,
+};
+pub use sign::{sign_archive, sign_archive_with_control, SignOptions, SignSummary};
 pub use source::{BrickSource, FileSource, MemorySource};
 pub use stream::{
-    inspect_archive_source, verify_archive_source_full, verify_archive_source_with_options,
-    ArchiveReader, ManifestFileMeta, StreamError, VerifiedSummary, VerifiedSummaryEntry,
+    inspect_archive_source, verify_archive_source_full, verify_archive_source_with_control,
+    verify_archive_source_with_options, ArchiveReader, ManifestFileMeta, StreamError,
+    VerifiedSummary, VerifiedSummaryEntry,
 };

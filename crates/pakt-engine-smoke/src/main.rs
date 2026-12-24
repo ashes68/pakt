@@ -8,28 +8,31 @@
 //!     [--expect-member ARCHIVE_PATH --expect FILE]
 //! pakt-engine-smoke --s3-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)
 //! pakt-engine-smoke --key-ops INPUT_DIR WORK_DIR
+//! pakt-engine-smoke --s4-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)
 //! ```
 //!
 //! Deliberately depends only on `pakt-engine` (and `std`): it is the proof
 //! that the public surface is sufficient to inspect, fully verify, open,
-//! list, stream, pack, sign, rekey, verify, extract and manage key files
-//! without `pakt-cli`.
+//! list, stream, pack, sign, rekey, verify, extract, push-stream, observe
+//! progress/cancel and manage key files without `pakt-cli`.
 //! Exit status: `0` on success, the `ErrorCode` numeric value for protocol
 //! failures (`2` for argument errors, `1` for local I/O or usage problems).
 
 use pakt_engine::{
     extract_archive, inspect_archive_source, keygen_identity, keygen_signing_key, pack_paths,
     read_identity_key, read_signing_key, rekey_archive, sign_archive,
-    verify_archive_source_with_options, ArchiveReader, EngineError, ExtractOptions, FileSource,
-    PackOptions, PaktError, ReadOptions, RekeyOptions, Secret, ShredOldSlots, SignOptions,
-    SigningKeyPair, StreamError,
+    verify_archive_source_with_control, verify_archive_source_with_options, ArchiveReader,
+    CancelToken, EngineError, ExtractOptions, FileSource, OperationControl, PackEntry, PackOptions,
+    PaktError, ProgressPhase, PushArchiveWriter, ReadOptions, RekeyOptions, Secret, ShredOldSlots,
+    SignOptions, SigningKeyPair, StreamError,
 };
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-const USAGE: &str = "usage: pakt-engine-smoke ARCHIVE (--plaintext | --password PW) [--member PATH] [--out FILE] [--expect FILE]\n       pakt-engine-smoke --roundtrip INPUT_DIR OUT_ARCHIVE OUT_DIR (--plaintext | --password PW) [--expect-member PATH --expect FILE]\n       pakt-engine-smoke --s3-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)\n       pakt-engine-smoke --key-ops INPUT_DIR WORK_DIR";
+const USAGE: &str = "usage: pakt-engine-smoke ARCHIVE (--plaintext | --password PW) [--member PATH] [--out FILE] [--expect FILE]\n       pakt-engine-smoke --roundtrip INPUT_DIR OUT_ARCHIVE OUT_DIR (--plaintext | --password PW) [--expect-member PATH --expect FILE]\n       pakt-engine-smoke --s3-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)\n       pakt-engine-smoke --key-ops INPUT_DIR WORK_DIR\n       pakt-engine-smoke --s4-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)";
 
 enum SmokeError {
     Pakt(PaktError),
@@ -92,6 +95,10 @@ fn main() -> ExitCode {
         Err(SmokeError::Engine(EngineError::Io { context, source })) => {
             eprintln!("error: {context}: {source}");
             ExitCode::from(1)
+        }
+        Err(SmokeError::Engine(EngineError::Cancelled)) => {
+            eprintln!("error: cancelled: operation cancelled");
+            ExitCode::from(2)
         }
         Err(SmokeError::Local(message)) => {
             eprintln!("error: {message}");
@@ -445,6 +452,175 @@ fn run_key_ops(args: &[String]) -> Result<(), SmokeError> {
     Ok(())
 }
 
+fn collect_smoke_files(
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), SmokeError> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|err| SmokeError::Local(format!("read_dir {}: {err}", dir.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| SmokeError::Local(format!("read_dir entry: {err}")))?;
+        let path = entry.path();
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| SmokeError::Local("non-UTF-8 input filename".into()))?;
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let meta = std::fs::metadata(&path)
+            .map_err(|err| SmokeError::Local(format!("metadata {}: {err}", path.display())))?;
+        if meta.is_dir() {
+            collect_smoke_files(&path, &rel, out)?;
+        } else if meta.is_file() {
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+fn run_s4_ops(args: &[String]) -> Result<(), SmokeError> {
+    let mut plaintext = false;
+    let mut password: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            "--plaintext" => plaintext = true,
+            "--password" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| SmokeError::Local("--password needs a value".into()))?;
+                password = Some(value.clone());
+            }
+            other if other.starts_with('-') => {
+                return Err(SmokeError::Local(format!(
+                    "unknown option {other}: {USAGE}"
+                )));
+            }
+            other => positionals.push(other.to_string()),
+        }
+        i += 1;
+    }
+    if positionals.len() != 2 {
+        return Err(SmokeError::Local(format!(
+            "--s4-ops expects INPUT_DIR WORK_DIR: {USAGE}"
+        )));
+    }
+    let secret = parse_secret(plaintext, password.as_deref())?;
+    let input_dir = PathBuf::from(&positionals[0]);
+    let work_dir = PathBuf::from(&positionals[1]);
+    std::fs::create_dir_all(&work_dir)
+        .map_err(|err| SmokeError::Local(format!("create {}: {err}", work_dir.display())))?;
+
+    let mut files = Vec::new();
+    collect_smoke_files(&input_dir, "", &mut files)?;
+    if files.is_empty() {
+        return Err(SmokeError::Local(
+            "--s4-ops needs at least one input file".into(),
+        ));
+    }
+    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut entries = Vec::with_capacity(files.len());
+    for (rel, path) in &files {
+        let size = std::fs::metadata(path)
+            .map_err(|err| SmokeError::Local(format!("metadata {}: {err}", path.display())))?
+            .len();
+        entries.push(PackEntry::file(rel.clone(), size, 0));
+    }
+
+    let archive = work_dir.join("push.pakt");
+    let sink = File::create(&archive)
+        .map_err(|err| SmokeError::Local(format!("create {}: {err}", archive.display())))?;
+    let mut writer = PushArchiveWriter::new(sink, &entries, secret, &PackOptions::default())?;
+    for (idx, (_, path)) in files.iter().enumerate() {
+        let mut input = File::open(path)
+            .map_err(|err| SmokeError::Local(format!("open {}: {err}", path.display())))?;
+        writer.push_file(idx, &mut input)?;
+    }
+    let (mut sink, summary) = writer.finish()?;
+    sink.flush()
+        .map_err(|err| SmokeError::Local(format!("flush {}: {err}", archive.display())))?;
+    drop(sink);
+    println!(
+        "push: ok entries={} archive_len={}",
+        summary.entry_count, summary.archive_len
+    );
+
+    let source = FileSource::open(&archive)?;
+    let len = source.len();
+    let events = AtomicUsize::new(0);
+    let out_of_order = AtomicUsize::new(0);
+    let observer = |event: pakt_engine::ProgressEvent| {
+        events.fetch_add(1, Ordering::Relaxed);
+        if event.phase != ProgressPhase::Verify
+            || event.completed_bricks == 0
+            || event.completed_bricks > summary.total_bricks
+            || event.total_bricks != Some(summary.total_bricks)
+        {
+            out_of_order.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    let control = OperationControl {
+        progress: Some(&observer),
+        cancel: None,
+    };
+    let verified = verify_archive_source_with_control(
+        &source,
+        len,
+        secret,
+        Some(summary.merkle_root),
+        ReadOptions::sequential(),
+        control,
+    )?;
+    if events.load(Ordering::Relaxed) == 0 || out_of_order.load(Ordering::Relaxed) != 0 {
+        return Err(SmokeError::Local(
+            "progress observation missing or inconsistent".into(),
+        ));
+    }
+    println!(
+        "progress: ok events={} entries={}",
+        events.load(Ordering::Relaxed),
+        verified.entries.len()
+    );
+
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let cancelled = verify_archive_source_with_control(
+        &source,
+        len,
+        secret,
+        Some(summary.merkle_root),
+        ReadOptions::sequential(),
+        OperationControl {
+            progress: None,
+            cancel: Some(&cancel),
+        },
+    );
+    match cancelled {
+        Err(EngineError::Cancelled) => println!("cancel: ok"),
+        Err(other) => {
+            return Err(SmokeError::Local(format!(
+                "pre-cancelled verify returned wrong error: {other}"
+            )));
+        }
+        Ok(_) => {
+            return Err(SmokeError::Local(
+                "pre-cancelled verify unexpectedly succeeded".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), SmokeError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--roundtrip") {
@@ -455,6 +631,9 @@ fn run() -> Result<(), SmokeError> {
     }
     if args.first().map(String::as_str) == Some("--key-ops") {
         return run_key_ops(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("--s4-ops") {
+        return run_s4_ops(&args[1..]);
     }
     let mut archive: Option<String> = None;
     let mut plaintext = false;

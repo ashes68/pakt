@@ -150,6 +150,35 @@ pub fn pack_paths(
     secret: Secret<'_>,
     options: &PackOptions,
 ) -> Result<PackSummary, EngineError> {
+    pack_paths_with_control(
+        out_path,
+        inputs,
+        secret,
+        options,
+        crate::control::OperationControl::default(),
+    )
+}
+
+/// Path-based packing with optional progress observation and cooperative
+/// cancellation (S4).
+///
+/// Progress uses `phase = Pack` at each streamed read chunk;
+/// `processed_bytes` is the number of input bytes fed, `total_bytes` is the
+/// sum of declared file sizes and `completed_bricks` is the emitted data-brick
+/// count so far (`total_bricks` is `None` until completion). Cancellation is
+/// checked before collecting, during dictionary training and at each stream
+/// chunk; a cancelled run removes the temporary output and never creates or
+/// replaces `out_path`.
+pub fn pack_paths_with_control(
+    out_path: &Path,
+    inputs: &[impl AsRef<Path>],
+    secret: Secret<'_>,
+    options: &PackOptions,
+    control: crate::control::OperationControl<'_>,
+) -> Result<PackSummary, EngineError> {
+    use crate::control::ProgressPhase;
+
+    control.check()?;
     if inputs.is_empty() {
         return Err(EngineError::arg("at least one input path is required"));
     }
@@ -163,6 +192,7 @@ pub fn pack_paths(
     }
     let mut owned: Vec<OwnedEntry> = Vec::new();
     for input in inputs {
+        control.check()?;
         collect_input(input.as_ref(), &mut owned, options.name_policy)?;
     }
     owned.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
@@ -176,6 +206,10 @@ pub fn pack_paths(
             mtime_ns: entry.mtime_ns,
         })
         .collect();
+    let total_input_bytes: u64 = owned
+        .iter()
+        .filter(|entry| entry.kind == 1)
+        .fold(0u64, |acc, entry| acc.saturating_add(entry.size));
     let codec = options.codec;
     let (mut plan, dict_auto_fallback) =
         match decide_dict_auto(&entries, options.dict_auto, true, options.isolate, codec) {
@@ -185,6 +219,7 @@ pub fn pack_paths(
                 let mut corpus = Vec::new();
                 let mut remaining = DICT_TRAIN_CORPUS_CAP;
                 for &idx in &members {
+                    control.check()?;
                     if remaining == 0 {
                         break;
                     }
@@ -258,7 +293,9 @@ pub fn pack_paths(
             plan,
         )?;
         let mut buf = vec![0u8; STREAM_READ_BUF];
+        let mut fed = 0u64;
         for idx in feed_order {
+            control.check()?;
             let entry = &owned[idx];
             let source_path = entry
                 .source_path
@@ -268,6 +305,7 @@ pub fn pack_paths(
                 .map_err(|err| EngineError::io("open input file", err))?;
             streaming.begin_file(idx)?;
             loop {
+                control.check()?;
                 let n = input
                     .read(&mut buf)
                     .map_err(|err| EngineError::io("read input file", err))?;
@@ -275,9 +313,18 @@ pub fn pack_paths(
                     break;
                 }
                 streaming.push_file_chunk(&buf[..n])?;
+                fed = fed.saturating_add(n as u64);
+                control.emit(
+                    ProgressPhase::Pack,
+                    streaming.emitted_brick_count(),
+                    None,
+                    fed,
+                    Some(total_input_bytes),
+                );
             }
             streaming.end_file()?;
         }
+        control.check()?;
         let (_file, stream_summary) = streaming.finish()?;
         Ok(PackSummary {
             archive_len: stream_summary.archive_len,

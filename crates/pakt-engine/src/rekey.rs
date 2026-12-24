@@ -9,12 +9,13 @@
 //! writer and leaves temporary-file/atomic publication to the caller.
 
 use crate::archive::{secret_material, unlock_slots, Secret, DEFAULT_ARGON2};
+use crate::control::{OperationControl, ProgressPhase};
 use crate::error::EngineError;
 use crate::host;
 use crate::pipeline::ReadOptions;
 use crate::signature::seal_superblock;
 use crate::source::{BrickSource, FileSource};
-use crate::stream::{verify_archive_source_with_options_unlocked, StreamError};
+use crate::stream::{verify_archive_source_with_options_unlocked_control, StreamError};
 use pakt_crypto::hash::blake3_hash;
 use pakt_crypto::keyslot::RECIPIENT_SLOT_LABEL;
 use pakt_crypto::signature::SigningKeyPair;
@@ -90,6 +91,28 @@ pub fn rekey_archive(
     old_secret: Secret<'_>,
     options: RekeyOptions<'_>,
 ) -> Result<RekeySummary, EngineError> {
+    rekey_archive_with_control(
+        archive,
+        out,
+        old_secret,
+        options,
+        OperationControl::default(),
+    )
+}
+
+/// Rekey with optional progress and cooperative cancellation.
+///
+/// Progress reports verification as `Verify` events and the 64 KiB copy as
+/// `Rekey` events. Cancellation removes the unpublished temporary file and
+/// leaves `archive` and any pre-existing `out` untouched.
+pub fn rekey_archive_with_control(
+    archive: &Path,
+    out: &Path,
+    old_secret: Secret<'_>,
+    options: RekeyOptions<'_>,
+    control: OperationControl<'_>,
+) -> Result<RekeySummary, EngineError> {
+    control.check()?;
     if archive == out {
         return Err(EngineError::arg("output must differ from input archive"));
     }
@@ -105,10 +128,12 @@ pub fn rekey_archive(
     }
     let source = FileSource::open(archive)
         .map_err(|err| EngineError::io("open archive", std::io::Error::other(err.to_string())))?;
-    let prepared =
-        prepare_rekey(&source, source.len(), old_secret, options).map_err(EngineError::from)?;
+    let prepared = prepare_rekey(&source, source.len(), old_secret, options, control)
+        .map_err(crate::control::engine_from_stream)?;
     host::write_new_no_replace_stream(out, |file| {
-        prepared.write_to(file).map_err(EngineError::from)
+        prepared
+            .write_to(file, control)
+            .map_err(crate::control::engine_from_stream)
     })
 }
 
@@ -125,9 +150,32 @@ pub fn write_rekey_archive<S: BrickSource + ?Sized, W: Write>(
     options: RekeyOptions<'_>,
     writer: &mut W,
 ) -> Result<RekeySummary, EngineError> {
-    let prepared =
-        prepare_rekey(source, file_len, old_secret, options).map_err(EngineError::from)?;
-    prepared.write_to(writer).map_err(EngineError::from)
+    write_rekey_archive_with_control(
+        source,
+        file_len,
+        old_secret,
+        options,
+        writer,
+        OperationControl::default(),
+    )
+}
+
+/// Writer-based rekey with optional progress and cooperative cancellation.
+/// The caller owns any temporary destination and must discard it on error.
+pub fn write_rekey_archive_with_control<S: BrickSource + ?Sized, W: Write>(
+    source: &S,
+    file_len: u64,
+    old_secret: Secret<'_>,
+    options: RekeyOptions<'_>,
+    writer: &mut W,
+    control: OperationControl<'_>,
+) -> Result<RekeySummary, EngineError> {
+    control.check()?;
+    let prepared = prepare_rekey(source, file_len, old_secret, options, control)
+        .map_err(crate::control::engine_from_stream)?;
+    prepared
+        .write_to(writer, control)
+        .map_err(crate::control::engine_from_stream)
 }
 
 pub(crate) struct PreparedRekey<'a, S: ?Sized> {
@@ -146,13 +194,16 @@ pub(crate) fn prepare_rekey<'a, S: BrickSource + ?Sized>(
     file_len: u64,
     old_secret: Secret<'_>,
     options: RekeyOptions<'_>,
+    control: OperationControl<'_>,
 ) -> Result<PreparedRekey<'a, S>, StreamError> {
-    let (summary, dek) = verify_archive_source_with_options_unlocked(
+    control.check_pakt()?;
+    let (summary, dek) = verify_archive_source_with_options_unlocked_control(
         source,
         file_len,
         old_secret,
         None,
         ReadOptions::sequential(),
+        control,
     )?;
     let old = summary.superblock;
     let signed = options.signing_key.is_some();
@@ -169,7 +220,10 @@ pub(crate) fn prepare_rekey<'a, S: BrickSource + ?Sized>(
         return Err(arg_err("changing plaintext protection mode requires repacking").into());
     }
     let shredded_slots = if matches!(options.shred_old_slots, ShredOldSlots::Shred) {
-        history::enumerate(source, file_len, old, &dek)?
+        control.check_pakt()?;
+        let ranges = history::enumerate(source, file_len, old, &dek)?;
+        control.check_pakt()?;
+        ranges
     } else {
         Vec::new()
     };
@@ -227,22 +281,35 @@ pub(crate) fn prepare_rekey<'a, S: BrickSource + ?Sized>(
 }
 
 impl<S: BrickSource + ?Sized> PreparedRekey<'_, S> {
-    pub(crate) fn write_to<W: Write>(self, writer: &mut W) -> Result<RekeySummary, StreamError> {
+    pub(crate) fn write_to<W: Write>(
+        self,
+        writer: &mut W,
+        control: OperationControl<'_>,
+    ) -> Result<RekeySummary, StreamError> {
         let mut buffer = [0u8; COPY_CHUNK_LEN];
         let mut cursor = 0;
+        let final_len = self.summary.archive_len;
+        let mut progress = CopyProgress {
+            control,
+            copied: 0,
+            total_len: final_len,
+        };
         for range in self.shredded_slots {
+            control.check_pakt()?;
             copy_region(
                 self.source,
                 writer,
                 cursor,
                 range.start - cursor,
                 &mut buffer,
+                &mut progress,
             )?;
             // The planner checked the length against the 64 KiB slot cap.
             // Never copy these historical slot bytes into the temporary file.
             let zeroes = &mut buffer[..(range.end - range.start) as usize];
             zeroes.fill(0);
             writer.write_all(zeroes)?;
+            progress.finish_chunk(range.end - range.start);
             cursor = range.end;
         }
         copy_region(
@@ -251,22 +318,28 @@ impl<S: BrickSource + ?Sized> PreparedRekey<'_, S> {
             cursor,
             self.file_len - cursor,
             &mut buffer,
+            &mut progress,
         )?;
         // Validated layout places the old directory and optional FEC table
         // immediately before the old slot region.
+        control.check_pakt()?;
         copy_region(
             self.source,
             writer,
             self.old.brick_dir_offset,
             self.old.key_slots_offset - self.old.brick_dir_offset,
             &mut buffer,
+            &mut progress,
         )?;
+        control.check_pakt()?;
         writer.write_all(&self.slots)?;
         if let Some(signature) = self.signature {
             writer.write_all(&signature)?;
         }
         writer.write_all(&self.sb_bytes)?;
         writer.write_all(&self.sb_bytes)?;
+        control.emit(ProgressPhase::Rekey, 0, None, final_len, Some(final_len));
+        control.check_pakt()?;
         Ok(self.summary)
     }
 }
@@ -356,14 +429,35 @@ fn plan_generation(
     Ok((sb, archive_len))
 }
 
+struct CopyProgress<'a> {
+    control: OperationControl<'a>,
+    copied: u64,
+    total_len: u64,
+}
+
+impl CopyProgress<'_> {
+    fn finish_chunk(&mut self, len: u64) {
+        self.copied = self.copied.saturating_add(len);
+        self.control.emit(
+            ProgressPhase::Rekey,
+            0,
+            None,
+            self.copied,
+            Some(self.total_len),
+        );
+    }
+}
+
 fn copy_region<S: BrickSource + ?Sized, W: Write>(
     source: &S,
     writer: &mut W,
     mut offset: u64,
     mut remaining: u64,
     buffer: &mut [u8],
+    progress: &mut CopyProgress<'_>,
 ) -> Result<(), StreamError> {
     while remaining > 0 {
+        progress.control.check_pakt()?;
         let len = remaining.min(buffer.len() as u64) as usize;
         source.read_at(offset, &mut buffer[..len])?;
         writer.write_all(&buffer[..len])?;
@@ -371,6 +465,7 @@ fn copy_region<S: BrickSource + ?Sized, W: Write>(
             .checked_add(len as u64)
             .ok_or_else(|| format_err("rekey copy offset overflow"))?;
         remaining -= len as u64;
+        progress.finish_chunk(len as u64);
     }
     Ok(())
 }

@@ -3,7 +3,8 @@ use crate::archive::M1PackOptions;
 use crate::fec_writer::FecParams;
 use crate::source::MemorySource;
 use crate::stream::{
-    M1ArchivePlan, M1StreamEntry, M1StreamMeta, M1StreamingArchive, VerifiedSummary,
+    verify_archive_source_with_options_unlocked, M1ArchivePlan, M1StreamEntry, M1StreamMeta,
+    M1StreamingArchive, VerifiedSummary,
 };
 use pakt_crypto::identity::Identity;
 use pakt_crypto::keyslot::unwrap_recipient_slot;

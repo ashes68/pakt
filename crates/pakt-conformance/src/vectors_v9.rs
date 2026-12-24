@@ -47,6 +47,9 @@ fn engine_err(err: EngineError) -> PaktError {
         EngineError::Pakt(err) => err,
         EngineError::Arg(_) => PaktError::new(ErrorCode::Arg, "v9 fixture argument rejection"),
         EngineError::Io { .. } => PaktError::new(ErrorCode::Format, "unexpected v9 fixture I/O"),
+        EngineError::Cancelled => {
+            PaktError::new(ErrorCode::Arg, "unexpected v9 fixture cancellation")
+        }
     }
 }
 

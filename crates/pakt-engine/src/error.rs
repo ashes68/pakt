@@ -25,6 +25,9 @@ pub enum EngineError {
     },
     /// Invalid argument with a dynamic message; displayed as `E_ARG: ...`.
     Arg(String),
+    /// The operation stopped because its [`crate::CancelToken`] was cancelled
+    /// at a cooperative checkpoint. Uncommitted temporary output is removed.
+    Cancelled,
 }
 
 impl EngineError {
@@ -47,13 +50,18 @@ impl EngineError {
         match self {
             Self::Pakt(err) => Some(err.code),
             Self::Arg(_) => Some(ErrorCode::Arg),
-            Self::Io { .. } => None,
+            Self::Io { .. } | Self::Cancelled => None,
         }
     }
 
     /// True when this is a host/filesystem I/O failure.
     pub const fn is_io(&self) -> bool {
         matches!(self, Self::Io { .. })
+    }
+
+    /// True when the operation was cooperatively cancelled.
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
     }
 
     /// Convert an error produced while reading a positional source, mapping the
@@ -109,6 +117,7 @@ impl fmt::Display for EngineError {
             Self::Pakt(err) => write!(f, "{err}"),
             Self::Io { context, source } => write!(f, "{context}: {source}"),
             Self::Arg(message) => write!(f, "{}: {message}", ErrorCode::Arg.name()),
+            Self::Cancelled => f.write_str("cancelled: operation cancelled"),
         }
     }
 }
@@ -117,7 +126,7 @@ impl std::error::Error for EngineError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Pakt(_) | Self::Arg(_) => None,
+            Self::Pakt(_) | Self::Arg(_) | Self::Cancelled => None,
         }
     }
 }

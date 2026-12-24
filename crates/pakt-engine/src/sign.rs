@@ -7,11 +7,12 @@
 //! signature block and superblock pair without changing archive length.
 
 use crate::archive::Secret;
+use crate::control::{OperationControl, ProgressPhase};
 use crate::error::EngineError;
 use crate::host::write_new_atomic_stream;
 use crate::pipeline::ReadOptions;
 use crate::signature::seal_superblock;
-use crate::stream::verify_archive_source_with_options_unlocked;
+use crate::stream::verify_archive_source_with_options_unlocked_control;
 use pakt_crypto::signature::SigningKeyPair;
 use pakt_spec::consts::SUPERBLOCK_TAIL_LEN;
 use pakt_spec::error::{ErrorCode, PaktError};
@@ -72,6 +73,32 @@ pub fn sign_archive(
     signing_key: &SigningKeyPair,
     options: &SignOptions,
 ) -> Result<SignSummary, EngineError> {
+    sign_archive_with_control(
+        archive,
+        out,
+        secret,
+        signing_key,
+        options,
+        OperationControl::default(),
+    )
+}
+
+/// Signed-copy creation with optional progress and cooperative cancellation.
+///
+/// Progress reports verification as `Verify` events and the 64 KiB prefix copy
+/// as `Sign` events. Cancellation removes the temporary output and leaves the
+/// destination absent and the input untouched.
+pub fn sign_archive_with_control(
+    archive: &Path,
+    out: &Path,
+    secret: Secret<'_>,
+    signing_key: &SigningKeyPair,
+    options: &SignOptions,
+    control: OperationControl<'_>,
+) -> Result<SignSummary, EngineError> {
+    use crate::control::engine_from_pakt;
+
+    control.check()?;
     if archive == out || same_existing_file(archive, out) {
         return Err(EngineError::arg(
             "-o/--output must differ from input archive",
@@ -84,9 +111,15 @@ pub fn sign_archive(
     let source = crate::source::FileSource::open(archive)
         .map_err(|err| EngineError::io("open archive", std::io::Error::other(err.to_string())))?;
     let file_len = source.len();
-    let (summary, dek) =
-        verify_archive_source_with_options_unlocked(&source, file_len, secret, None, options.read)
-            .map_err(EngineError::from)?;
+    let (summary, dek) = verify_archive_source_with_options_unlocked_control(
+        &source,
+        file_len,
+        secret,
+        None,
+        options.read,
+        control,
+    )
+    .map_err(engine_from_pakt)?;
     drop(source);
     if file_len < SUPERBLOCK_TAIL_LEN as u64 {
         return Err(EngineError::Pakt(PaktError::new(
@@ -140,12 +173,15 @@ pub fn sign_archive(
         .validate_offsets(new_file_len, slot_len)
         .map_err(EngineError::from)?;
 
+    control.check()?;
     write_new_atomic_stream(out, None, |out_file| {
         let mut input =
             fs::File::open(archive).map_err(|e| EngineError::io("open input archive", e))?;
         let mut remaining = prefix_end;
+        let mut copied = 0u64;
         let mut buf = vec![0u8; COPY_BUF];
         while remaining > 0 {
+            control.check()?;
             let want = usize::try_from(remaining.min(COPY_BUF as u64)).map_err(|_| {
                 EngineError::Pakt(PaktError::new(
                     ErrorCode::Format,
@@ -165,7 +201,10 @@ pub fn sign_archive(
                 .write_all(&buf[..n])
                 .map_err(|e| EngineError::io("write signed output", e))?;
             remaining -= n as u64;
+            copied = copied.saturating_add(n as u64);
+            control.emit(ProgressPhase::Sign, 0, None, copied, Some(new_file_len));
         }
+        control.check()?;
         out_file
             .write_all(&sig_bytes)
             .map_err(|e| EngineError::io("write signature block", e))?;
@@ -175,6 +214,14 @@ pub fn sign_archive(
         out_file
             .write_all(&sb_bytes)
             .map_err(|e| EngineError::io("write superblock mirror", e))?;
+        control.emit(
+            ProgressPhase::Sign,
+            0,
+            None,
+            new_file_len,
+            Some(new_file_len),
+        );
+        control.check()?;
         Ok(())
     })?;
     Ok(SignSummary {

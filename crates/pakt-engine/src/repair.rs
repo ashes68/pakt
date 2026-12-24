@@ -7,6 +7,7 @@
 //! copy before atomically replacing the archive.
 
 use crate::archive::Secret;
+use crate::control::{OperationControl, ProgressPhase};
 use crate::error::EngineError;
 use crate::host::{self, TempGuard};
 use crate::layout::{validate_generation_chain, validate_static_directory};
@@ -123,12 +124,14 @@ fn create_temp_copy(
     archive: &Path,
     source: &FileSource,
     file_len: u64,
+    control: OperationControl<'_>,
 ) -> Result<TempCopy, EngineError> {
     let (file, guard) = host::create_temp_sibling(archive, true, "create temporary repair file")?;
     let mut temp = TempCopy { file, guard };
     let mut buf = alloc_bytes(FEC_REPAIR_CHUNK_LEN, "repair copy buffer allocation failed")?;
     let mut offset = 0u64;
     while offset < file_len {
+        control.check()?;
         let want = usize::try_from((file_len - offset).min(FEC_REPAIR_CHUNK_LEN as u64))
             .map_err(|_| format_err("internal error: copy length overflow"))?;
         source
@@ -138,6 +141,7 @@ fn create_temp_copy(
             .write_all(&buf[..want])
             .map_err(|e| EngineError::io("write temporary repair file", e))?;
         offset += want as u64;
+        control.emit(ProgressPhase::Repair, 0, None, offset, Some(file_len));
     }
     #[cfg(unix)]
     {
@@ -326,6 +330,7 @@ fn recover_stripe_payloads<S: BrickSource + ?Sized>(
     directory: &[DirectoryEntry],
     stripe: &FecTableEntry,
     missing_positions: &[usize],
+    control: OperationControl<'_>,
 ) -> Result<(), EngineError> {
     if missing_positions.is_empty() {
         return Ok(());
@@ -364,6 +369,7 @@ fn recover_stripe_payloads<S: BrickSource + ?Sized>(
 
     let mut offset = 0usize;
     while offset < block_len {
+        control.check()?;
         let chunk_len = (block_len - offset).min(FEC_REPAIR_CHUNK_LEN);
         for (buf, &position) in survivor_bufs.iter_mut().zip(available.iter()) {
             fill_stripe_chunk(source, directory, stripe, position, offset, chunk_len, buf)?;
@@ -606,6 +612,19 @@ fn load_no_key_structure(source: &FileSource, file_len: u64) -> Result<NoKeyStru
 /// indices. Returns a typed [`RepairOutcome`] whose mode is always
 /// [`RepairMode::NoKeyStructuralOnly`].
 pub fn repair_no_key(path: &Path, missing: &[u64]) -> Result<RepairOutcome, EngineError> {
+    repair_no_key_with_control(path, missing, OperationControl::default())
+}
+
+/// No-key repair with optional progress and cooperative cancellation.
+///
+/// Cancellation is checked during the 64 KiB temporary copy and at each FEC
+/// stripe; the temporary file is removed and the archive is untouched.
+pub fn repair_no_key_with_control(
+    path: &Path,
+    missing: &[u64],
+    control: OperationControl<'_>,
+) -> Result<RepairOutcome, EngineError> {
+    control.check()?;
     validate_archive_path(path)?;
     if missing.is_empty() {
         return Err(EngineError::arg(
@@ -632,8 +651,10 @@ pub fn repair_no_key(path: &Path, missing: &[u64]) -> Result<RepairOutcome, Engi
     validate_unlisted_headers(&source, &structure.directory, &missing_sorted)?;
 
     ensure_archive_writable(path)?;
-    let mut temp = create_temp_copy(path, &source, file_len)?;
+    let mut temp = create_temp_copy(path, &source, file_len, control)?;
+    let stripe_total = structure.fec_table.entries.len() as u64;
     for (stripe_index, stripe) in structure.fec_table.entries.iter().enumerate() {
+        control.check()?;
         let stripe_positions = &positions[stripe_index];
         if stripe_positions.is_empty() {
             continue;
@@ -651,8 +672,17 @@ pub fn repair_no_key(path: &Path, missing: &[u64]) -> Result<RepairOutcome, Engi
             &structure.directory,
             stripe,
             stripe_positions,
+            control,
         )?;
+        control.emit(
+            ProgressPhase::Repair,
+            (stripe_index as u64).saturating_add(1),
+            Some(stripe_total),
+            file_len,
+            Some(file_len),
+        );
     }
+    control.check()?;
     temp.file_mut()
         .flush()
         .map_err(|e| EngineError::io("flush temporary repair file", e))?;
@@ -750,6 +780,7 @@ fn encode_parity_chunkwise<S, F>(
     directory: &[DirectoryEntry],
     stripe: &FecTableEntry,
     scratch: &mut [u8],
+    control: OperationControl<'_>,
     mut consume: F,
 ) -> Result<(), EngineError>
 where
@@ -781,6 +812,7 @@ where
     }
     let mut offset = 0usize;
     while offset < block_len {
+        control.check()?;
         let chunk_len = (block_len - offset).min(FEC_REPAIR_CHUNK_LEN);
         for (position, buf) in data_bufs.iter_mut().enumerate() {
             fill_stripe_chunk(
@@ -817,6 +849,7 @@ fn verify_recomputed_parity_matches(
     directory: &[DirectoryEntry],
     stripe: &FecTableEntry,
     scratch: &mut [u8],
+    control: OperationControl<'_>,
 ) -> Result<(), EngineError> {
     let temp_source = FileSource::open(temp_path).map_err(EngineError::from)?;
     let k = usize::from(stripe.data_count);
@@ -825,6 +858,7 @@ fn verify_recomputed_parity_matches(
         directory,
         stripe,
         scratch,
+        control,
         |offset, chunk_len, parity_slices, scratch| {
             for (parity_pos, computed) in parity_slices.iter().enumerate() {
                 let (_, entry) = stripe_block(directory, stripe, k + parity_pos)?;
@@ -851,6 +885,7 @@ fn rewrite_recomputed_parity(
     directory: &[DirectoryEntry],
     stripe: &FecTableEntry,
     scratch: &mut [u8],
+    control: OperationControl<'_>,
 ) -> Result<Vec<bool>, EngineError> {
     let k = usize::from(stripe.data_count);
     let r = usize::from(stripe.parity_count);
@@ -860,6 +895,7 @@ fn rewrite_recomputed_parity(
         directory,
         stripe,
         scratch,
+        control,
         |offset, chunk_len, parity_slices, scratch| {
             for (parity_pos, computed) in parity_slices.iter().enumerate() {
                 let (_, entry) = stripe_block(directory, stripe, k + parity_pos)?;
@@ -887,7 +923,9 @@ fn repair_stripe_keyed(
     stripe: &FecTableEntry,
     dek: &[u8; 32],
     read_buf: &mut [u8],
+    control: OperationControl<'_>,
 ) -> Result<usize, EngineError> {
+    control.check()?;
     let k = usize::from(stripe.data_count);
     let r = usize::from(stripe.parity_count);
     let mut data_payload_ok = Vec::with_capacity(k);
@@ -947,7 +985,7 @@ fn repair_stripe_keyed(
             let missing_positions: Vec<usize> = (0..k)
                 .filter(|position| !data_payload_ok[*position])
                 .collect();
-            recover_stripe_payloads(source, temp, directory, stripe, &missing_positions)?;
+            recover_stripe_payloads(source, temp, directory, stripe, &missing_positions, control)?;
             temp.file_mut()
                 .flush()
                 .map_err(|e| EngineError::io("flush temporary repair file", e))?;
@@ -969,7 +1007,14 @@ fn repair_stripe_keyed(
                 }
             }
             drop(temp_source);
-            verify_recomputed_parity_matches(source, temp.path(), directory, stripe, read_buf)?;
+            verify_recomputed_parity_matches(
+                source,
+                temp.path(),
+                directory,
+                stripe,
+                read_buf,
+                control,
+            )?;
         }
         for (parity_pos, &header_bad) in parity_header_bad.iter().enumerate() {
             if header_bad {
@@ -999,7 +1044,7 @@ fn repair_stripe_keyed(
             repaired += 1;
         }
     }
-    let changed = rewrite_recomputed_parity(source, temp, directory, stripe, read_buf)?;
+    let changed = rewrite_recomputed_parity(source, temp, directory, stripe, read_buf, control)?;
     for parity_pos in 0..r {
         let (index, entry) = stripe_block(directory, stripe, k + parity_pos)?;
         let header = expected_header(index, entry)?;
@@ -1028,15 +1073,33 @@ fn repair_stripe_keyed(
 /// A successful repair always reports [`RepairMode::Keyed`] with
 /// `verified: true`.
 pub fn repair_keyed(path: &Path, secret: Secret<'_>) -> Result<RepairOutcome, EngineError> {
+    repair_keyed_with_control(path, secret, OperationControl::default())
+}
+
+/// Keyed repair with optional progress and cooperative cancellation.
+///
+/// Cancellation is checked during the 64 KiB copy/recovery/parity chunks and
+/// at stripe boundaries, then during the final full verification. The
+/// temporary copy is removed on cancellation or failure and the archive is
+/// untouched.
+pub fn repair_keyed_with_control(
+    path: &Path,
+    secret: Secret<'_>,
+    control: OperationControl<'_>,
+) -> Result<RepairOutcome, EngineError> {
+    control.check()?;
     validate_archive_path(path)?;
     let source = FileSource::open(path).map_err(EngineError::from)?;
     let file_len = source.len();
     let base = crate::stream::unlock_for_repair(&source, file_len, secret)?;
+    control.check()?;
     ensure_archive_writable(path)?;
-    let mut temp = create_temp_copy(path, &source, file_len)?;
+    let mut temp = create_temp_copy(path, &source, file_len, control)?;
     let mut read_buf = alloc_bytes(FEC_REPAIR_CHUNK_LEN, "repair read buffer allocation failed")?;
     let mut repaired = 0usize;
-    for stripe in &base.fec_table.entries {
+    let stripe_total = base.fec_table.entries.len() as u64;
+    for (stripe_index, stripe) in base.fec_table.entries.iter().enumerate() {
+        control.check()?;
         repaired = repaired
             .checked_add(repair_stripe_keyed(
                 &source,
@@ -1045,22 +1108,35 @@ pub fn repair_keyed(path: &Path, secret: Secret<'_>) -> Result<RepairOutcome, En
                 stripe,
                 &base.dek,
                 &mut read_buf,
+                control,
             )?)
             .ok_or_else(|| format_err("internal error: repaired brick count overflow"))?;
+        control.emit(
+            ProgressPhase::Repair,
+            (stripe_index as u64).saturating_add(1),
+            Some(stripe_total),
+            file_len,
+            Some(file_len),
+        );
     }
+    control.check()?;
     temp.file_mut()
         .flush()
         .map_err(|e| EngineError::io("flush temporary repair file", e))?;
     drop(source);
     let temp_source = FileSource::open(temp.path()).map_err(EngineError::from)?;
-    let _ = crate::stream::verify_archive_source_with_options_unlocked(
+    control.check()?;
+    let _ = crate::stream::verify_archive_source_with_options_unlocked_control(
         &temp_source,
         file_len,
         secret,
         None,
         ReadOptions::sequential(),
-    )?;
+        control,
+    )
+    .map_err(crate::control::engine_from_pakt)?;
     drop(temp_source);
+    control.check()?;
     temp.commit(path)?;
     Ok(RepairOutcome {
         repaired,

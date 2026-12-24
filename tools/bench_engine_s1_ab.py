@@ -180,7 +180,7 @@ def main() -> int:
     parser.add_argument("--workdir", required=True, help="scratch directory for fixtures/outputs")
     parser.add_argument("--out", required=True, help="raw JSON output path")
     parser.add_argument("--label", default="", help="free-form label (platform / host)")
-    parser.add_argument("--phase", choices=("s1", "s2", "s3"), default="s1", help="evidence phase / schema tag")
+    parser.add_argument("--phase", choices=("s1", "s2", "s3", "s4"), default="s1", help="evidence phase / schema tag")
     args = parser.parse_args()
 
     baseline = os.path.abspath(args.baseline)

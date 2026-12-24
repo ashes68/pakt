@@ -28,6 +28,7 @@ impl CliError {
             }
             pakt_engine::EngineError::Io { context, source } => Self::io(context, source),
             pakt_engine::EngineError::Arg(message) => Self::arg(message),
+            pakt_engine::EngineError::Cancelled => Self::arg("operation cancelled"),
         }
     }
 
@@ -74,6 +75,7 @@ impl From<pakt_engine::EngineError> for CliError {
             pakt_engine::EngineError::Pakt(err) => CliError::pakt(err),
             pakt_engine::EngineError::Io { context, source } => CliError::io(context, source),
             pakt_engine::EngineError::Arg(message) => CliError::arg(message),
+            pakt_engine::EngineError::Cancelled => CliError::arg("operation cancelled"),
         }
     }
 }

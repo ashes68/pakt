@@ -114,6 +114,7 @@ fn main() {
                 Err(EngineError::Io { source, .. }) => {
                     panic!("unexpected in-memory I/O: {source}")
                 }
+                Err(EngineError::Cancelled) => panic!("unexpected cancellation"),
             }
         },
     );

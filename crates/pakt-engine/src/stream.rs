@@ -13,6 +13,7 @@ use crate::archive::{
     M1_MAX_DECODER_MEM_KIB,
 };
 use crate::codec::{effective_mem_limit, M1Codec};
+use crate::control::{OperationControl, ProgressPhase};
 use crate::fec_writer::{FecParams, FecWriter, FecWriterError};
 use crate::layout::{
     brick_mem_need_kib_for_encoded_frames, decode_dictionary_frame, decode_single_frame_raw,
@@ -461,6 +462,12 @@ impl<W: Write> M1StreamingArchive<W> {
 
     fn is_solid_member(&self, entry_index: usize) -> bool {
         self.solid_members.binary_search(&entry_index).is_ok()
+    }
+
+    /// Number of data bricks emitted so far (excluding the final manifest
+    /// bricks, which are written by [`Self::finish`]).
+    pub fn emitted_brick_count(&self) -> u64 {
+        self.sealed_dir.len() as u64
     }
 
     pub fn begin_file(&mut self, entry_index: usize) -> Result<(), StreamError> {
@@ -1672,12 +1679,50 @@ pub fn verify_archive_source_with_options<S: BrickSource + ?Sized>(
     options: ReadOptions,
 ) -> Result<VerifiedSummary, PaktError> {
     options.validate()?;
-    let (summary, _) = verify_archive_core(source, file_len, secret, expect_root, options, |_| {})?;
+    let (summary, _) = verify_archive_core(
+        source,
+        file_len,
+        secret,
+        expect_root,
+        options,
+        |_| {},
+        OperationControl::default(),
+    )?;
+    Ok(summary)
+}
+
+/// Verify with optional progress observation and cooperative cancellation.
+///
+/// Progress is reported after each brick is consumed, in brick-index order,
+/// with `phase = Verify` and `total_bricks = Some(superblock.total_bricks)`.
+/// Cancellation stops dispatch at the next brick boundary and returns
+/// [`crate::EngineError::Cancelled`].
+pub fn verify_archive_source_with_control<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+    expect_root: Option<[u8; 32]>,
+    options: ReadOptions,
+    control: OperationControl<'_>,
+) -> Result<VerifiedSummary, crate::EngineError> {
+    options.validate()?;
+    control.check()?;
+    let (summary, _) = verify_archive_core(
+        source,
+        file_len,
+        secret,
+        expect_root,
+        options,
+        |_| {},
+        control,
+    )
+    .map_err(crate::control::engine_from_pakt)?;
     Ok(summary)
 }
 
 /// Verify and additionally return the unlocked DEK for engine signing and
 /// repair (crate internal only; never exposed in CLI output).
+#[cfg(test)]
 pub(crate) fn verify_archive_source_with_options_unlocked<S: BrickSource + ?Sized>(
     source: &S,
     file_len: u64,
@@ -1686,7 +1731,37 @@ pub(crate) fn verify_archive_source_with_options_unlocked<S: BrickSource + ?Size
     options: ReadOptions,
 ) -> Result<(VerifiedSummary, Zeroizing<[u8; 32]>), PaktError> {
     options.validate()?;
-    verify_archive_core(source, file_len, secret, expect_root, options, |_| {})
+    verify_archive_core(
+        source,
+        file_len,
+        secret,
+        expect_root,
+        options,
+        |_| {},
+        OperationControl::default(),
+    )
+}
+
+/// Controlled variant of [`verify_archive_source_with_options_unlocked`].
+pub(crate) fn verify_archive_source_with_options_unlocked_control<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+    expect_root: Option<[u8; 32]>,
+    options: ReadOptions,
+    control: OperationControl<'_>,
+) -> Result<(VerifiedSummary, Zeroizing<[u8; 32]>), PaktError> {
+    options.validate()?;
+    control.check_pakt()?;
+    verify_archive_core(
+        source,
+        file_len,
+        secret,
+        expect_root,
+        options,
+        |_| {},
+        control,
+    )
 }
 
 #[doc(hidden)]
@@ -1704,6 +1779,7 @@ pub fn verify_archive_source_observed<S: BrickSource + ?Sized>(
         expect_root,
         ReadOptions::sequential(),
         &mut observe,
+        OperationControl::default(),
     )?;
     Ok(summary)
 }
@@ -1969,9 +2045,11 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
     expect_root: Option<[u8; 32]>,
     options: ReadOptions,
     mut observe: impl FnMut(crate::layout::VerifyPhase),
+    control: OperationControl<'_>,
 ) -> Result<(VerifiedSummary, Zeroizing<[u8; 32]>), PaktError> {
     use crate::layout::VerifyPhase;
 
+    control.check_pakt()?;
     observe(VerifyPhase::Other);
     let unlocked = unlock_source(source, file_len, secret)?;
     let signature_fingerprint = unlocked.signature_fingerprint;
@@ -2040,10 +2118,20 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
         dict_table_bytes,
         manifest_end,
     };
+    let mut processed_bytes = 0u64;
     if options.threads <= 1 || slots <= 1 {
         for i in 0..sb.total_bricks {
+            control.check_pakt()?;
             let decoded = decode_brick_verified(&verify_context, i, &mut observe)?;
+            processed_bytes = processed_bytes.saturating_add(decoded.shape.logical_len);
             scan.consume(i, decoded);
+            control.emit(
+                ProgressPhase::Verify,
+                i.saturating_add(1),
+                Some(sb.total_bricks),
+                processed_bytes,
+                Some(file_len),
+            );
         }
     } else {
         pipeline::for_each_ordered::<BrickJobOutput, _, _, PaktError>(
@@ -2054,7 +2142,16 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
                 decode_brick_verified(&verify_context, job as u64, &mut ignore)
             },
             |job, decoded| {
+                control.check_pakt()?;
+                processed_bytes = processed_bytes.saturating_add(decoded.shape.logical_len);
                 scan.consume(job as u64, decoded);
+                control.emit(
+                    ProgressPhase::Verify,
+                    (job as u64).saturating_add(1),
+                    Some(sb.total_bricks),
+                    processed_bytes,
+                    Some(file_len),
+                );
                 Ok(())
             },
         )?;
@@ -2298,6 +2395,34 @@ impl<S: BrickSource> ArchiveReader<S> {
         out: &mut W,
         options: ReadOptions,
     ) -> Result<u64, StreamError> {
+        self.stream_file_core(entry_index, out, options, OperationControl::default())
+    }
+
+    /// Stream one member with optional per-brick progress and cooperative
+    /// cancellation. Cancellation is checked before each brick run and returns
+    /// [`crate::EngineError::Cancelled`]; bytes already written to `out` are
+    /// not rolled back (directory extraction writes to a temporary file that
+    /// is discarded on error).
+    pub fn stream_file_with_control<W: Write + ?Sized>(
+        &self,
+        entry_index: usize,
+        out: &mut W,
+        options: ReadOptions,
+        control: OperationControl<'_>,
+    ) -> Result<u64, crate::EngineError> {
+        options.validate()?;
+        control.check()?;
+        self.stream_file_core(entry_index, out, options, control)
+            .map_err(crate::control::engine_from_stream)
+    }
+
+    fn stream_file_core<W: Write + ?Sized>(
+        &self,
+        entry_index: usize,
+        out: &mut W,
+        options: ReadOptions,
+        control: OperationControl<'_>,
+    ) -> Result<u64, StreamError> {
         options.validate()?;
         let file = self
             .manifest
@@ -2337,6 +2462,7 @@ impl<S: BrickSource> ArchiveReader<S> {
         let dek: &[u8; 32] = &self.dek;
         let dicts = &self.dicts;
         let mut written = 0u64;
+        let total_bricks = runs.len() as u64;
         pipeline::for_each_ordered::<ParsedBrick, _, _, StreamError>(
             runs.len(),
             slots,
@@ -2345,6 +2471,7 @@ impl<S: BrickSource> ArchiveReader<S> {
                 decode_reader_brick(source, sb, dek, dicts, dict_table_bytes, brick_index)
             },
             |job, parsed| {
+                control.check_pakt()?;
                 let (_, start, end) = runs[job];
                 for extent in &extents[start..end] {
                     visit_extent_slice(&parsed, extent, &mut |bytes| {
@@ -2358,6 +2485,13 @@ impl<S: BrickSource> ArchiveReader<S> {
                         Ok::<(), StreamError>(())
                     })?;
                 }
+                control.emit(
+                    ProgressPhase::StreamFile,
+                    (job as u64).saturating_add(1),
+                    Some(total_bricks),
+                    written,
+                    Some(file.size),
+                );
                 Ok(())
             },
         )?;

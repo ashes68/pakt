@@ -3,13 +3,12 @@
 //! report of extracted entries and metadata warnings.
 
 use crate::archive::Secret;
+use crate::control::{OperationControl, ProgressPhase};
 use crate::error::EngineError;
 use crate::host;
 use crate::pipeline::ReadOptions;
 use crate::source::FileSource;
-use crate::stream::{
-    verify_archive_source_with_options, ArchiveReader, ManifestFileMeta, StreamError,
-};
+use crate::stream::{verify_archive_source_with_control, ArchiveReader, ManifestFileMeta};
 use pakt_spec::error::{ErrorCode, PaktError};
 use pakt_spec::name_policy::{path_key, NAME_POLICY_LOOSE};
 use std::fmt;
@@ -131,6 +130,32 @@ pub fn extract_archive(
     members: &[String],
     options: &ExtractOptions,
 ) -> Result<ExtractReport, ExtractFailure> {
+    extract_archive_with_control(
+        archive_path,
+        dest_dir,
+        secret,
+        members,
+        options,
+        OperationControl::default(),
+    )
+}
+
+/// Extract all entries or selected members with optional progress and
+/// cooperative cancellation.
+///
+/// Cancellation is checked at entry boundaries and before each decoded brick
+/// run. A file in progress is written through an atomic temporary sibling, so
+/// cancellation discards that partial file; members already committed remain
+/// on disk and are listed in the returned [`ExtractFailure::report`] together
+/// with [`EngineError::Cancelled`]. Cancellation cannot be resumed.
+pub fn extract_archive_with_control(
+    archive_path: &Path,
+    dest_dir: &Path,
+    secret: Secret<'_>,
+    members: &[String],
+    options: &ExtractOptions,
+    control: OperationControl<'_>,
+) -> Result<ExtractReport, ExtractFailure> {
     let mut report = ExtractReport::default();
     match extract_inner(
         archive_path,
@@ -138,6 +163,7 @@ pub fn extract_archive(
         secret,
         members,
         options,
+        control,
         &mut report,
     ) {
         Ok(()) => Ok(report),
@@ -151,15 +177,16 @@ fn extract_inner(
     secret: Secret<'_>,
     members: &[String],
     options: &ExtractOptions,
+    control: OperationControl<'_>,
     report: &mut ExtractReport,
 ) -> Result<(), EngineError> {
+    control.check()?;
     let source = open_source(archive_path)?;
     let file_len = source.len();
     if members.is_empty() {
         // Full extraction keeps the M1-S2/S3 semantic: authenticate the whole
         // archive (Merkle root included) before touching the destination.
-        verify_archive_source_with_options(&source, file_len, secret, None, options.read)
-            .map_err(EngineError::from_source_pakt)?;
+        verify_archive_source_with_control(&source, file_len, secret, None, options.read, control)?;
     }
     let reader =
         ArchiveReader::open(source, file_len, secret).map_err(EngineError::from_source_pakt)?;
@@ -203,7 +230,16 @@ fn extract_inner(
         .map_err(|err| EngineError::io("resolve output directory", err))?;
     let mut dir_entries: Vec<DirMetadata> = Vec::new();
 
+    let total_bytes: u64 = selected
+        .iter()
+        .filter_map(|&idx| {
+            let entry = &reader.entries()[idx];
+            (entry.kind == 1).then_some(entry.size)
+        })
+        .fold(0u64, |acc, size| acc.saturating_add(size));
+    let mut processed_bytes = 0u64;
     for &entry_index in &selected {
+        control.check()?;
         let entry = &reader.entries()[entry_index];
         let dest = join_archive_path(&root, &entry.path)?;
         match entry.kind {
@@ -242,9 +278,12 @@ fn extract_inner(
                         .map_err(|err| EngineError::io("create extracted parent directory", err))?;
                 }
                 let mut atomic = host::AtomicFile::create(&dest)?;
-                let written = reader
-                    .stream_file_with_options(entry_index, atomic.file_mut(), options.read)
-                    .map_err(stream_error)?;
+                let written = reader.stream_file_with_control(
+                    entry_index,
+                    atomic.file_mut(),
+                    options.read,
+                    control,
+                )?;
                 let mtime_warning = atomic.commit(&dest, Some(entry.mtime_ns))?;
                 if let Some(err) = mtime_warning {
                     report.warnings.push(ExtractWarning {
@@ -265,6 +304,7 @@ fn extract_inner(
                     kind: ExtractedKind::File,
                     bytes: written,
                 });
+                processed_bytes = processed_bytes.saturating_add(written);
             }
             _ => {
                 return Err(EngineError::Pakt(PaktError::new(
@@ -273,6 +313,13 @@ fn extract_inner(
                 )));
             }
         }
+        control.emit(
+            ProgressPhase::Extract,
+            0,
+            None,
+            processed_bytes,
+            Some(total_bytes),
+        );
     }
 
     // Post-order metadata restoration: children first, parents last. Mtime is
@@ -304,16 +351,6 @@ fn open_source(path: &Path) -> Result<FileSource, EngineError> {
     }
     FileSource::open(path)
         .map_err(|err| EngineError::io("open archive", std::io::Error::other(err.to_string())))
-}
-
-fn stream_error(err: StreamError) -> EngineError {
-    match err {
-        StreamError::Pakt(err) => EngineError::from_source_pakt(err),
-        StreamError::Io(source) => EngineError::Io {
-            context: "archive I/O failed",
-            source,
-        },
-    }
 }
 
 fn check_windows_loose_collisions<'a, I>(entries: I) -> Result<(), EngineError>
