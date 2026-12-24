@@ -18,7 +18,7 @@
 | 追加新砖的增量快照写入、`list --generation N` 历史世代视图、COVER 迷雾砖、XATTR、`--on-unsafe-name=skip\|rename` | 规格 v0.7 §4.1/§4.6/§4.5；M1 仅只读世代链；M3 首批只做 rekey 元数据新世代 | 后续里程碑 | rekey 不新增数据砖、不做增量快照；历史区引用/分区重叠/`--shred-old-slot` 权衡中与 rekey 相关的边界在 E-M3-05 冻结 |
 | `suite_id=2`（AES-256-GCM） | M0 v0.4 §9 曾列 M1 可选；M1-S0 推迟，M2/M3-S0 未纳入首批 | 后续评估（默认不得产出） | 官方 CLI 仅在显式 `--suite aes` 时产出；当前遇 `suite_id=2` 仍 `E_SUITE_UNSUPPORTED`；不半实现 |
 | PaktLZ-HC（0x02）编码器 / PaktCM | 规格 v0.7 路线；M2 仅实现 0x01 FAST 编码与 0x02 必选解码；M3-S0 不纳入首批 | 后续评估 / 远期 | 0x02 HC 编码器需固定语料体积+解码吞吐双胜证据才允许替换 BALANCED 默认；PaktCM 不在 1.0 前堆叠 |
-| `pakt-core` / `pakt-host` 拆 crate | 规格 §10 架构表；M2 多线程仍留在 `pakt-cli`；M3-S0 不纳入首批 | 后续里程碑 | 目标核心不依赖 `std::fs`/线程池；Android JNI/SAF 复用位置读抽象 |
+| `pakt-engine`：CLI 与 Opakt 共用归档库 | 2026-12-23 已确认方向；详见[实施计划 §6](开发节奏与实施计划-v2.md#6-m3-s4-之后的节奏按规格-v07-路线图但先做范围决策) | M3-S4 之后，按实际集成需求单独立项 | 先在旧实现上完成 A5 复查和基线留证；首步仅拆一个 crate 并接通读侧，之后迁移写侧与高级操作。不自动开工，不与性能修复、`pakt-core` / `pakt-host` 进一步拆分或 FFI 一起做 |
 | Android 8+ arm64-v8a 原型（JNI/SAF FD、16 KB 页对齐、移动端单砖上限/宿主预算/KDF 档位） | 规格 v0.7 T1/L2 路线；M2 仅源级可移植未编译未实机；M3-S0 明确不纳入首批 | 后续里程碑 / 1.0 前评估 | 当前 desktop KDF 256 MiB/t4/p2 与 24 MiB 单砖/96 MiB 窗口不能直接照搬低内存设备；无 Android 工具链/实机验证条件时不宣称支持 |
 | coverage-guided / 24h fuzz、独立实现/外部审查、安全审计、发布工程（含 Windows ARM64/musl、商店上架） | M0 遗留建议；M2 仍为 11 入口确定性变异各 10^6；M3-S0 不纳入首批 | 1.0 前 / 后续 | 不宣称已完成 coverage-guided；M3 新解析面先补确定性 fuzz 与负向表 |
 | proptest 属性测试 | M0 口径 | 待议 | 当前继续无依赖 SplitMix64 确定性循环（D-M1-03） |
@@ -27,7 +27,9 @@
 | 压缩级别/字典档位 CLI 开关（`--level`、`--xz-dict` 等） | M1-S0 范围收紧；M2 XZ 字典维持 8 MiB 生产默认 | 按真实需求 | 新增档位需同步预算/证据，不静默改默认 |
 | 冻结 `m2-codec-v1` 跨 SQLite 版本重建 | M2-S8 发现 `structured/records.sqlite` 随 SQLite 版本变化（E-M2-13） | 不原地改 | 既有 `corpus-manifest.json` 是唯一契约；新结构化语料须冻结生成物或升 `m2-codec-v2` |
 | F5 并行 `content_hash` | M2-S7 实验回退（ABBA 噪声内约 −1%，带哈希仍慢 70–74 ms） | 条件触发 | 仅当 10 GiB/低压缩档确认协调线程哈希为稳定瓶颈时重立项，优先独立哈希阶段+显式预算 |
+| `A5-WIN-STARTUP`：Windows CLI 启动差异 | 2026-12-24 用户接受延期；本地 `--version` 相对 M2 配对中位 +2.550 ms，具体组件未定位 | 已知差异，接受延期；不阻塞 S4b 准备，不等于 A5 PASS | Pakt 维护方在 M3 出口评审及下一个发布候选前复核处置；常用场景受影响、其他主机稳定复现、候选版差异扩大或涉及提取主体/正确性时提前重开。[原始证据与最小复现](M3-S4a回归证据-v1.md#a5-win-startup已知差异接受延期2026-12-24) |
 | 10 GiB 全 codec 回归 / 默认 BALANCED/XZ/PaktLZ 大归档 | M2 10 GiB 仅明文 STORE 默认哈希 + S6 off/on A/B | M3 后 / 1.0 前按风险补测 | 不把 STORE 结果外推到其他 codec；M3 首批仍以既有基线回归为主 |
+| PaktLZ FAST 编码吞吐优化 | 2026-12-23 S4a 同语料 CLI 测得 PaktLZ pack 1,642.01 ms、Zstd 112.49 ms；不是纯 codec 测量 | 后续按基准立项 | 当前不改默认；先建立 codec-only 五次交替基线并 profile 匹配搜索/字面量编码，再按实测热点优化，保留原始 JSON 与压缩体积对照；该优化与 S4a-02 A5 读侧复查分开 |
 | `zstd` C 绑定/XZ liblzma 回退 | M1 勘误 E09 回退路径 | 已评估保留现有 Rust 实现 | 若未来出现容器/性能阻断再评估；当前 `--locked` 依赖不回退 |
 | 清单 `content_hash` 构造型负向 / KDF 默认档 | M1-S5/S6a 历史缺口 | **已关闭** | S6a 已补 `E_HASH_MISMATCH` 三条读取路径负向；S6 已把 desktop/`pack` 默认 KDF 调为 256 MiB/t4/p2 中位 669.161 ms；保留此行使旧引用可追溯 |
 | 文件源权限采集与 umask 查询（规格 §7.2/T17） | 2026-12-23 差异核查：解包已按清单 mode best-effort 映射；打包端保持固定 `0o644/0o755` 规范缺省，不采集源权限位/不查 umask | 当前决定保持固定缺省 | 保持 v0–v7 字节、跨平台确定性与无 libc/unsafe 依赖；解包 Unix `chmod(mode & 0o777)`，Windows 仅只读位；若将来保留源权限须走格式默认变更（勘误 + 升 vector_set） |

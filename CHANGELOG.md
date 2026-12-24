@@ -4,6 +4,11 @@
 
 ## M3（2026-12-23 ~ ）— 安全能力首批：签名 / FEC·repair / rekey
 
+### M3-S4b 本地签核准备（2026-12-24）
+
+- Windows 本机短时 CLI 已知启动差异 `A5-WIN-STARTUP` 接受延期：当前本地 release 的 `--version` 配对中位相对 M2 约 +2.55 ms，未定位组件。保留原始证据，不记作修复或 A5 通过；不据此变更提取、同步或 codec。
+- [签核准备记录](docs/M3签核记录-v1.md)已整理。M3 尚未签核，实际候选提交的远端 CI 待完成。
+
 ### CLI 默认切换：PaktLZ FAST（2026-12-23，本地工作区）
 
 - 普通 `pakt pack` 在未指定 `--codec` 且未启用 `--compete` 时默认采用 `0x01 PaktLZ FAST`；显式 `--codec store` 仍不压缩，显式 codec 行为不变。`--compete` 未指定 codec 时继续以 STORE 为内部基线并由逐帧竞争决定，不默认启用字典。

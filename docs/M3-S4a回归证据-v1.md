@@ -1,6 +1,6 @@
 # Pakt — M3-S4a 全量回归与证据矩阵 v1
 
-日期：2026-12-23。验证基线：`main` / `aef7d0d7b73064d066511a45262204705c7324e7`（S3d/S3e 已推送）。M2 对照：`f41d33f444c1d862ba5e84dd915bde4c08130082`。原全量门禁开跑前工作树干净；A5 补证开跑时仅有 S4a 证据和勘误文档变更。本文件是 S4a 证据整理，**不是 M3 或 α 签核**。S4b 签核、交接和最终候选 CI 另行处理。
+日期：2026-12-23。验证基线：`main` / `aef7d0d7b73064d066511a45262204705c7324e7`（S3d/S3e 已推送）。M2 对照：`f41d33f444c1d862ba5e84dd915bde4c08130082`。原全量门禁开跑前工作树干净；A5 补证开跑时仅有 S4a 证据和勘误文档变更。本文件是 S4a 证据整理，**不是 M3 或 α 签核**。S4a 只记录测试与差异处置；S4b 本地准备见 [M3 签核准备记录](M3签核记录-v1.md)，不代表正式签核或推送。
 
 ## 本轮门禁
 
@@ -37,8 +37,8 @@
 | **A2：SignatureBlock、双签与信任** | **功能/互操作证据齐备** | E-M3-03；v7.00–v7.06、`structural_mutations_map_to_format`、`deterministic_double_signature_verifies_and_both_sigs_are_required`、`cli_pack_sign_key_verify_trust_list_extract_inspect`、`cli_sign_preserves_fields_is_deterministic_and_validates_input`、`cli_signed_tamper_and_error_order`。覆盖 5405 B、算法条目顺序/长度、指纹、双签、任一失败/结构错误区分、signed T22、确定性重签及 `--trust` 不替代验签。Windows 入口百万轮；锁定 `ed25519-dalek=3.0.0` / `ml-dsa=0.1.3`，`cargo metadata` 声明 MSRV 1.85 / 1.87，workspace 声明 1.89；双平台实编是 Rust 1.100.1，未单独用 1.89 编译。签名不防整档回滚或截断。 |
 | **A3：FEC/repair** | **功能/互操作证据齐备；正常路径开销见下文** | E-M3-04；`rs_normative_single_byte_vectors_and_matrix`（两个规范例）、`rs_encode_and_erase_decode_round_trip_for_representative_k_r`、`rs_rejects_too_many_erasures_and_bad_shapes`、`fec_verify_rejects_table_canon_and_manifest_cross_field_refs`、`fec_solid_group_is_one_segment_and_excludes_dictionary_brick`、`pack_fec_4_2_layout_parity_mac_signature_and_password_combos`；v8.00–v8.05 及两个入口各百万轮。`repair_no_key_structural_roundtrip_and_failure_matrix` / `repair_keyed_locates_and_restores_every_damage_class` / `repair_keyed_failure_mapping_preserves_original` 核对原地修既有砖、超 r 拒绝、失败保留原档及有密钥认证。FEC 默认关，显式开启；无密钥只处理已定位擦除，不证明真实性或识别静默位翻转；有密钥以 AEAD 定位并验 `parity_mac`，完成后正常校验。预算行为断言通过；下文的体积/耗时只适用于已采样夹具，不外推峰值内存。 |
 | **A4：rekey 与历史槽清零** | **功能/互操作证据齐备；未注入系统层故障** | E-M3-05；v9.00–v9.06；`password_rotation_preserves_dek_and_older_credentials_only_open_history`、`recipient_rotation_checks_every_new_slot_and_password_interoperation`、`cli_rekey_requires_explicit_signature_decision_and_preserves_fec`、`cli_rekey_rotates_between_password_and_multiple_recipients`、`shred_zeroes_all_ancestor_slots_and_only_those_bytes`、`shred_rejects_deep_ancestor_damage_before_the_first_write`。验证 DEK 与数据/清单砖不变、复制目录/FEC、签名重签或显式丢弃、旧凭据默认仍可用历史代、双开关仅对新 OUT 的已验证祖先槽写零、新凭据仍可用。显式凭据；同目录临时文件 `sync_all` 后硬链接无覆盖发布；已测试竞争目标和注入写入失败。清零不是物理擦除，不擦源/备份/快照/SSD/COW 残留，不防回滚，不补救已泄露的 DEK。 |
-| **A5：默认/性能/资源** | **默认功能回归通过；Windows 启动差异仍待处置** | S4a 原始 STORE fixture、G1（显式 PaktLZ codec-only 基准）、desktop KDF、四项整砖堆峰值等仍按原口径有效；G1 不是无参数 CLI 默认的证据。54.6 MB 默认哈希 PaktLZ 中位未越线；无哈希 PaktLZ/XZ 后续定向复查中，XZ 单成员 t4 历史中位 −7.42%，同批原版/探针复核未再出现该中位降幅，仍有单轮越线。10 GiB 同一重建 STORE 档五轮对照已完成，三项原始提取中位越线；分段复查中单成员 t1 中位不再越线，单成员 t2 的原版墙钟复查仍越线（−5.23%），边界探针及 `--version` 对照把主要差异定位到 Rust `main` 前；全量 t2 分段样本的主要差异在同步段，随后无探针、仅跑全量 t2 的五轮中未复现（+0.11%，0/5 对越线）；新功能正常路径耗时/体积基线已补（55 条）。默认切换后的 CLI 功能回归见 S4a-03。 |
-| **A6：文档/CI/交接** | **S4a 证据已整理；M3 未签核** | 上文 CI 只对应 `aef7d0d`，不能代替最终候选 CI 或 A5 性能判断；S4b 另行记录。 |
+| **A5：默认/性能/资源** | **默认功能回归通过；Windows 启动差异接受延期，A5 不判 PASS** | S4a 原始 STORE fixture、G1（显式 PaktLZ codec-only 基准）、desktop KDF、四项整砖堆峰值等仍按原口径有效；G1 不是无参数 CLI 默认的证据。54.6 MB 默认哈希 PaktLZ 中位未越线；无哈希 PaktLZ/XZ 后续定向复查中，XZ 单成员 t4 历史中位 −7.42%，同批原版/探针复核未再出现该中位降幅，仍有单轮越线。10 GiB 同一重建 STORE 档五轮对照已完成，三项原始提取中位越线；分段复查中单成员 t1 中位不再越线，单成员 t2 的原版墙钟复查仍越线（−5.23%），边界探针及 `--version` 对照把主要差异定位到 Rust `main` 前；全量 t2 分段样本的主要差异在同步段，随后无探针、仅跑全量 t2 的五轮中未复现（+0.11%，0/5 对越线）；新功能正常路径耗时/体积基线已补（55 条）。默认切换后的 CLI 功能回归见 S4a-03；2026-12-24 风险处置见下文 A5-WIN-STARTUP。 |
+| **A6：文档/CI/交接** | **已进入 S4b 本地准备；未签核** | [M3 签核准备记录](M3签核记录-v1.md)、交接和 backlog 已同步；候选已分组本地提交，未推送，无对应远端 CI。上文 CI 对应 `aef7d0d`，不能代替候选 CI 或 A5 性能判断。 |
 
 ## 22 个冻结错误码：运行时断言
 
@@ -365,7 +365,14 @@ Windows/NTFS 上使用隔离 release 构建 M2 `f41d33f`、M3 `aef7d0d`。奇数
 
 探针挂起组的恢复调用开始→Rust `main` 配对差为 −0.040 ms，原版挂起组恢复→父进程观测退出为 −0.062 ms。这次在同一进程上复现主要差异，缩在**系统记录的进程创建时间至 `CreateProcessW` 返回**之间；记录创建时间不是映像完成映射、主线程首次运行或任何具体组件的起点。本机 WPR `CPU.Light` 只读核对含 `ProcessThread`、`Loader`、`CSwitch`、`ReadyThread`；下一阶段需有适当权限，先核对无其他采集占用，再做短时专用跟踪，按 PID 对齐父进程等待、子进程/映像/调度事件和 QPC；保留追踪掉事件率和未追踪的对照，不把系统级原始跟踪当公开附件。本轮未开启跟踪。[200 条联测原始数据](bench-results/m3/m3-s4a-a5-cli-native-api-linked-20261224.json)已与 JSONL 比对，独立复算时钟映射、逐样本分段与五轮统计；入口 `target/tmp/m3-s4a-a5-10gib-run2/bench_cli_native_api_linked.py`、`check_cli_native_api_linked.py`。
 
-**凌晨实测结束时的门禁快照：** 新功能正常路径性能/体积缺口已补，XZ t4 的历史中位降幅在同批复核未复现。Windows 10 GiB 单成员 t2 的已提交原版三批仍越线（**−5.23% / −5.77% / −5.83%**）；当前版三臂提取中位 −3.79%，但 `--version` 启动差仍在；WSL `/mnt/c` 未出现同类稳定差异。Windows 同进程联测把主要差异缩到系统记录的进程创建时间至 `CreateProcessW` 返回（+2.493～+2.683 ms），具体组件仍待具备适当权限的短时系统追踪；本轮未开启。A5 保持开放，当前未提交改动没有对应远端 CI，不进入 S4b 签核。
+**凌晨实测结束时的门禁快照（处置见下）：** 新功能正常路径性能/体积缺口已补，XZ t4 的历史中位降幅在同批复核未复现。Windows 10 GiB 单成员 t2 的已提交原版三批仍越线（**−5.23% / −5.77% / −5.83%**）；当前版三臂提取中位 −3.79%，但 `--version` 启动差仍在；WSL `/mnt/c` 未出现同类稳定差异。Windows 同进程联测把主要差异缩到系统记录的进程创建时间至 `CreateProcessW` 返回（+2.493～+2.683 ms），具体组件仍待具备适当权限的短时系统追踪；本轮未开启。A5 保持开放，当前未提交改动没有对应远端 CI，不进入 S4b 签核。
+
+#### A5-WIN-STARTUP：已知差异，接受延期（2026-12-24）
+
+- **处置**：用户确认停止当前排查，保留此项跟踪，不再以该差异阻塞进入 M3-S4b 本地签核准备。A5 未修复、未判通过，冻结验收标准及 `>5%` 复查线不变。当前未开启系统追踪，本次处置不以补做 ETW 为前置条件，也不改生产实现。
+- **适用范围**：只接受本机 Windows x64 MSVC 短时 CLI 的启动差异。已提交 M3 单成员 t2 三批触发；当前 release 三臂提取中位 −3.79%（2/5 区块越线），`--version` 配对中位仍 +2.550 ms。联测只能定位时间区间，不能归给具体组件或提取/codec；不外推到其他 Windows 主机、裸机 Linux 或其他工作负载，不把历史触发或单次长尾抹掉。
+- **最小复现**：用上文与原始 JSON 标识的精确 M2/M3 工件（按提交和 SHA-256 确认身份），在同一 Windows 主机上交替启动 `pakt --version`，比较新进程的配对墙钟；需复核端到端时，再用同一重建 STORE 档的 `probe/p0.txt`、`--threads 2`，保留五轮原始输出和提取校验。参见[三臂对照](bench-results/m3/m3-s4a-a5-10gib-current-release-20261224.json)和[同进程联测](bench-results/m3/m3-s4a-a5-cli-native-api-linked-20261224.json)。
+- **跟踪与复查**：由 Pakt 维护方在 M3 出口评审复核影响范围与是否继续延期；列入下一发布候选前的门禁检查，不要求无新证据就重复跑分。若有常用 Windows 调用场景受影响的报告、其他主机复现稳定差异、候选版本较当前样本显著扩大，或有证据指向提取主体/正确性，提前重开排查。见 [backlog](backlog.md) 和 [M3 签核准备记录](M3签核记录-v1.md)。
 
 ### 未验证 / 不纳入本轮
 
