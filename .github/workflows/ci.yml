@@ -140,6 +140,43 @@ jobs:
           "$BIN" pack -o ci-smoke/hashed.pakt --plaintext --codec store ci-smoke/hash-input
           "$PY" tools/verify_content_hash.py ci-smoke/hashed.pakt --input-root ci-smoke
 
+  msrv:
+    name: msrv (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Build and smoke at the workspace Rust minimum
+        run: |
+          set -euo pipefail
+          msrv=$(awk -F '"' '/^rust-version = "/ { print $2 }' Cargo.toml)
+          [[ "$msrv" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          if [[ "$msrv" =~ ^[0-9]+\.[0-9]+$ ]]; then msrv="$msrv.0"; fi
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          rustc "+$msrv" --version
+          cargo "+$msrv" build --workspace --release --locked
+          target_dir=${CARGO_TARGET_DIR:-target}
+          bin="$target_dir/release/pakt"
+          if [ "$RUNNER_OS" = "Windows" ]; then bin="$bin.exe"; fi
+          smoke=$(mktemp -d "$target_dir/msrv-smoke.XXXXXX")
+          printf 'hello from the minimum Rust toolchain\n%.0s' {1..256} > "$smoke/hello.txt"
+          for codec in default zstd; do
+            flags=()
+            if [ "$codec" != default ]; then flags=(--codec "$codec"); fi
+            "$bin" pack --plaintext "${flags[@]}" -o "$smoke/$codec.pakt" "$smoke/hello.txt"
+            "$bin" verify "$smoke/$codec.pakt" --plaintext
+            "$bin" extract "$smoke/$codec.pakt" --plaintext -C "$smoke/$codec-out"
+            cmp "$smoke/hello.txt" "$smoke/$codec-out/hello.txt"
+          done
+
   actionlint:
     name: actionlint
     runs-on: ubuntu-latest

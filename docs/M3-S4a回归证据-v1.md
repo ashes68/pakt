@@ -377,5 +377,5 @@ Windows/NTFS 上使用隔离 release 构建 M2 `f41d33f`、M3 `aef7d0d`。奇数
 ### 未验证 / 不纳入本轮
 
 - 未注入 `sync_all` 实际故障、系统强制终止或不支持硬链接的文件系统；不是对任意故障的原子性、耐久性或物理擦除保证。
-- Android、macOS/iOS、Windows ARM64、Linux musl、32 位 wasm、本轮 Rust 1.89 实编未覆盖。coverage-guided/24h fuzz、独立安全审计（含 ML-DSA 依赖和集成）尚未完成；参考 [α 退出条件](路线图与α退出条件-v1.md)。
+- Android、macOS/iOS、Windows ARM64、Linux musl、32 位 wasm、本轮 Rust 1.89 实编未覆盖。coverage-guided/24h fuzz、独立安全审计（含 ML-DSA 依赖和集成）尚未完成；参考现行[预览版退出条件](路线图与预览版退出条件-v1.md#preview-gates)。
 - Shamir、硬件槽、CHUNKS/去重（`--dedupe` 仍 no-op）、增量快照、历史世代视图、COVER、Android 发布工程及拆 crate 不因本轮回归自动立项。
