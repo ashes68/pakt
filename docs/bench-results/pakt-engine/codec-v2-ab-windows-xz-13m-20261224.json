@@ -1,0 +1,246 @@
+{
+  "schema": 2,
+  "platform": "Windows-10-10.0.19045-SP0",
+  "processor": "Intel64 Family 6 Model 165 Stepping 3, GenuineIntel",
+  "logical_cpu_count": 12,
+  "python": "3.15.3",
+  "rustc": [
+    "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "binary: rustc",
+    "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
+    "commit-date: 2026-11-25",
+    "host: x86_64-pc-windows-msvc",
+    "release: 1.100.1",
+    "LLVM version: 23.1.5"
+  ],
+  "base_ref": "48e259eb3bc6ada2a3fc0a43e4c78fad55f54c96",
+  "new_label": "codec-perf-retained",
+  "frame_probe_sha256": {
+    "base": "87657ed59701afc082a2ab2c10755d1e7d45a1f9398a00ef8cce6ec5d2a24e2e",
+    "new": "a796370b0654099e971e289d29fdb8dfe82c255884092062c8533843b0af1e92"
+  },
+  "cli_sha256": {},
+  "frame_bytes": 13631488,
+  "blocks": 3,
+  "order": "Rotating ABBA/BAAB, deterministic shuffled case order (seed 20261224)",
+  "method": "Fresh serial processes; one uncounted warmup per arm/case; cache not evicted; codec timer excludes input I/O, output equality, digest and process start; CLI timer includes process start and I/O, file hash checked outside timer.",
+  "inputs": {
+    "random": {
+      "file": "xz-random-13m.bin",
+      "bytes": 13631488,
+      "sha256": "f4a15cda01fdf4cfeeeb41935b74d3fdd040eac8a4db36452bb010ab0e4999aa"
+    }
+  },
+  "cross_decode": [
+    {
+      "mode": "frame",
+      "case": "random",
+      "codec": "xz",
+      "base_reads_new": true,
+      "new_reads_base": true
+    }
+  ],
+  "summary": [
+    {
+      "mode": "frame",
+      "case": "random",
+      "codec": "xz",
+      "samples_per_arm": 6,
+      "base_bytes": 13632184,
+      "new_bytes": 13632184,
+      "same_frame_bytes": true,
+      "encode": {
+        "base_ms": 7600.028,
+        "new_ms": 3827.2,
+        "speedup": 1.98579,
+        "per_block_speedup": [
+          2.00259,
+          1.97854,
+          1.99019
+        ],
+        "paired_median_speedup": 1.99019
+      },
+      "decode": {
+        "base_ms": 33.918,
+        "new_ms": 33.894,
+        "speedup": 1.00071,
+        "per_block_speedup": [
+          1.00042,
+          0.99909,
+          0.99408
+        ],
+        "paired_median_speedup": 0.99909
+      }
+    }
+  ],
+  "rows": [
+    {
+      "block": 1,
+      "sample": 1,
+      "mode": "frame",
+      "case": "random",
+      "codec": "xz",
+      "variant": "base",
+      "encode_ns": 7587744000,
+      "decode_ns": 33665700,
+      "input_bytes": 13631488,
+      "encoded_bytes": 13632184,
+      "frames": 1,
+      "encoded_sha256": "32c263ab629fb41ed355c59da39a739fbcf3d0adbc918659e3b55e924041f632"
+    },
+    {
+      "block": 1,
+      "sample": 2,
+      "mode": "frame",
+      "case": "random",
+      "codec": "xz",
+      "variant": "new",
+      "encode_ns": 3803745400,
+      "decode_ns": 33689900,
+      "input_bytes": 13631488,
+      "encoded_bytes": 13632184,
+      "frames": 1,
+      "encoded_sha256": "32c263ab629fb41ed355c59da39a739fbcf3d0adbc918659e3b55e924041f632"
+    },
+    {
+      "block": 1,
+      "sample": 3,
+      "mode": "frame",
+      "case": "random",
+      "codec": "xz",
+      "variant": "new",
+      "encode_ns": 3825832800,
+      "decode_ns": 33652500,
+      "input_bytes": 13631488,
+      "encoded_bytes": 13632184,
+      "frames": 1,
+      "encoded_sha256": "32c263ab629fb41ed355c59da39a739fbcf3d0adbc918659e3b55e924041f632"
+    },
+    {
+      "block": 1,
+      "sample": 4,
+      "mode": "frame",
+      "case": "random",
+      "codec": "xz",
+      "variant": "base",
+      "encode_ns": 7691147700,
+      "decode_ns": 33704700,
+      "input_bytes": 13631488,
+      "encoded_bytes": 13632184,
+      "frames": 1,
+      "encoded_sha256": "32c263ab629fb41ed355c59da39a739fbcf3d0adbc918659e3b55e924041f632"
+    },
+    {
+      "block": 2,
+      "sample": 1,
+      "mode": "frame",
+      "case": "random",
+      "codec": "xz",
+      "variant": "new",
+      "encode_ns": 3835950500,
+      "decode_ns": 33758000,
+      "input_bytes": 13631488,
+      "encoded_bytes": 13632184,
+      "frames": 1,
+      "encoded_sha256": "32c263ab629fb41ed355c59da39a739fbcf3d0adbc918659e3b55e924041f632"
+    },
+    {
+      "block": 2,
+      "sample": 2,
+      "mode": "frame",
+      "case": "random",
+      "codec": "xz",
+      "variant": "base",
+      "encode_ns": 7563844700,
+      "decode_ns": 33997500,
+      "input_bytes": 13631488,
+      "encoded_bytes": 13632184,
+      "frames": 1,
+      "encoded_sha256": "32c263ab629fb41ed355c59da39a739fbcf3d0adbc918659e3b55e924041f632"
+    },
+    {
+      "block": 2,
+      "sample": 3,
+      "mode": "frame",
+      "case": "random",
+      "codec": "xz",
+      "variant": "base",
+      "encode_ns": 7600688300,
+      "decode_ns": 33979800,
+      "input_bytes": 13631488,
+      "encoded_bytes": 13632184,
+      "frames": 1,
+      "encoded_sha256": "32c263ab629fb41ed355c59da39a739fbcf3d0adbc918659e3b55e924041f632"
+    },
+    {
+      "block": 2,
+      "sample": 4,
+      "mode": "frame",
+      "case": "random",
+      "codec": "xz",
+      "variant": "new",
+      "encode_ns": 3828567300,
+      "decode_ns": 34281400,
+      "input_bytes": 13631488,
+      "encoded_bytes": 13632184,
+      "frames": 1,
+      "encoded_sha256": "32c263ab629fb41ed355c59da39a739fbcf3d0adbc918659e3b55e924041f632"
+    },
+    {
+      "block": 3,
+      "sample": 1,
+      "mode": "frame",
+      "case": "random",
+      "codec": "xz",
+      "variant": "base",
+      "encode_ns": 7599367700,
+      "decode_ns": 33856400,
+      "input_bytes": 13631488,
+      "encoded_bytes": 13632184,
+      "frames": 1,
+      "encoded_sha256": "32c263ab629fb41ed355c59da39a739fbcf3d0adbc918659e3b55e924041f632"
+    },
+    {
+      "block": 3,
+      "sample": 2,
+      "mode": "frame",
+      "case": "random",
+      "codec": "xz",
+      "variant": "new",
+      "encode_ns": 3864292900,
+      "decode_ns": 34331900,
+      "input_bytes": 13631488,
+      "encoded_bytes": 13632184,
+      "frames": 1,
+      "encoded_sha256": "32c263ab629fb41ed355c59da39a739fbcf3d0adbc918659e3b55e924041f632"
+    },
+    {
+      "block": 3,
+      "sample": 3,
+      "mode": "frame",
+      "case": "random",
+      "codec": "xz",
+      "variant": "new",
+      "encode_ns": 3808628700,
+      "decode_ns": 34030200,
+      "input_bytes": 13631488,
+      "encoded_bytes": 13632184,
+      "frames": 1,
+      "encoded_sha256": "32c263ab629fb41ed355c59da39a739fbcf3d0adbc918659e3b55e924041f632"
+    },
+    {
+      "block": 3,
+      "sample": 4,
+      "mode": "frame",
+      "case": "random",
+      "codec": "xz",
+      "variant": "base",
+      "encode_ns": 7671211600,
+      "decode_ns": 34101100,
+      "input_bytes": 13631488,
+      "encoded_bytes": 13632184,
+      "frames": 1,
+      "encoded_sha256": "32c263ab629fb41ed355c59da39a739fbcf3d0adbc918659e3b55e924041f632"
+    }
+  ]
+}

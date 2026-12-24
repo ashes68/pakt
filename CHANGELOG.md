@@ -2,12 +2,18 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
-## 未发布 — PaktLZ FAST v2 编码器结构优化（2026-12-24，本地完成；未推送）
+## 未发布 — PaktLZ / XZ 性能优化与三路 v2 基线复测（2026-12-24）
+
+- PaktLZ FAST 复用 lazy 匹配、批量写入附加位并收紧 rANS 热循环；共享 PZL1 解码采用单符号直填、打包字面量查找表和紧凑序列表，保留所有终态、长度及预算校验。固定向量、编码 oracle 摘要、格式、依赖和公开接口不变。
+- XZ 在 8 MiB 字典的首轮输出超过旧整砖预算门限后提前停止，按原规则回退 4 MiB 字典；最终 XZ 字节不变。Zstd 和 XZ 解码保留原实现。
+- 以 `48e259e` 为基线：PaktLZ 4 MiB 帧的真实/日志/代码编码配对快 8.2%–12.7%，随机/混合慢 3.4%/3.7%，五份语料解码配对快 2.2%–12.0%；XZ 大帧回退编码耗时少 13.3%–49.6%。三路帧体字节不变，双向兼容通过。新增同条件帧及 CLI 配对实验、原始样本和语料生成工具。数据、复跑命令及平台边界见 [PaktLZ v2 基线三种 codec 复测](docs/PaktLZ-v2基线三种Codec性能与兼容性复测-v1.md)。
+
+## 未发布 — PaktLZ FAST v2 编码器结构优化（2026-12-24，本地提交 `48e259e`）
 
 - `pakt-engine::paktlz` FAST 编码器（`0x01`）做结构性解析与编码改造：哈希链 64 层但前 16 层发现 ≥16B 匹配即早停；哈希候选须比 rep 匹配长 1B 才替换（rep 优先）；最小匹配 5B；匹配起始处额外索引后续 24B（有界前缀索引，替代全量内部插入）；短匹配（<48B）1 步 lazy 增益 2B；长字面量跳过步长上限 256；rANS 频率除法改编译期倒数表（`ceil(2^48/d)`，`u128` 乘移，精确）；移除 C1 无用缓存预取与全部运行时实验开关。
 - **位流格式与解码器未变**（PZL1/E-M2-11 冻结），旧解码器可解，`vectors/v0–v9` 与 `docs/spec-pakt-1.md` 未改，无新依赖、无 unsafe；`Cargo.toml`/`Cargo.lock` 未动。FAST 编码器输出字节允许变化，oracle 摘要更新为 `3fdf1938fa22ba8f03578c34d22d2b1dc3468b9bee540de4106939d10900abd6`（约 90 用例全部 round-trip 通过）。
 - 实测（Windows，release `pakt bench codec` 3 次中位；D1C1 基线）：random 2083.8→158.0 ms（13.2×，dec 538 MB/s，体积 −0.21%）；logs 1297.2→459.0 ms（2.8×，dec 888 MB/s，−0.64%）；code 853.1→216.4 ms（3.9×，dec 1463 MB/s，−2.44%）；mixed 995.7→89.2 ms（11.2×，dec 990 MB/s，−0.21%）；真实语料 `m2-codec-v1`（13.65 MB，55 文件）1161.5→525.2 ms（2.2×，dec 571→546 MB/s，−4.4% 待复核，体积 5,662,132→5,659,913，−0.04%）。
-- 验证与边界：`cargo fmt --all -- --check`、`pakt-engine` `paktlz` 22 单测、`paktlz_fast_oracle` 通过；本轮为收尾快速对比，**未做**正式 5 次同批 ABBA、全量 workspace 测试、WSL 复核、Rust/Python v0–v9 全量向量、smoke 与远端 CI；未提交/未推送。详见 [`docs/PaktLZ-FAST-v2优化实施与证据记录-v1.md`](docs/PaktLZ-FAST-v2优化实施与证据记录-v1.md)。
+- 验证与边界：`cargo fmt --all -- --check`、`pakt-engine` `paktlz` 22 单测、`paktlz_fast_oracle` 通过；本轮为收尾快速对比，**未做**正式 5 次同批 ABBA、全量 workspace 测试、WSL 复核、Rust/Python v0–v9 全量向量、smoke 与远端 CI；v2 随后落于本地 `48e259e`。详见 [`docs/PaktLZ-FAST-v2优化实施与证据记录-v1.md`](docs/PaktLZ-FAST-v2优化实施与证据记录-v1.md)。
 
 ## 未发布 — CLI 进度条与 Ctrl+C 取消接入（2026-12-24，本地完成；未推送）
 

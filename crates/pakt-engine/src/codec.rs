@@ -7,7 +7,7 @@
 //! LZMA2 `.xz` stream for `0x11`. All container-level validation and memory
 //! prechecks live here so archive/layout code stays codec-agnostic.
 
-use lzma_rust2::{lzma2_get_memory_usage, CheckType, LzmaOptions, XzOptions, XzReader, XzWriter};
+use lzma_rust2::{lzma2_get_memory_usage, CheckType, XzOptions, XzReader, XzWriter};
 use pakt_spec::consts::{
     CODEC_ID_PAKTLZ, CODEC_ID_PAKTLZ_HC, CODEC_ID_STORE, CODEC_ID_XZ_PASSTHRU,
     CODEC_ID_ZSTD_PASSTHRU, MAX_FRAME_RAW,
@@ -183,47 +183,25 @@ fn xz_encoder_dict_size(max_frame_raw: u32) -> u32 {
 
 fn encode_xz(raw: &[u8], max_frame_raw: u32) -> Result<Vec<u8>, PaktError> {
     let dict_size = xz_encoder_dict_size(max_frame_raw);
-    let encoded = encode_xz_with_dict(raw, dict_size)?;
-    if xz_should_retry(encoded.len() as u64, raw.len() as u64, dict_size)? {
-        drop(encoded);
-        return encode_xz_with_dict(raw, XZ_FALLBACK_DICT_SIZE);
-    }
-    Ok(encoded)
-}
-
-fn xz_should_retry(encoded_len: u64, raw_len: u64, dict_size: u32) -> Result<bool, PaktError> {
-    // Bound the whole single-frame brick: upper-bound the plaintext input by
-    // frame header + 64 KiB max pad unit, add the frame output, the XZ decoder
-    // workspace, worst-case SHUFFLE bitmap, and the fixed brick overhead.
-    let plaintext_kib = encoded_len
-        .saturating_add(4096)
-        .saturating_add(65536)
-        .div_ceil(1024);
-    let workspace_kib = u64::from(lzma2_get_memory_usage(dict_size).max(dict_size.div_ceil(1024)));
-    let filter_kib = raw_len.div_ceil(64).saturating_mul(8).div_ceil(1024);
-    let estimated_kib = plaintext_kib
-        .saturating_add(raw_len.div_ceil(1024))
-        .saturating_add(workspace_kib)
-        .saturating_add(filter_kib)
-        .saturating_add(u64::from(CODEC_WORKSPACE_OVERHEAD_KIB));
-    Ok(dict_size > XZ_FALLBACK_DICT_SIZE && estimated_kib > u64::from(M1_LOCAL_DECODER_MEM_KIB))
-}
-
-fn encode_xz_with_dict(raw: &[u8], dict_size: u32) -> Result<Vec<u8>, PaktError> {
-    let mut options = XzOptions::with_preset(XZ_ENCODER_PRESET);
-    let lzma = LzmaOptions::with_preset(XZ_ENCODER_PRESET);
-    options.lzma_options = LzmaOptions { dict_size, ..lzma };
-    options.check_type = CheckType::Crc64;
-    options.block_size = None;
-    options.filters.clear();
-    let mut writer = XzWriter::new(Vec::new(), options)
-        .map_err(|_| codec_err("xz encoder initialization failed"))?;
-    writer
-        .write_all(raw)
-        .map_err(|_| codec_err("xz encoding failed"))?;
-    let encoded = writer
-        .finish()
-        .map_err(|_| codec_err("xz encoder finish failed"))?;
+    let encoded = match xz_first_pass_limit(raw.len() as u64, dict_size) {
+        None => encode_xz_with_dict(raw, dict_size, Vec::new())?,
+        Some(0) => encode_xz_with_dict(raw, XZ_FALLBACK_DICT_SIZE, Vec::new())?,
+        Some(limit) => {
+            let mut output = XzCappedOutput {
+                encoded: Vec::new(),
+                limit,
+                limit_exceeded: false,
+            };
+            match encode_xz_with_dict(raw, dict_size, &mut output).map(|_| ()) {
+                Ok(()) => output.encoded,
+                Err(_) if output.limit_exceeded => {
+                    drop(output);
+                    encode_xz_with_dict(raw, XZ_FALLBACK_DICT_SIZE, Vec::new())?
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    };
     let layout = validate_xz_layout(&encoded)?;
     if layout.dict_size > u64::from(XZ_DEFAULT_DICT_SIZE) {
         return Err(PaktError::new(
@@ -232,6 +210,63 @@ fn encode_xz_with_dict(raw: &[u8], dict_size: u32) -> Result<Vec<u8>, PaktError>
         ));
     }
     Ok(encoded)
+}
+
+fn xz_first_pass_limit(raw_len: u64, dict_size: u32) -> Option<usize> {
+    if dict_size <= XZ_FALLBACK_DICT_SIZE {
+        return None;
+    }
+    // Same whole-brick estimate as the final-size retry rule: the frame
+    // output, XZ workspace, worst-case SHUFFLE bitmap and fixed brick
+    // overhead leave a whole-KiB plaintext budget. Subtract the frame header
+    // and 64 KiB max pad unit to get the inclusive limit in encoded bytes.
+    let workspace_kib = u64::from(lzma2_get_memory_usage(dict_size).max(dict_size.div_ceil(1024)));
+    let filter_kib = raw_len.div_ceil(64).saturating_mul(8).div_ceil(1024);
+    let fixed_kib = raw_len
+        .div_ceil(1024)
+        .saturating_add(workspace_kib)
+        .saturating_add(filter_kib)
+        .saturating_add(u64::from(CODEC_WORKSPACE_OVERHEAD_KIB));
+    let plaintext_kib = u64::from(M1_LOCAL_DECODER_MEM_KIB).saturating_sub(fixed_kib);
+    Some((plaintext_kib * 1024).saturating_sub(4096 + 65536) as usize)
+}
+
+// XzWriter only appends to its sink. Once a write would exceed the bound,
+// finishing that stream cannot change the dictionary retry decision.
+struct XzCappedOutput {
+    encoded: Vec<u8>,
+    limit: usize,
+    limit_exceeded: bool,
+}
+
+impl Write for XzCappedOutput {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.limit - self.encoded.len() {
+            self.limit_exceeded = true;
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.encoded.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_xz_with_dict<W: Write>(raw: &[u8], dict_size: u32, output: W) -> Result<W, PaktError> {
+    let mut options = XzOptions::with_preset(XZ_ENCODER_PRESET);
+    options.lzma_options.dict_size = dict_size;
+    options.check_type = CheckType::Crc64;
+    options.block_size = None;
+    options.filters.clear();
+    let mut writer = XzWriter::new(output, options)
+        .map_err(|_| codec_err("xz encoder initialization failed"))?;
+    writer
+        .write_all(raw)
+        .map_err(|_| codec_err("xz encoding failed"))?;
+    writer
+        .finish()
+        .map_err(|_| codec_err("xz encoder finish failed"))
 }
 
 pub(crate) fn effective_mem_limit(max_decoder_mem_kib: u32) -> u32 {
@@ -752,6 +787,7 @@ fn crc32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lzma_rust2::LzmaOptions;
 
     fn sample() -> Vec<u8> {
         let mut data = Vec::new();
@@ -902,22 +938,47 @@ mod tests {
     #[test]
     fn xz_retry_respects_budget_at_byte_boundaries() {
         let mib = 1024 * 1024;
-        let raw = 8 * mib;
         let dict = XZ_DEFAULT_DICT_SIZE;
-        let mut lo = 0u64;
-        let mut hi = 16 * mib;
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if xz_should_retry(mid, raw, dict).unwrap() {
-                hi = mid - 1;
-            } else {
-                lo = mid;
+        // Compare the rearranged byte cutoff with the previous final-size
+        // calculation, including both KiB and SHUFFLE-bitmap boundaries.
+        let previous_retry = |encoded_len: u64, raw_len: u64| {
+            (encoded_len + 4096 + 65536).div_ceil(1024)
+                + raw_len.div_ceil(1024)
+                + u64::from(lzma2_get_memory_usage(dict).max(dict.div_ceil(1024)))
+                + (raw_len.div_ceil(64) * 8).div_ceil(1024)
+                + u64::from(CODEC_WORKSPACE_OVERHEAD_KIB)
+                > u64::from(M1_LOCAL_DECODER_MEM_KIB)
+        };
+        for raw in [1, 4 * mib, 8 * mib - 1, 8 * mib, 8 * mib + 1, 16 * mib] {
+            let limit = xz_first_pass_limit(raw, dict).unwrap() as u64;
+            assert!(previous_retry(limit + 1, raw));
+            if limit > 0 {
+                assert!(!previous_retry(limit, raw));
             }
         }
-        assert!(!xz_should_retry(lo, raw, dict).unwrap());
-        assert!(xz_should_retry(lo + 1, raw, dict).unwrap());
-        assert!(xz_should_retry(lo, raw + 1, dict).unwrap());
-        assert!(!xz_should_retry(8 * mib, raw, XZ_FALLBACK_DICT_SIZE).unwrap());
+        assert_eq!(xz_first_pass_limit(16 * mib, dict), Some(0));
+        assert_eq!(xz_first_pass_limit(8 * mib, XZ_FALLBACK_DICT_SIZE), None);
+    }
+
+    #[test]
+    fn xz_cap_includes_the_final_stream_bytes() {
+        let raw = sample();
+        let unbounded = encode_xz_with_dict(&raw, XZ_DEFAULT_DICT_SIZE, Vec::new()).unwrap();
+        assert_eq!(encode_xz(&raw, XZ_DEFAULT_DICT_SIZE).unwrap(), unbounded);
+        for limit in [unbounded.len() - 1, unbounded.len()] {
+            let mut output = XzCappedOutput {
+                encoded: Vec::new(),
+                limit,
+                limit_exceeded: false,
+            };
+            let result = encode_xz_with_dict(&raw, XZ_DEFAULT_DICT_SIZE, &mut output);
+            let fits = limit == unbounded.len();
+            assert_eq!(result.is_ok(), fits);
+            assert_eq!(output.limit_exceeded, !fits);
+            if fits {
+                assert_eq!(output.encoded, unbounded);
+            }
+        }
     }
 
     #[test]
@@ -931,8 +992,11 @@ mod tests {
                 state as u8
             })
             .collect();
-        let legacy = encode_xz_with_dict(&raw, XZ_DEFAULT_DICT_SIZE).unwrap();
+        let legacy = encode_xz_with_dict(&raw, XZ_DEFAULT_DICT_SIZE, Vec::new()).unwrap();
         let encoded = encode_frame_body(M1Codec::Xz, &raw, 8 * 1024 * 1024).unwrap();
+        let unbounded_fallback =
+            encode_xz_with_dict(&raw, XZ_FALLBACK_DICT_SIZE, Vec::new()).unwrap();
+        assert_eq!(encoded, unbounded_fallback);
         let whole_brick_kib = |body: &[u8]| {
             let plaintext = (16 + body.len() as u64).div_ceil(4096) * 4096;
             let workspace =

@@ -2,7 +2,8 @@
 
 > 日期：2026-12-24
 > 范围：`crates/pakt-engine/src/paktlz.rs` 的 FAST（`0x01`）编码器；解码器、PZL1 位流、`docs/spec-pakt-1.md`、`vectors/v0–v9`、22 个冻结错误码均未改。
-> 状态：本地实现并完成快速性能对比与定向测试；未推送、未跑远端 CI。本记录明确区分已测与未做项。
+> 状态：本记录保留当时 D1C1→v2 的快速对比与定向测试口径。v2 随后落于本地 `48e259eb3bc6ada2a3fc0a43e4c78fad55f54c96`；本记录没有 D1C1→v2 的正式 ABBA 或远端 CI。
+> 以该提交为基线的后续三路对比见 [PaktLZ v2 基线三种 codec 复测](PaktLZ-v2基线三种Codec性能与兼容性复测-v1.md)，两批指标不可直接拼接。
 
 ## 1. 结论
 
@@ -55,7 +56,7 @@
 - 正式 5 次交替 ABBA（`ab_runner.py` / `ab_analyze.py`）与原始 JSON 落 `docs/bench-results/pakt-engine/`；`ab_runner.py` 当前可能校验压缩字节一致，需按“编码输出可变”调整。
 - 编码峰值内存/RSS、全量 workspace tests、clippy `-D warnings`、release smoke、Rust/Python v0–v9 全量向量、Windows `actionlint`、WSL 交叉复核与远端 CI。
 - 解码吞吐 real −4.4% 是否稳定（需多批交错复测，区分共享机噪声 vs 编码后数据布局变化）。
-- 本地提交与推送（推送前需用户确认）。
+- 当时尚未提交或推送；v2 随后形成了上文所列本地基线提交。
 
 ## 5. 后续可选方向
 

@@ -1,6 +1,6 @@
 # `pakt-engine` 开发指南 v1
 
-> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）+ S4 进度/协作式取消 + 公开 push 式流写入器 + CLI 进度条与 Ctrl+C 取消接入 + PaktLZ FAST v2 编码器结构优化（位流/解码器未变）已落地**，随 workspace `0.0.0-preview.1` 预览版线维护
+> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）+ S4 进度/协作式取消 + 公开 push 式流写入器 + CLI 进度条与 Ctrl+C 取消接入 + PaktLZ FAST v2 及后续编解码热路径优化（位流未变）已落地**，随 workspace `0.0.0-preview.1` 预览版线维护
 > 日期：2026-12-24
 > 适用对象：`pakt-engine` 内部维护者、`pakt-cli` 维护者、Opakt（`opakt-bridge`）及其他外部 Rust 消费者
 > 参考：`docs/pakt-engine-API化改造参考方案-v1.md`、`docs/spec-pakt-1.md`、`docs/工程质量标准-v1.md`、`docs/backlog.md`、`docs/pakt-engine-S2实施与证据记录-v1.md`、`docs/pakt-engine-S3实施与证据记录-v1.md`、`docs/pakt-engine-API补遗实施与证据记录-v1.md`、`docs/pakt-engine-S4与公开push写入器实施与证据记录-v1.md`、`docs/CLI进度条与取消接入实施与证据记录-v1.md`
@@ -781,3 +781,4 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 | v1.4 | 2026-12-24 | S4 与公开 push 流写入器：新增进度/取消控制类型与 `EngineError::Cancelled`、全部 `*_with_control` 受控入口、`PackEntry`/`PushArchiveWriter`；既有签名/错误码/归档字节不变；补 `--s4-ops` smoke、`s4_public_api.rs`、阶段语义与取消副作用边界 |
 | v1.5 | 2026-12-24 | CLI 进度条与取消接入：7 个命令 `--progress`/`--no-progress`、TTY stderr 自动进度条、`run_with_cancel`/`cli::run_with_cancel`、bin 目标 `signal_handler.rs`（SIGINT + Windows SIGBREAK、第二次强退 `_exit(130)`）；`pakt` CLI `Cancelled` 映射由暂定 2 调整为 **130**，smoke 仍为 2；测试基线升至 378/384，补双端 A/B 与证据记录 |
 | v1.6 | 2026-12-24 | PaktLZ FAST v2 编码器结构优化：自适应链早停（16/16）、rep 优先偏置 1B、最小匹配 5B、匹配前缀索引 24B、lazy 阈值 48、跳过步长上限 256、rANS 精确倒数除法、移除预取与运行时实验配置；位流/解码器/向量不变，旧解码器可解；oracle 摘要更新为 `3fdf1938…00abd6`，证据见 [PaktLZ-FAST-v2优化实施与证据记录-v1.md](PaktLZ-FAST-v2优化实施与证据记录-v1.md)（未做 WSL 复核与正式 5 次 ABBA，见记录边界） |
+| v1.7 | 2026-12-24 | 以 `48e259e` 为基线优化 PaktLZ FAST 编码及共享 PZL1 解码，提前停止注定回退的 XZ 8 MiB 字典尝试；Zstd 保持原实现。新增可复跑的三路帧/CLI 配对对比、原始样本及双向交叉读，见 [PaktLZ v2 基线三种 codec 复测](PaktLZ-v2基线三种Codec性能与兼容性复测-v1.md)。 |
