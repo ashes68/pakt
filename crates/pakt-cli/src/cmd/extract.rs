@@ -8,9 +8,8 @@
 use crate::cmd::{parse_read_options, resolve_secret, set_once};
 use crate::error::CliError;
 use crate::fsutil::{apply_archive_mode, ns_to_system_time, write_new_atomic_stream};
-use crate::stream::{
-    open_archive_source, verify_archive_source_with_options, ArchiveReader, ManifestFileMeta,
-};
+use crate::paths::open_archive_source;
+use crate::stream::{verify_archive_source_with_options, ArchiveReader, ManifestFileMeta};
 use pakt_spec::error::{ErrorCode, PaktError};
 use pakt_spec::name_policy::{path_key, NAME_POLICY_LOOSE};
 use std::fs;

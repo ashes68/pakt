@@ -1,10 +1,10 @@
 //! Deterministic robustness checks of the real rekey planner and writer.
 //! Only synthetic, small plaintext archives are used; no filesystem is touched.
 
-use pakt_cli::archive::Secret;
 use pakt_cli::rekey::{write_rekey_archive, RekeyOptions, RekeySummary};
-use pakt_cli::source::MemorySource;
-use pakt_cli::stream::{verify_archive_source_full, StreamError};
+use pakt_engine::archive::Secret;
+use pakt_engine::source::MemorySource;
+use pakt_engine::stream::{verify_archive_source_full, StreamError};
 use pakt_fuzz::{arg_u64, run, SEED_ARCHIVE_V100};
 use pakt_spec::consts::SUPERBLOCK_TAIL_LEN;
 use std::io::{self, Write};

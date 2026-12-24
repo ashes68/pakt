@@ -6,7 +6,7 @@
 
 use crate::hexutil;
 use crate::vectors::{manifest_text, sha256_hex, VectorFile};
-use pakt_cli::paktlz::{encode_fixture_blocks, FixtureBlock, FixtureToken};
+use pakt_engine::paktlz::{encode_fixture_blocks, FixtureBlock, FixtureToken};
 use pakt_spec::error::{ErrorCode, PaktError};
 
 fn format_err(msg: &'static str) -> PaktError {
@@ -118,7 +118,7 @@ pub fn manifest_text_v2(files: &[VectorFile]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pakt_cli::codec::decode_frame_body;
+    use pakt_engine::codec::decode_frame_body;
 
     fn hex_field(contents: &str, key: &str) -> String {
         let marker = format!("\"{key}\": \"");

@@ -479,12 +479,9 @@ name = "pakt-cli"
 version = "0.0.0-preview.1"
 dependencies = [
  "getrandom",
- "lzma-rust2",
  "pakt-crypto",
- "pakt-filters",
+ "pakt-engine",
  "pakt-spec",
- "sha2 0.10.9",
- "structured-zstd",
  "zeroize",
 ]
 
@@ -494,6 +491,7 @@ version = "0.0.0-preview.1"
 dependencies = [
  "pakt-cli",
  "pakt-crypto",
+ "pakt-engine",
  "pakt-filters",
  "pakt-spec",
  "sha2 0.10.9",
@@ -522,6 +520,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "pakt-engine"
+version = "0.0.0-preview.1"
+dependencies = [
+ "getrandom",
+ "lzma-rust2",
+ "pakt-crypto",
+ "pakt-filters",
+ "pakt-spec",
+ "sha2 0.10.9",
+ "structured-zstd",
+ "zeroize",
+]
+
+[[package]]
+name = "pakt-engine-smoke"
+version = "0.0.0-preview.1"
+dependencies = [
+ "pakt-engine",
+]
+
+[[package]]
 name = "pakt-filters"
 version = "0.0.0-preview.1"
 dependencies = [
@@ -534,6 +553,7 @@ version = "0.0.0-preview.1"
 dependencies = [
  "pakt-cli",
  "pakt-crypto",
+ "pakt-engine",
  "pakt-filters",
  "pakt-spec",
 ]

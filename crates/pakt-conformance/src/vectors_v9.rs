@@ -3,18 +3,18 @@
 
 use crate::hexutil;
 use crate::vectors::{sha256_hex, VectorFile};
-use pakt_cli::archive::{M1PackOptions, Secret};
-use pakt_cli::fec_writer::FecParams;
 use pakt_cli::rekey::{write_rekey_archive, RekeyOptions};
-use pakt_cli::source::MemorySource;
-use pakt_cli::stream::{
-    verify_archive_source_full, M1ArchivePlan, M1StreamEntry, M1StreamMeta, M1StreamingArchive,
-    StreamError, VerifiedSummary,
-};
 use pakt_crypto::hash::{blake3_hash, sb_mac};
 use pakt_crypto::identity::{Identity, PUBLIC_KEY_LEN};
 use pakt_crypto::keyslot::{wrap_recipient_slot_deterministic, RECIPIENT_SLOT_LABEL};
 use pakt_crypto::signature::SigningKeyPair;
+use pakt_engine::archive::{M1PackOptions, Secret};
+use pakt_engine::fec_writer::FecParams;
+use pakt_engine::source::MemorySource;
+use pakt_engine::stream::{
+    verify_archive_source_full, M1ArchivePlan, M1StreamEntry, M1StreamMeta, M1StreamingArchive,
+    StreamError, VerifiedSummary,
+};
 use pakt_spec::consts::{BRICK_DIR_ENTRY_LEN, SUPERBLOCK_MAC_COVERED_LEN, SUPERBLOCK_TAIL_LEN};
 use pakt_spec::error::{ErrorCode, PaktError};
 use pakt_spec::superblock::{select_from_tail, Superblock, SB_FLAG_FEC};

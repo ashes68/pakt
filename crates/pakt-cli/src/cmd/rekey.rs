@@ -3,8 +3,8 @@
 use super::{read_identity_file, read_password_file, read_signing_key, ParsedSecret};
 use crate::error::CliError;
 use crate::fsutil::{ensure_new_output, write_no_replace_stream};
+use crate::paths::open_archive_source;
 use crate::rekey::{prepare_rekey, RekeyOptions};
-use crate::stream::open_archive_source;
 use pakt_crypto::identity::decode_public_key_bech32;
 use std::path::Path;
 use zeroize::Zeroizing;

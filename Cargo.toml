@@ -4,9 +4,11 @@ members = [
     "crates/pakt-spec",
     "crates/pakt-crypto",
     "crates/pakt-filters",
+    "crates/pakt-engine",
     "crates/pakt-conformance",
     "crates/pakt-cli",
     "crates/pakt-fuzz",
+    "crates/pakt-engine-smoke",
 ]
 
 [workspace.package]

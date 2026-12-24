@@ -102,6 +102,36 @@ jobs:
           "$BIN" sign ci-smoke/hello.pakt -o ci-smoke/hello-signed2.pakt --plaintext --sign-key ci-smoke/sign.key
           "$BIN" verify ci-smoke/hello-signed2.pakt --plaintext --trust "$(cat ci-smoke/sign.fp)" | grep -q '^signature_trusted: true$'
 
+      - name: Engine consumer smoke (pakt-engine only, no pakt-cli)
+        run: |
+          cargo build --release --locked -p pakt-engine-smoke
+          BIN=target/release/pakt
+          SMOKE=target/release/pakt-engine-smoke
+          if [ "$RUNNER_OS" = "Windows" ]; then BIN=target/release/pakt.exe; SMOKE=target/release/pakt-engine-smoke.exe; fi
+          mkdir -p ci-smoke/engine-input
+          printf 'hello from engine smoke\n' > ci-smoke/engine-input/hello.txt
+          "$BIN" pack -o ci-smoke/engine-smoke.pakt --plaintext ci-smoke/engine-input
+          "$SMOKE" ci-smoke/engine-smoke.pakt --plaintext --member engine-input/hello.txt --out ci-smoke/engine-out.txt --expect ci-smoke/engine-input/hello.txt | grep -q '^match: ok$'
+          cp ci-smoke/engine-smoke.pakt ci-smoke/engine-tampered.pakt
+          size=$(wc -c < ci-smoke/engine-smoke.pakt | tr -d ' ')
+          mid=$((size / 2))
+          old=$(od -An -tu1 -j "$mid" -N1 ci-smoke/engine-smoke.pakt | tr -d ' ')
+          new=$((255 - old))
+          printf "\\$(printf '%03o' "$new")" | dd of=ci-smoke/engine-tampered.pakt bs=1 seek="$mid" count=1 conv=notrunc status=none
+          if "$SMOKE" ci-smoke/engine-tampered.pakt --plaintext 2> ci-smoke/engine-tamper.err; then
+            echo "tampered archive unexpectedly verified"
+            exit 1
+          fi
+          grep -q 'E_BRICK_AUTH' ci-smoke/engine-tamper.err
+          if cargo tree -p pakt-engine --edges normal --locked | grep -q 'pakt-cli'; then
+            echo "pakt-engine must not depend on pakt-cli"
+            exit 1
+          fi
+          if cargo tree -p pakt-engine-smoke --edges normal --locked | grep -q 'pakt-cli'; then
+            echo "pakt-engine-smoke must not depend on pakt-cli"
+            exit 1
+          fi
+
       - name: Deterministic FEC and rekey fuzz smoke (100k each)
         run: |
           cargo build --profile fuzz --locked -p pakt-fuzz --bin fuzz-fec-table --bin fuzz-fec-repair --bin fuzz-rekey-history

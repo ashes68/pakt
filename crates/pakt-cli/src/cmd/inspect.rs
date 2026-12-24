@@ -2,7 +2,8 @@
 
 use crate::error::CliError;
 use crate::hexutil;
-use crate::stream::{inspect_archive_source, open_archive_source};
+use crate::paths::open_archive_source;
+use crate::stream::inspect_archive_source;
 use std::path::Path;
 
 const USAGE: &str = "usage: pakt inspect ARCHIVE [--all-fields]";

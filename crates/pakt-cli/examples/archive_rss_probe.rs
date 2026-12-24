@@ -117,7 +117,8 @@ fn working_set() -> std::io::Result<(usize, usize)> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use pakt_cli::archive::Secret;
     use pakt_cli::layout::VerifyPhase;
-    use pakt_cli::stream::{open_archive_source, verify_archive_source_observed};
+    use pakt_cli::paths::open_archive_source;
+    use pakt_cli::stream::verify_archive_source_observed;
     use std::path::Path;
 
     let args: Vec<_> = std::env::args_os().collect();

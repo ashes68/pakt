@@ -1,4 +1,4 @@
-use pakt_cli::stream::validate_manifest_against_superblock;
+use pakt_engine::stream::validate_manifest_against_superblock;
 use pakt_fuzz::{
     arg_u64, run, SEED_ARCHIVE_V302, SEED_FRAME_DICT_REF_V301, SEED_MANIFEST_LOOSE,
     SEED_MANIFEST_MIN, SEED_MANIFEST_V300, SEED_SUPERBLOCK_V302,

@@ -2,8 +2,9 @@
 //! One archive per new process; prints a single JSON object on stdout.
 
 use pakt_cli::archive::Secret;
+use pakt_cli::paths::open_archive_source;
 use pakt_cli::pipeline::{single_brick_limit_kib, ReadOptions};
-use pakt_cli::stream::{open_archive_source, verify_archive_source_with_options};
+use pakt_cli::stream::verify_archive_source_with_options;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};

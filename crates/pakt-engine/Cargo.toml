@@ -1,0 +1,24 @@
+[package]
+name = "pakt-engine"
+description = "PAKT-1 archive engine: read, verify and (in progress) write Pakt archives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Exposes `pakt_engine::testutil` (test-only archive builders shared with
+# pakt-cli unit tests). Not part of the public API promise.
+testutil = []
+
+[dependencies]
+pakt-spec = { path = "../pakt-spec" }
+pakt-crypto = { path = "../pakt-crypto" }
+pakt-filters = { path = "../pakt-filters" }
+getrandom = "=0.2.17"
+zeroize = "=1.9.2"
+structured-zstd = "=0.5.0"
+lzma-rust2 = "=0.27.0"
+
+[dev-dependencies]
+sha2 = "=0.10.9"

@@ -8,8 +8,8 @@
 //! temporary file so only the current stripe stays in memory; the PARITY
 //! bricks are appended after all data bricks from that spool.
 
-use crate::fsutil::random_bytes;
 use crate::hexutil;
+use crate::rand::random_bytes;
 use pakt_crypto::fec::parity_mac;
 use pakt_spec::error::{ErrorCode, PaktError};
 use pakt_spec::fec::{

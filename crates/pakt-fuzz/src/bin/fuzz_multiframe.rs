@@ -1,4 +1,4 @@
-use pakt_cli::layout::{decode_single_frame_raw, parse_brick_frames};
+use pakt_engine::layout::{decode_single_frame_raw, parse_brick_frames};
 use pakt_fuzz::{
     arg_u64, run, SEED_BRICK_PLAIN_0, SEED_BRICK_PLAIN_1, SEED_FRAME_HELLO, SEED_FRAME_MANIFEST,
     SEED_SUPERBLOCK_PLAIN,

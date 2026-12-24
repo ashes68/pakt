@@ -2,7 +2,8 @@
 
 use crate::cmd::{parse_read_options, resolve_secret, set_once};
 use crate::error::CliError;
-use crate::stream::{open_archive_source, verify_archive_source_with_options};
+use crate::paths::open_archive_source;
+use crate::stream::verify_archive_source_with_options;
 use std::path::Path;
 
 const USAGE: &str =

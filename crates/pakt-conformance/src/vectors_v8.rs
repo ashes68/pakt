@@ -11,19 +11,19 @@
 
 use crate::hexutil;
 use crate::vectors::{manifest_text, sha256_hex, VectorFile};
-use pakt_cli::archive::{M1PackOptions, Secret, M1_FILE_MODE, M1_MAX_DECODER_MEM_KIB};
-use pakt_cli::codec::M1Codec;
-use pakt_cli::fec_writer::FecParams;
-use pakt_cli::pipeline::ReadOptions;
-use pakt_cli::source::MemorySource;
-use pakt_cli::stream::{
-    verify_archive_source_with_options, ArchiveReader, M1ArchivePlan, M1StreamEntry, M1StreamMeta,
-    M1StreamingArchive,
-};
 use pakt_crypto::fec::parity_mac;
 use pakt_crypto::hash::{blake3_hash, sb_mac};
 use pakt_crypto::merkle::{leaf_hash, merkle_root};
 use pakt_crypto::signature::SigningKeyPair;
+use pakt_engine::archive::{M1PackOptions, Secret, M1_FILE_MODE, M1_MAX_DECODER_MEM_KIB};
+use pakt_engine::codec::M1Codec;
+use pakt_engine::fec_writer::FecParams;
+use pakt_engine::pipeline::ReadOptions;
+use pakt_engine::source::MemorySource;
+use pakt_engine::stream::{
+    verify_archive_source_with_options, ArchiveReader, M1ArchivePlan, M1StreamEntry, M1StreamMeta,
+    M1StreamingArchive,
+};
 use pakt_spec::brick::{BrickHeader, BRICK_FLAG_PARITY};
 use pakt_spec::consts::{
     BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, MAX_BRICK_STORED, SUPERBLOCK_CRC_COVERED_LEN,
@@ -129,10 +129,10 @@ fn format_err(msg: &'static str) -> PaktError {
     PaktError::new(ErrorCode::Format, msg)
 }
 
-fn stream_err(error: pakt_cli::stream::StreamError) -> PaktError {
+fn stream_err(error: pakt_engine::stream::StreamError) -> PaktError {
     match error {
-        pakt_cli::stream::StreamError::Pakt(error) => error,
-        pakt_cli::stream::StreamError::Io(_) => {
+        pakt_engine::stream::StreamError::Pakt(error) => error,
+        pakt_engine::stream::StreamError::Io(_) => {
             format_err("unexpected I/O in in-memory vector writer")
         }
     }

@@ -9,5 +9,6 @@ rust-version.workspace = true
 pakt-spec = { path = "../pakt-spec" }
 pakt-crypto = { path = "../pakt-crypto" }
 pakt-filters = { path = "../pakt-filters" }
+pakt-engine = { path = "../pakt-engine" }
 pakt-cli = { path = "../pakt-cli" }
 sha2 = "=0.10.9"

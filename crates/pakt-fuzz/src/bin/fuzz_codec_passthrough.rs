@@ -1,4 +1,4 @@
-use pakt_cli::codec::{decode_frame_body, encode_frame_body, M1Codec};
+use pakt_engine::codec::{decode_frame_body, encode_frame_body, M1Codec};
 use pakt_fuzz::{arg_u64, run};
 
 const SEED_RAW: &[u8] = b"pakt passthrough codec seed payload for deterministic fuzzing!";

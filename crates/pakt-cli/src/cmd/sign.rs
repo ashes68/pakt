@@ -11,8 +11,9 @@ use crate::cmd::{parse_read_options, read_signing_key, resolve_secret, set_once}
 use crate::error::CliError;
 use crate::fsutil::write_new_atomic_stream;
 use crate::hexutil;
+use crate::paths::open_archive_source;
 use crate::signature::seal_superblock;
-use crate::stream::{open_archive_source, verify_archive_source_with_options_unlocked};
+use crate::stream::verify_archive_source_with_options_unlocked;
 use pakt_spec::consts::SUPERBLOCK_TAIL_LEN;
 use pakt_spec::error::{ErrorCode, PaktError};
 use pakt_spec::signature::SIGNATURE_BLOCK_LEN;

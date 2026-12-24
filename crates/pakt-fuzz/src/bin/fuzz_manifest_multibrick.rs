@@ -1,7 +1,7 @@
-use pakt_cli::archive::{verify_and_open, Secret};
-use pakt_cli::pipeline::{ReadOptions, DESKTOP_READ_WINDOW_BUDGET_KIB};
-use pakt_cli::source::MemorySource;
-use pakt_cli::stream::{verify_archive_source_full, verify_archive_source_with_options};
+use pakt_engine::archive::{verify_and_open, Secret};
+use pakt_engine::pipeline::{ReadOptions, DESKTOP_READ_WINDOW_BUDGET_KIB};
+use pakt_engine::source::MemorySource;
+use pakt_engine::stream::{verify_archive_source_full, verify_archive_source_with_options};
 use pakt_fuzz::{
     arg_u64, run, SEED_ARCHIVE_V100, SEED_ARCHIVE_V302, SEED_MANIFEST_LOOSE, SEED_MANIFEST_MIN,
 };

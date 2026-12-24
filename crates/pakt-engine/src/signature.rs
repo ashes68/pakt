@@ -18,7 +18,11 @@ fn format_err(context: &'static str) -> PaktError {
 /// `flags.bit0=1`. Must be called after KeySlot unlock and before `sb_mac`
 /// verification so T22 signed-owned failures surface as `E_FORMAT` or
 /// `E_SIGNATURE` rather than `E_SB_MAC`. Returns the verified fingerprint.
-pub(crate) fn verify_signed_superblock<S: BrickSource + ?Sized>(
+///
+/// Transitional seam for `pakt-cli`'s `rekey`/`repair` modules (not part of
+/// the v0 public surface).
+#[doc(hidden)]
+pub fn verify_signed_superblock<S: BrickSource + ?Sized>(
     source: &S,
     sb: &Superblock,
     sb_bytes: &[u8],
@@ -54,7 +58,11 @@ pub(crate) fn verify_signed_superblock<S: BrickSource + ?Sized>(
 /// 5405 B SignatureBlock over the final `SB[0..272)`, and return the final
 /// superblock bytes. The caller must already have set `flags`/`signature_*`
 /// consistently with `signer`.
-pub(crate) fn seal_superblock(
+///
+/// Transitional seam for `pakt-cli`'s `rekey`/`sign` glue (not part of the v0
+/// public surface).
+#[doc(hidden)]
+pub fn seal_superblock(
     mut sb: Superblock,
     dek: &[u8; 32],
     signer: Option<&SigningKeyPair>,

@@ -1,26 +1,26 @@
-//! Pakt M0 CLI core: single-file STORE archives with plaintext or password slots.
+//! `pakt` CLI front end.
 //!
-//! Pure archive functions operate on byte slices and return `PaktError`;
-//! command modules handle filesystem I/O, atomic writes and exit codes.
+//! Archive logic lives in `pakt-engine`; this crate keeps argument parsing,
+//! defaults, terminal output, exit codes and the host-side helpers that have
+//! not moved into the engine yet (`fsutil`, `repair`, `rekey`).
+//!
+//! The `pakt_cli::{archive, codec, ...}` module paths below are re-exports
+//! kept for compatibility with existing tests, `pakt-conformance` and
+//! `pakt-fuzz`; new code should depend on `pakt-engine` directly.
 
 #![forbid(unsafe_code)]
 
-pub mod archive;
 pub mod cli;
 pub mod cmd;
-pub mod codec;
 pub mod error;
-pub mod fec_writer;
 pub mod fsutil;
-pub mod hexutil;
-pub mod layout;
-pub mod paktlz;
-pub mod pipeline;
+pub mod paths;
 pub mod rekey;
 pub mod repair;
-pub mod signature;
-pub mod source;
-pub mod stream;
+
+pub use pakt_engine::{
+    archive, codec, fec_writer, hexutil, layout, paktlz, pipeline, signature, source, stream,
+};
 
 #[cfg(test)]
-pub mod testutil;
+pub use pakt_engine::testutil;

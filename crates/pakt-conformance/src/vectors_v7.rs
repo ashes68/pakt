@@ -10,13 +10,13 @@
 
 use crate::hexutil;
 use crate::vectors::{manifest_text, sha256_hex, VectorFile};
-use pakt_cli::archive::Secret;
-use pakt_cli::archive::{M1PackOptions, M1_DIR_MODE, M1_FILE_MODE, M1_MAX_DECODER_MEM_KIB};
-use pakt_cli::codec::M1Codec;
-use pakt_cli::stream::{
+use pakt_crypto::signature::SigningKeyPair;
+use pakt_engine::archive::Secret;
+use pakt_engine::archive::{M1PackOptions, M1_DIR_MODE, M1_FILE_MODE, M1_MAX_DECODER_MEM_KIB};
+use pakt_engine::codec::M1Codec;
+use pakt_engine::stream::{
     ArchiveReader, M1ArchivePlan, M1StreamEntry, M1StreamMeta, M1StreamingArchive,
 };
-use pakt_crypto::signature::SigningKeyPair;
 use pakt_spec::consts::{
     SUPERBLOCK_CRC_COVERED_LEN, SUPERBLOCK_CRC_OFFSET, SUPERBLOCK_LEN, SUPERBLOCK_TAIL_LEN,
 };
@@ -83,10 +83,10 @@ fn format_err(msg: &'static str) -> PaktError {
     PaktError::new(ErrorCode::Format, msg)
 }
 
-fn stream_err(error: pakt_cli::stream::StreamError) -> PaktError {
+fn stream_err(error: pakt_engine::stream::StreamError) -> PaktError {
     match error {
-        pakt_cli::stream::StreamError::Pakt(error) => error,
-        pakt_cli::stream::StreamError::Io(_) => {
+        pakt_engine::stream::StreamError::Pakt(error) => error,
+        pakt_engine::stream::StreamError::Io(_) => {
             format_err("unexpected I/O in in-memory vector writer")
         }
     }
@@ -146,13 +146,13 @@ fn build_signed_archive(
         writer.end_file().map_err(stream_err)?;
     }
     let (archive, _summary) = writer.finish().map_err(stream_err)?;
-    let source = pakt_cli::source::MemorySource::new(&archive);
-    let verified = pakt_cli::stream::verify_archive_source_with_options(
+    let source = pakt_engine::source::MemorySource::new(&archive);
+    let verified = pakt_engine::stream::verify_archive_source_with_options(
         &source,
         archive.len() as u64,
         Secret::Plaintext,
         None,
-        pakt_cli::pipeline::ReadOptions::sequential(),
+        pakt_engine::pipeline::ReadOptions::sequential(),
     )?;
     if verified.signature_fingerprint != Some(key.fingerprint()) {
         return Err(format_err("v7 vector signature fingerprint missing"));

@@ -1,0 +1,11 @@
+[package]
+name = "pakt-engine-smoke"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Standalone consumer of the pakt-engine v0 read API (must not depend on pakt-cli)"
+
+[dependencies]
+pakt-engine = { path = "../pakt-engine" }

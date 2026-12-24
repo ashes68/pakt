@@ -1,5 +1,5 @@
-use pakt_cli::codec::{decode_frame_body, decode_frame_body_with_dict};
-use pakt_cli::paktlz::{
+use pakt_engine::codec::{decode_frame_body, decode_frame_body_with_dict};
+use pakt_engine::paktlz::{
     decode, encode_fast_with_dict, encode_fixture_blocks, FixtureBlock, FixtureToken,
 };
 use pakt_fuzz::{arg_u64, run};

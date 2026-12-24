@@ -46,7 +46,6 @@ use pakt_spec::signature::SIGNATURE_BLOCK_LEN;
 use pakt_spec::superblock::{
     select_from_tail, Superblock, SB_FLAG_FEC, SB_FLAG_PLAINTEXT, SB_FLAG_SIGNED,
 };
-use std::fs;
 use std::io::Write;
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -80,15 +79,6 @@ impl From<PaktError> for StreamError {
 impl From<std::io::Error> for StreamError {
     fn from(value: std::io::Error) -> Self {
         Self::Io(value)
-    }
-}
-
-impl From<StreamError> for crate::error::CliError {
-    fn from(value: StreamError) -> Self {
-        match value {
-            StreamError::Pakt(err) => crate::error::CliError::from(err),
-            StreamError::Io(err) => crate::error::CliError::io("archive I/O failed", err),
-        }
     }
 }
 
@@ -1117,7 +1107,11 @@ struct UnlockedArchive {
 
 /// Validated keyed repair base: the existing unlock/verify prefix through
 /// manifest/FEC cross-field checks, without touching any brick payloads.
-pub(crate) struct RepairArchive {
+///
+/// Transitional seam for `pakt-cli`'s `repair` module (not part of the v0
+/// public surface; expected to be retired when repair moves into the engine).
+#[doc(hidden)]
+pub struct RepairArchive {
     pub directory: Vec<DirectoryEntry>,
     pub fec_table: FecTable,
     pub dek: Zeroizing<[u8; 32]>,
@@ -1259,7 +1253,10 @@ fn unlock_source<S: BrickSource + ?Sized>(
     })
 }
 
-pub(crate) fn unlock_for_repair<S: BrickSource + ?Sized>(
+/// Transitional seam for `pakt-cli`'s `repair` module (not part of the v0
+/// public surface).
+#[doc(hidden)]
+pub fn unlock_for_repair<S: BrickSource + ?Sized>(
     source: &S,
     file_len: u64,
     secret: Secret<'_>,
@@ -1687,7 +1684,11 @@ pub fn verify_archive_source_with_options<S: BrickSource + ?Sized>(
 
 /// Verify and additionally return the unlocked DEK for `pakt sign` (crate
 /// internal only; never exposed to CLI output).
-pub(crate) fn verify_archive_source_with_options_unlocked<S: BrickSource + ?Sized>(
+///
+/// Transitional seam for `pakt-cli`'s `rekey` and `sign` glue (not part of the
+/// v0 public surface).
+#[doc(hidden)]
+pub fn verify_archive_source_with_options_unlocked<S: BrickSource + ?Sized>(
     source: &S,
     file_len: u64,
     secret: Secret<'_>,
@@ -2228,21 +2229,6 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
         signature_fingerprint,
     };
     Ok((summary, dek))
-}
-
-/// Open a CLI archive path with the historical metadata checks: missing or
-/// non-regular paths map to CLI I/O/argument errors rather than protocol codes.
-pub fn open_archive_source(path: &Path) -> Result<FileSource, crate::error::CliError> {
-    let meta =
-        fs::metadata(path).map_err(|e| crate::error::CliError::io("read archive metadata", e))?;
-    if !meta.is_file() {
-        return Err(crate::error::CliError::arg(
-            "archive path is not a regular file",
-        ));
-    }
-    FileSource::open(path).map_err(|err| {
-        crate::error::CliError::io("open archive", std::io::Error::other(err.to_string()))
-    })
 }
 
 // ---- Positional random-access reader ----

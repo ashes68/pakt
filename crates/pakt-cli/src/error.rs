@@ -54,6 +54,15 @@ impl From<PaktError> for CliError {
     }
 }
 
+impl From<pakt_engine::stream::StreamError> for CliError {
+    fn from(value: pakt_engine::stream::StreamError) -> Self {
+        match value {
+            pakt_engine::stream::StreamError::Pakt(err) => CliError::from(err),
+            pakt_engine::stream::StreamError::Io(err) => CliError::io("archive I/O failed", err),
+        }
+    }
+}
+
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)

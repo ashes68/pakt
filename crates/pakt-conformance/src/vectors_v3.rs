@@ -7,9 +7,9 @@
 
 use crate::hexutil;
 use crate::vectors::{manifest_text, sha256_hex, VectorFile};
-use pakt_cli::archive::{M1PackOptions, Secret, M1_FILE_MODE};
-use pakt_cli::codec::M1Codec;
-use pakt_cli::stream::{
+use pakt_engine::archive::{M1PackOptions, Secret, M1_FILE_MODE};
+use pakt_engine::codec::M1Codec;
+use pakt_engine::stream::{
     validate_manifest_against_superblock, ArchiveReader, M1ArchivePlan, M1StreamEntry,
     M1StreamMeta, M1StreamingArchive,
 };
@@ -613,10 +613,10 @@ fn build_v301() -> Result<VectorFile, PaktError> {
     })
 }
 
-fn stream_err_to_pakt(err: pakt_cli::stream::StreamError) -> PaktError {
+fn stream_err_to_pakt(err: pakt_engine::stream::StreamError) -> PaktError {
     match err {
-        pakt_cli::stream::StreamError::Pakt(e) => e,
-        pakt_cli::stream::StreamError::Io(_) => format_err("v3 stream I/O failed"),
+        pakt_engine::stream::StreamError::Pakt(e) => e,
+        pakt_engine::stream::StreamError::Io(_) => format_err("v3 stream I/O failed"),
     }
 }
 
@@ -681,8 +681,8 @@ fn build_v302() -> Result<VectorFile, PaktError> {
     if summary.total_bricks != 3 || summary.manifest_brick != 2 {
         return Err(format_err("v3 archive brick layout mismatch"));
     }
-    let source = pakt_cli::source::MemorySource::new(&archive);
-    pakt_cli::stream::verify_archive_source_full(
+    let source = pakt_engine::source::MemorySource::new(&archive);
+    pakt_engine::stream::verify_archive_source_full(
         &source,
         archive.len() as u64,
         Secret::Plaintext,
@@ -700,7 +700,7 @@ fn build_v302() -> Result<VectorFile, PaktError> {
     }
 
     let sb = select_from_tail(&archive[archive.len() - SUPERBLOCK_TAIL_LEN..])?.superblock;
-    let manifest_bytes = pakt_cli::layout::read_manifest_bytes(&source, &sb, &V3_DEK)?;
+    let manifest_bytes = pakt_engine::layout::read_manifest_bytes(&source, &sb, &V3_DEK)?;
     let members_json = paths
         .iter()
         .zip(payloads.iter())
