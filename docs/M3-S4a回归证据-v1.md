@@ -33,11 +33,11 @@
 
 | 项 | S4a 判断 | 当前证据与边界 |
 |---|---|---|
-| **A1：M2 兼容及默认字节** | **原始基线冻结夹具复验通过** | `git diff f41d33f HEAD -- docs/spec-pakt-1.md vectors/v0 … vectors/v6 crates/pakt-spec/src/error.rs` 所列冻结路径无差异。v0–v6 双实现复跑；V6.00/V6.01 在固定元数据下逐字节重生成 M2 明文 STORE、无签名/无 FEC 的默认哈希和退出夹具；V3.02 覆盖 DICTS/SOLID 归档。`competition_reproduces_whole_archive_with_fixed_metadata`、`parallel_verify_matches_sequential_across_codecs_filters_and_dict_solid`、`cli_threads_validate_and_match_single_thread_outputs`、`selected_member_extraction_ignores_unrelated_brick_tamper` 通过。M2 的 239 项是历史计数，两端本次执行的是现行整个 workspace，不以新计数冒充对旧测试清单逐名比对。不将 v7 签名夹具当作 M2 默认夹具，也不声称随机元数据的两次生产打包天然字节相同。22 个错误码不变，下表逐码核对。 |
+| **A1：M2 兼容及默认字节** | **冻结夹具与当前 CLI 默认回归通过** | `git diff f41d33f HEAD -- docs/spec-pakt-1.md vectors/v0 … vectors/v6 crates/pakt-spec/src/error.rs` 所列冻结路径无差异。v0–v6 双实现复跑；V6.00/V6.01 在固定元数据下逐字节重生成 M2 明文 STORE、无签名/无 FEC 的默认哈希和退出夹具；V3.02 覆盖 DICTS/SOLID 归档。`competition_reproduces_whole_archive_with_fixed_metadata`、`parallel_verify_matches_sequential_across_codecs_filters_and_dict_solid`、`cli_threads_validate_and_match_single_thread_outputs`、`selected_member_extraction_ignores_unrelated_brick_tamper` 通过。M2 的 239 项是历史计数，两端本次执行的是现行整个 workspace，不以新计数冒充对旧测试清单逐名比对。不将 v7 签名夹具当作 M2 默认夹具，也不声称随机元数据的两次生产打包天然字节相同。22 个错误码不变，下表逐码核对。 |
 | **A2：SignatureBlock、双签与信任** | **功能/互操作证据齐备** | E-M3-03；v7.00–v7.06、`structural_mutations_map_to_format`、`deterministic_double_signature_verifies_and_both_sigs_are_required`、`cli_pack_sign_key_verify_trust_list_extract_inspect`、`cli_sign_preserves_fields_is_deterministic_and_validates_input`、`cli_signed_tamper_and_error_order`。覆盖 5405 B、算法条目顺序/长度、指纹、双签、任一失败/结构错误区分、signed T22、确定性重签及 `--trust` 不替代验签。Windows 入口百万轮；锁定 `ed25519-dalek=3.0.0` / `ml-dsa=0.1.3`，`cargo metadata` 声明 MSRV 1.85 / 1.87，workspace 声明 1.89；双平台实编是 Rust 1.100.1，未单独用 1.89 编译。签名不防整档回滚或截断。 |
 | **A3：FEC/repair** | **功能/互操作证据齐备；正常路径开销见下文** | E-M3-04；`rs_normative_single_byte_vectors_and_matrix`（两个规范例）、`rs_encode_and_erase_decode_round_trip_for_representative_k_r`、`rs_rejects_too_many_erasures_and_bad_shapes`、`fec_verify_rejects_table_canon_and_manifest_cross_field_refs`、`fec_solid_group_is_one_segment_and_excludes_dictionary_brick`、`pack_fec_4_2_layout_parity_mac_signature_and_password_combos`；v8.00–v8.05 及两个入口各百万轮。`repair_no_key_structural_roundtrip_and_failure_matrix` / `repair_keyed_locates_and_restores_every_damage_class` / `repair_keyed_failure_mapping_preserves_original` 核对原地修既有砖、超 r 拒绝、失败保留原档及有密钥认证。FEC 默认关，显式开启；无密钥只处理已定位擦除，不证明真实性或识别静默位翻转；有密钥以 AEAD 定位并验 `parity_mac`，完成后正常校验。预算行为断言通过；下文的体积/耗时只适用于已采样夹具，不外推峰值内存。 |
 | **A4：rekey 与历史槽清零** | **功能/互操作证据齐备；未注入系统层故障** | E-M3-05；v9.00–v9.06；`password_rotation_preserves_dek_and_older_credentials_only_open_history`、`recipient_rotation_checks_every_new_slot_and_password_interoperation`、`cli_rekey_requires_explicit_signature_decision_and_preserves_fec`、`cli_rekey_rotates_between_password_and_multiple_recipients`、`shred_zeroes_all_ancestor_slots_and_only_those_bytes`、`shred_rejects_deep_ancestor_damage_before_the_first_write`。验证 DEK 与数据/清单砖不变、复制目录/FEC、签名重签或显式丢弃、旧凭据默认仍可用历史代、双开关仅对新 OUT 的已验证祖先槽写零、新凭据仍可用。显式凭据；同目录临时文件 `sync_all` 后硬链接无覆盖发布；已测试竞争目标和注入写入失败。清零不是物理擦除，不擦源/备份/快照/SSD/COW 残留，不防回滚，不补救已泄露的 DEK。 |
-| **A5：默认/性能/资源** | **基线证据已整理；Windows 启动差异仍待处置** | S4a 原始 STORE fixture、G1（显式 PaktLZ codec-only 基准）、desktop KDF、四项整砖堆峰值等仍按原口径有效；G1 不是无参数 CLI 默认的证据。54.6 MB 默认哈希 PaktLZ 中位未越线；无哈希 PaktLZ/XZ 后续定向复查中，XZ 单成员 t4 历史中位 −7.42%，同批原版/探针复核未再出现该中位降幅，仍有单轮越线。10 GiB 同一重建 STORE 档五轮对照已完成，三项原始提取中位越线；分段复查中单成员 t1 中位不再越线，单成员 t2 的原版墙钟复查仍越线（−5.23%），边界探针及 `--version` 对照把主要差异定位到 Rust `main` 前；全量 t2 分段样本的主要差异在同步段，随后无探针、仅跑全量 t2 的五轮中未复现（+0.11%，0/5 对越线）；新功能正常路径耗时/体积基线已补（55 条）。 |
+| **A5：默认/性能/资源** | **默认功能回归通过；Windows 启动差异仍待处置** | S4a 原始 STORE fixture、G1（显式 PaktLZ codec-only 基准）、desktop KDF、四项整砖堆峰值等仍按原口径有效；G1 不是无参数 CLI 默认的证据。54.6 MB 默认哈希 PaktLZ 中位未越线；无哈希 PaktLZ/XZ 后续定向复查中，XZ 单成员 t4 历史中位 −7.42%，同批原版/探针复核未再出现该中位降幅，仍有单轮越线。10 GiB 同一重建 STORE 档五轮对照已完成，三项原始提取中位越线；分段复查中单成员 t1 中位不再越线，单成员 t2 的原版墙钟复查仍越线（−5.23%），边界探针及 `--version` 对照把主要差异定位到 Rust `main` 前；全量 t2 分段样本的主要差异在同步段，随后无探针、仅跑全量 t2 的五轮中未复现（+0.11%，0/5 对越线）；新功能正常路径耗时/体积基线已补（55 条）。默认切换后的 CLI 功能回归见 S4a-03。 |
 | **A6：文档/CI/交接** | **S4a 证据已整理；M3 未签核** | 上文 CI 只对应 `aef7d0d`，不能代替最终候选 CI 或 A5 性能判断；S4b 另行记录。 |
 
 ## 22 个冻结错误码：运行时断言
@@ -75,7 +75,13 @@ M3 补充：`fec_verify_rejects_table_canon_and_manifest_cross_field_refs` 覆�
 
 ### S4a-01：原始基线事实（仅适用于 `aef7d0d`）
 
-S4a 原全量门禁基线为 `aef7d0d`：当时普通 CLI 未指定 `--codec` 且未启用 `--compete` 会选 STORE；BALANCED 档设计默认是 XZ。代码基线和 V6.00/V6.01 冻结夹具记录的是该历史行为：V6 是固定元数据的明文 STORE fixture，不是无参数 CLI 当前默认的证据。E-M3-01.1 只澄清了当时的口径；后续默认行为的变更不由原始基线证明。`--compete` 的 STORE 内部基线与 XZ BALANCED 设计档未变。
+S4a 原全量门禁基线为 `aef7d0d`：当时普通 CLI 未指定 `--codec` 且未启用 `--compete` 会选 STORE；BALANCED 档设计默认是 XZ。代码基线和 V6.00/V6.01 冻结夹具记录的是该历史行为：V6 是固定元数据的明文 STORE fixture，不是无参数 CLI 当前默认的证据。E-M3-01.1 只澄清了当时的口径；用户随后明确要求普通 CLI 默认改为 PaktLZ FAST，变更已登记于 E-M3-01.2 并由 S4a-03 验收。`--compete` 的 STORE 内部基线与 XZ BALANCED 设计档未变。
+
+### S4a-03：普通 CLI 默认切换至 PaktLZ FAST（2026-12-23，本地工作区）
+
+- 变更依据：用户明确选择普通 `pakt pack` 默认采用 PaktLZ FAST；E-M3-01.2 规定仅改 CLI 普通默认。`--codec store` 仍为 STORE；显式 `zstd`/`xz` 不变；`--compete` 未指定 codec 时保留 STORE 内部基线，不因默认切换启用 PaktLZ 字典；库 `M1PackOptions::default()` 不改。
+- 实现与回归：`cmd/pack.rs` 将无 codec 默认分为 ordinary PaktLZ / compete STORE；pack 与根帮助同步。新集成测试 `cli_pack_defaults_to_paktlz_fast_and_preserves_overrides` 检查默认与显式 PaktLZ 的首帧一致、4 MiB 帧与压缩、显式 STORE 8 MiB 帧、竞争模式隐式 STORE/字典回退、verify/extract 往返及 help；大归档物理体积测试显式使用 STORE，保留原测试目的。
+- **Windows 与 WSL 本地门禁**：Windows fmt、定向 CLI 回归 **1/1**、workspace **329 项通过**、Clippy、release 与 Rust/Python 向量 v0–v9 均通过；Python 使用 `.venv` 按 `tools/requirements.txt` 固定版本运行。WSL fmt、workspace **334 项通过**、Clippy、release 与 Rust/Python 向量 v0–v9 均通过；WSL Python 环境和包仅置于 `target/tmp`。三个既有 CLI 夹具改为显式 `--codec store`，分别保留明文往返、STORE 分帧及实档越过旧内存上限的覆盖，新回归覆盖无参数默认及竞争/显式选择。远端 CI 未运行。A5 读侧性能复查仍未关闭，M3 尚未签核。冻结规范、向量、错误码、依赖与归档读取兼容不变；未提交/推送。
 
 ### S4a-04：PaktLZ / Zstd / XZ CLI 横向实测（2026-12-23）
 
@@ -88,7 +94,7 @@ S4a 原全量门禁基线为 `aef7d0d`：当时普通 CLI 未指定 `--codec` �
 | XZ | 4,619.03 | 166.93 | 335.35 | 5,280,975 |
 
 - 在这份语料上，Zstd pack 中位约比 PaktLZ 快 **14.6×**，但归档大 **1.59%**；verify/extract 分别快约 **1.23× / 1.40×**。XZ 相比 PaktLZ 归档小 **6.93%**，但 pack 慢约 **2.81×**，verify/extract 慢约 **2.12× / 2.43×**；XZ 相比 Zstd 归档小 **8.39%**，pack 慢约 **41.1×**。
-- 这些是含进程启动和 I/O 的 CLI wall time，不是纯 codec 吞吐；未清缓存，宿主负载不受控。结论只针对本机、此语料和显式 codec，不推广到所有数据。基准不启用 `--compete`，也不证明 PaktLZ FAST 在通用语料上整体最优。
+- 这些是含进程启动和 I/O 的 CLI wall time，不是纯 codec 吞吐；未清缓存，宿主负载不受控。结论只针对本机、此语料和显式 codec，不推广到所有数据。基准不启用 `--compete`，也不证明 PaktLZ FAST 的新默认在通用语料上整体最优。
 
 ### S4a-02：A5 Windows 性能与资源补证（2026-12-23）
 

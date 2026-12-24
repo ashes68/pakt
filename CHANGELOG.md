@@ -4,9 +4,15 @@
 
 ## M3（2026-12-23 ~ ）— 安全能力首批：签名 / FEC·repair / rekey
 
+### CLI 默认切换：PaktLZ FAST（2026-12-23，本地工作区）
+
+- 普通 `pakt pack` 在未指定 `--codec` 且未启用 `--compete` 时默认采用 `0x01 PaktLZ FAST`；显式 `--codec store` 仍不压缩，显式 codec 行为不变。`--compete` 未指定 codec 时继续以 STORE 为内部基线并由逐帧竞争决定，不默认启用字典。
+- 新增 CLI 回归覆盖默认/显式 PaktLZ、STORE、竞争回退与 verify/extract 往返；Windows fmt、workspace 329 tests、Clippy `-D warnings`、release 和 Rust v0–v9 均通过。`M1PackOptions::default()`、冻结格式/向量/错误码/依赖不变；未提交或推送。
+
 ### PaktLZ / Zstd / XZ CLI 横向实测（2026-12-23，本地 Windows）
 
 - 同一 13,652,786 B 冻结语料、当前 release CLI、三种 codec 各 5 轮交替；pack / verify / extract 中位和完整样本见 `docs/bench-results/m3/m3-s4a-codec-compare-20261223.json`。PaktLZ FAST 归档 5,674,287 B、Zstd 5,764,399 B、XZ 5,280,975 B；PaktLZ pack 比 Zstd 慢约 14.6×，XZ 归档比 PaktLZ 小 6.93% 但 pack 慢约 2.81×。含启动和 I/O，只代表该语料/本机，不是纯 codec 吞吐或普遍排序。所有提取哈希与输入一致。
+- 同步复查并标注 `docs/规划实现差异核查与处置-v1.md` 中被 E-M3-01.2 取代的旧 STORE 默认结论；旧测试隐含 STORE 帧大小的断言已改显式 STORE。
 
 ### M3-S3e `rekey` 一致性验证（2026-12-23）
 

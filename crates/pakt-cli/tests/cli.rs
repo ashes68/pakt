@@ -128,7 +128,18 @@ fn cli_plaintext_pack_inspect_verify_extract() {
     let archive_s = archive.to_str().unwrap();
     let input_s = input.to_str().unwrap();
 
-    let out = run(&["pack", "-o", archive_s, "--plaintext", input_s], &[]);
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            archive_s,
+            "--plaintext",
+            "--codec",
+            "store",
+            input_s,
+        ],
+        &[],
+    );
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert!(archive.exists());
 
@@ -500,6 +511,8 @@ fn cli_large_file_splits_into_multiple_frames_and_roundtrips() {
             "-o",
             archive_s,
             "--plaintext",
+            "--codec",
+            "store",
             input.to_str().unwrap(),
         ],
         &[],
@@ -1010,6 +1023,86 @@ fn cli_codec_store_zstd_xz_roundtrip_and_argument_errors() {
 }
 
 #[test]
+fn cli_pack_defaults_to_paktlz_fast_and_preserves_overrides() {
+    use pakt_cli::archive::Secret;
+    use pakt_cli::layout::read_brick;
+    use pakt_cli::source::FileSource;
+    use pakt_cli::stream::ArchiveReader;
+    use pakt_crypto::brick::open_brick;
+    use pakt_spec::consts::{CODEC_ID_PAKTLZ, CODEC_ID_STORE};
+    use pakt_spec::frame::FrameHeader;
+
+    let dir = TestDir::new("pack-default-codec");
+    let input = dir.path().join("payload.bin");
+    let data = b"pakt default codec regression\n".repeat(1024);
+    fs::write(&input, &data).unwrap();
+
+    let pack = |tag: &str, flags: &[&str]| {
+        let archive = dir.path().join(format!("{tag}.pakt"));
+        let mut args = vec!["pack", "-o", archive.to_str().unwrap(), "--plaintext"];
+        args.extend_from_slice(flags);
+        args.push(input.to_str().unwrap());
+        let out = run(&args, &[]);
+        assert!(out.status.success(), "{tag}: {}", stderr(&out));
+        (archive, stderr(&out))
+    };
+    let first_frame = |archive: &Path| {
+        let source = FileSource::open(archive).unwrap();
+        let reader = ArchiveReader::open(&source, source.len(), Secret::Plaintext).unwrap();
+        let sb = reader.superblock();
+        let (handle, payload) = read_brick(&source, sb, 0).unwrap();
+        let opened = open_brick(&[0; 32], &handle.header, &payload).unwrap();
+        let (header, header_len) =
+            FrameHeader::decode_m1(&opened, sb.max_frame_raw.into()).unwrap();
+        let end = header_len + usize::try_from(header.body_len).unwrap();
+        (sb.max_frame_raw, header, opened[..end].to_vec())
+    };
+
+    let (default, _) = pack("default", &[]);
+    let (explicit, _) = pack("explicit", &["--codec", "paktlz"]);
+    let actual = first_frame(&default);
+    assert_eq!(actual.0, 4 * 1024 * 1024);
+    assert_eq!(actual.1.codec_id, CODEC_ID_PAKTLZ);
+    assert_eq!(actual.1.raw_len, data.len() as u64);
+    assert!(actual.1.body_len < actual.1.raw_len);
+    // Archive timestamps/UUIDs are generated normally; compare the frame bytes.
+    assert_eq!(actual, first_frame(&explicit));
+
+    let (store, _) = pack("store", &["--codec", "store"]);
+    let stored = first_frame(&store);
+    assert_eq!(stored.0, 8 * 1024 * 1024);
+    assert_eq!(stored.1.codec_id, CODEC_ID_STORE);
+    assert_eq!(stored.1.body_len, stored.1.raw_len);
+
+    let (compete, note) = pack("compete", &["--compete", "--dict", "auto"]);
+    let (old_compete, _) = pack("compete-store", &["--compete", "--codec", "store"]);
+    assert!(note.contains("--dict auto requires --codec paktlz or --codec zstd"));
+    let competition = first_frame(&compete);
+    assert_eq!(competition.0, 8 * 1024 * 1024);
+    assert_eq!(competition, first_frame(&old_compete));
+
+    let out = run(&["verify", default.to_str().unwrap(), "--plaintext"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let dest = dir.path().join("out");
+    let out = run(
+        &[
+            "extract",
+            default.to_str().unwrap(),
+            "-C",
+            dest.to_str().unwrap(),
+            "--plaintext",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(fs::read(dest.join("payload.bin")).unwrap(), data);
+
+    let help = run(&["pack", "--help"], &[]);
+    assert!(help.status.success());
+    assert!(stdout(&help).contains("--codec defaults to paktlz FAST"));
+}
+
+#[test]
 fn cli_filter_chain_roundtrip_and_argument_errors() {
     let dir = TestDir::new("filters");
     let input_dir = dir.path().join("tree");
@@ -1236,12 +1329,15 @@ fn cli_streaming_archive_over_old_memory_caps_roundtrips() {
     fs::write(&input, &data).unwrap();
     let archive = dir.path().join("big.pakt");
     let archive_s = archive.to_str().unwrap();
+    // Use STORE so the physical archive also exceeds the old 64 MiB cap.
     let out = run(
         &[
             "pack",
             "-o",
             archive_s,
             "--plaintext",
+            "--codec",
+            "store",
             input.to_str().unwrap(),
         ],
         &[],

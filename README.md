@@ -71,7 +71,7 @@ Pakt 是面向 Windows / Linux / Android（仅 64 位）的压缩归档格式：
 $env:PATH = "$env:USERPROFILE\.cargo\bin;" + $env:PATH
 cargo build --release --locked -p pakt-cli
 
-# 明文归档（--codec 可选 store|paktlz|zstd|xz，默认 store；--filter 可重复 ≤8，顺序即帧头顺序）
+# 明文归档（未启用 --compete 时 --codec 默认 paktlz FAST；显式 store 为不压缩；可选 store|paktlz|zstd|xz；--filter 可重复 ≤8）
 target\release\pakt.exe pack -o hello.pakt --plaintext hello.txt
 target\release\pakt.exe pack -o hello-paktlz.pakt --plaintext --codec paktlz hello.txt
 target\release\pakt.exe pack -o hello-zstd.pakt --plaintext --codec zstd hello.txt

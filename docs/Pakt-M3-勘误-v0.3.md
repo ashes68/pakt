@@ -17,6 +17,7 @@
 - 2026-12-23 M3-S3a：E-M3-05 文档冻结，接口复核修正目录条目为 16 B，明确保护模式约束、原子无覆盖发布与收件人公钥侧回读范围；本次仅冻结设计。
 
 - 2026-12-23 M3-S4a：E-M3-01.1 记录当时的 CLI 默认 STORE 与 BALANCED 档默认 XZ；该次仅澄清表述。
+- 2026-12-23：用户明确选定 PaktLZ FAST 作为普通 CLI 默认；E-M3-01.2 登记该有意变更，只替换普通 CLI 默认，不重定义 BALANCED。
 
 ## 1. 基线与适用范围
 
@@ -30,7 +31,7 @@
 
 - M3 首批只包含三项：**M3-S1 签名**、**M3-S2 FEC/repair**、**M3-S3 rekey**；随后 M3-S4 全量回归/签核/交接。其余规格 v0.7 M3 候选全部暂缓并写入 `docs/backlog.md`：Shamir、硬件密钥槽 `slot_kind=5`、CHUNKS/`--dedupe` 实现、追加新砖的增量快照与历史世代视图、COVER 迷雾砖、0x02 HC 编码器、suite 2、PaktCM、`pakt-core`/`pakt-host` 拆 crate、Android/JNI/SAF、macOS/iOS、coverage-guided/24h fuzz、外部审计与发布工程。
 - 默认与兼容不变量（整个 M3 首批必须保持）：
-  1. 未使用 M3 新选项时，官方 `pack` 输出与 M2 默认逐字节一致；既有 v0–v6 与 M2 生成的默认/哈希/字典/固实/多线程归档继续可读。
+  1. 既有 v0–v6 与 M2 生成的默认/哈希/字典/固实/多线程归档继续可读。保持同选项下的既有编码行为；普通 CLI 默认 codec 的显式决策例外见 E-M3-01.2。
   2. `content_hash` 默认开、`--dict auto`/`--dedupe` 默认关、`--threads` 默认 1、`--isolate` 三禁与 `--isolate --dedupe` 的 `E_ARG` 不变；`--dedupe` 在 M3 首批仍为 no-op（不改变字节）。
   3. FEC 与签名默认不启用；新增能力只能由显式选项触发。
   4. 22 个冻结错误码集合与退出码规则不变（不加不改）；`0x16 E_SIGNATURE` 在 M3-S1 补齐运行时触发与负向断言，目标为 22/22 可运行时触发。
@@ -41,6 +42,12 @@
 
 - 依据 [E-M2-04 与 E-M2-04.1](Pakt-M2-勘误-v0.2.md#e-m2-04-帧级竞争编码与默认档)，`aef7d0d` 基线的 `pakt pack` 不传 `--codec` 且未启用 `--compete` 时，CLI 当时沿用 M2 的 `0x00 STORE`；BALANCED 档保留设计默认 `0x11 XZ-PASSTHRU`，不是 CLI 的隐式默认。`--compete` 仍显式启用，写入 `META.tier_id=2`，各帧的实际 codec 仍由竞争结果决定，并不强制使用 XZ。
 - 本条澄清 D-M3-05 的表述，不变更默认值、实现、现有归档字节或冻结向量；V6.00/V6.01 是固定元数据下的明文 STORE 回归夹具。参见 [S4a 默认档回归证据](M3-S4a回归证据-v1.md#s4a-01原始基线事实仅适用于-aef7d0d)。
+
+#### E-M3-01.2 普通 `pack` 默认改为 PaktLZ FAST（2026-12-23）
+
+- 用户明确选择默认压缩，采用已支持的 `0x01 PaktLZ FAST`（`META.tier_id=1`，最大帧 4 MiB、窗口 8 MiB）。未传 `--codec` 且未启用 `--compete` 时，行为与显式 `--codec paktlz` 相同；新归档字节和数据帧布局可与原默认不同。`--dict auto` 仍需显式开启；在此默认下按 PaktLZ 规则处理。
+- 显式 `--codec store` 仍选 `0x00 STORE`，`zstd`、`xz` 等显式选项不变。启用 `--compete` 时保留原候选和 `tier_id=2`；未指定 `--codec` 时保留原内部 STORE 选择（含 `--dict auto` 时的回退），不隐式启用 PaktLZ 字典。BALANCED 设计档仍为 `0x11 XZ-PASSTHRU`。
+- 只切换 CLI 默认；库 `M1PackOptions::default()`、既有归档读取、冻结格式及向量 v0–v9、错误码和依赖不改。回归覆盖默认/显式 PaktLZ 的帧头和压缩 payload 一致、显式 STORE、竞争模式仍用原帧上限和隐式字典回退，以及校验/提取往返。
 
 ### E-M3-02 M3 子步验收与证据口径（M3-S0 冻结）
 
@@ -175,7 +182,7 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
   - 清单砖移到 PARITY 砖之后：`manifest_brick = D + S×r`，`manifest_brick_count` 不变；`total_bricks = D + S×r + M`。目录按砖号升序；generation 1 的砖从偏移 0 按砖号连续排列到 `brick_dir_offset`（含 PARITY 与清单砖）。
   - PARITY 砖头：`brick_index=砖号`、`stored_len=L`、`flags=0x0001`、`reserved=0`；目录条目 `stored_len`/`flags`/`reserved` 与砖头一致，偏移按实际写出位置。Merkle 叶子按 §4.9 对 PARITY `BrickHeader ‖ payload` 计算。
   - 段序固定：砖区 → BrickDirectory → FEC 表（`fec_table_offset = brick_dir_offset + 16×total_bricks`、`fec_table_offset + fec_table_len = key_slots_offset`）→ KeySlot 区 →（如签名）SignatureBlock → 超块主/镜像。`flags.bit1=1`，`fec_table_offset/len/hash` 填实；签名/FEC 可同时使用，签名仍覆盖 `superblock[0..272)`（含 FEC 字段），验签顺序先签名后 `sb_mac`（见 E-M3-03.4）。
-- **默认与兼容**：不加 `--fec` 时 `flags.bit1=0`、无 FEC 表、无 PARITY 砖、`manifest_brick = D`，输出与 M2 默认逐字节一致。`--fec` 可与 `--plaintext`/口令/密钥文件/收件人/`--sign-key`/`--compete`/`--isolate`/`--dedupe`（no-op）/`--dict auto` 同用；`pakt sign` 对已有 FEC 归档按 E-M3-03.3 保留前缀（含 FEC 表）重签，支持无签名或有签名 FEC 归档。
+- **默认与兼容**：不加 `--fec` 时 `flags.bit1=0`、无 FEC 表、无 PARITY 砖、`manifest_brick = D`；按相同元数据和同一 codec 比较旧布局，CLI 默认 codec 的例外见 E-M3-01.2。`--fec` 可与 `--plaintext`/口令/密钥文件/收件人/`--sign-key`/`--compete`/`--isolate`/`--dedupe`（no-op）/`--dict auto` 同用；`pakt sign` 对已有 FEC 归档按 E-M3-03.3 保留前缀（含 FEC 表）重签，支持无签名或有签名 FEC 归档。
 - **编码器内存**：流式打包按条带增量累积 `r × L` 奇偶字节（随最大数据砖长度增长；最坏 `r=8,L=20 MiB` 为 160 MiB）加当前砖缓冲；该内存不是解码契约，不计入 `max_decoder_mem_kib`；仅在显式 `--fec` 时发生。性能/体积声明须等 S2f 按原始 JSON+5 次中位实测，不在 S2a 宣称。
 
 #### E-M3-04.3 CLI 冻结与 `repair` 语义
@@ -345,7 +352,7 @@ offset 48  32  ml_dsa_65_seed[32]（FIPS 204 ξ / ML-DSA-65 32 B 种子）
 - **错误码**：沿用 22 码与现有命名，不新增；各 E-M3-03/04/05 必须列出“触发条件 → 错误码 → 断言测试名”，禁止只断言“失败”。`E_SIGNATURE` 在 M3-S1 前仍仅登记（M2 复核 21/22 运行时显式断言）；S1 完成后更新覆盖表为 22/22 并记录。
 - **向量**：`vectors/v7` 签名、`vectors/v8` FEC/repair、`vectors/v9` rekey，各含 `MANIFEST.txt`、README、独立 Python 复验（不调用 Rust）；`vectors/v0..v6` 与 `docs/spec-pakt-1.md` 原样保留，CI 向量/Python 步骤扩展为 v0–v9。
 - **fuzz**：新增解析面各补入口并运行 ≥10^6 次无 panic（`--profile fuzz`），记录原始输出/耗时/输入数；仅确定性变异口径，不宣称 coverage-guided/24h。
-- **性能/回归**：每步复跑 fmt/clippy/tests/release/向量/Python/deny/audit/actionlint；未使用新选项的默认 `pack` 字节回归（至少 v6 默认哈希夹具与 M2 默认 STORE/PaktLZ/Zstd/XZ 夹具）；G1/KDF/整砖预算/线程证据不退化或复测说明；共享 VM 噪声/热缓存边界披露。
+- **性能/回归**：每步复跑 fmt/clippy/tests/release/向量/Python/deny/audit/actionlint；回归历史 STORE 字节（v6 默认哈希夹具及显式 `--codec store` 路径）和已有 codec，并按 E-M3-01.2 测试当前 CLI 默认与显式 PaktLZ FAST 一致；G1/KDF/整砖预算/线程证据不退化或复测说明；共享 VM 噪声/热缓存边界披露。
 - **文档/推送**：每步更新 `docs/开发进度.md`、README、CHANGELOG、错误码表、`docs/backlog.md`；新行为/边界同步 `docs/M3范围冻结-v1.md` 状态；远程推送前须用户明确确认并记录 CI run ID/结论。
 
 ### E-M3-07 明确暂缓项（回写 backlog，不纳入 M3 首批签核）

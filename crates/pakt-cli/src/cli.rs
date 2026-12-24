@@ -19,6 +19,7 @@ usage:
   pakt bench   codec --input FILE --codec paktlz [--runs N] [--json]
   pakt --help | --version
 
+Without --compete, pack defaults to --codec paktlz (FAST); use --codec store for no compression.
 Password may also be supplied via PAKT_PASSWORD when no secret flag is given (not used by repair or rekey).";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
