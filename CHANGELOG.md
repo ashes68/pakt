@@ -2,6 +2,15 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 未发布 — pakt-engine S1 读侧库化（2026-12-24，本地完成；已本地提交，未推送）
+
+- 新增 workspace crate **`pakt-engine`**：原 `pakt-cli` 的 10 个内核文件（`archive`/`codec`/`fec_writer`/`hexutil`/`layout`/`paktlz`/`pipeline`/`signature`/`source`/`stream`，约 1.41 万行）与 `testutil`、`xz_dict_probe` 示例经 `git mv` 迁入；`#![forbid(unsafe_code)]`，依赖沿用精确 pin。crate 根 re-export **v0 读侧承诺面**：`Secret`、`InspectInfo`、`ReadOptions`/`DEFAULT_READ_THREADS`/`DESKTOP_READ_WINDOW_BUDGET_KIB`、`PaktError`/`ErrorCode`/`StreamError`、`BrickSource`/`MemorySource`/`FileSource`、`inspect_archive_source`、`verify_archive_source_with_options`/`verify_archive_source_full`、`ArchiveReader`/`ManifestFileMeta`、`VerifiedSummary`/`VerifiedSummaryEntry`。
+- `pakt-cli` 薄壳化：只保留 `cli/cmd/error/fsutil/paths/rekey/repair`，`lib.rs` 以 `pub use pakt_engine::{...}` 保留 `pakt_cli::archive` 等旧路径；`open_archive_source` 移到 `paths.rs`、`From<StreamError> for CliError` 回到 `error.rs`；`pakt-conformance` 与 `pakt-fuzz` 改为依赖 `pakt-engine`（仅 `cli::run`/`repair`/`rekey` 保留 `pakt-cli`）。7 组 `#[doc(hidden)] pub` 过渡缝供 `rekey`/`repair`/`sign` 使用，S3 收回。
+- 新增独立消费端 **`crates/pakt-engine-smoke`**（`publish = false`，`Cargo.toml` 只依赖 `pakt-engine`）与公共面集成测试 `crates/pakt-engine/tests/v0_public_api.rs`（3 项）；CI 新增 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** 步骤：正向 inspect/verify/open/list/extract + 字节比对、中点字节篡改 → `E_BRICK_AUTH`、`cargo tree` 两 crate 均不含 `pakt-cli`。
+- 新增面向外部开发者与维护者的 **[`docs/pakt-engine-开发指南-v1.md`](docs/pakt-engine-开发指南-v1.md)**（v0 API 参考、安全四态、错误模型与 22 码、`ReadOptions`/预算、CLI 对应、D-1 发布形态、已知债务、增量扩展 checklist 与迁移纪律、测试门禁）与 [`docs/pakt-engine-S1实施与证据记录-v1.md`](docs/pakt-engine-S1实施与证据记录-v1.md)；README、backlog、实施计划 §6 与参考方案状态同步。
+- 兼容与边界：不改 `docs/spec-pakt-1.md`、`vectors/v0..v9`、22 个错误码、CLI 参数/默认 codec/输出/退出码与第三方依赖版本（`Cargo.lock` 仅内部包条目/依赖关系变化）；`FileSource` I/O 伪装 `E_TRUNCATED` 等已知债务保留到 S2/S3；写侧/提取/签名/repair/rekey 未进 v0 承诺；不做 C ABI/FFI、进度/取消、CLI `--json`；D-1（crates.io / git tag / path）待拍板，当前为本地 path 原型。
+- 门禁与性能：Windows **332 tests**（基线 329 + 3）、WSL Ubuntu-26.04 **337 tests**（基线 334 + 3）全部通过，fmt/clippy/release、Rust 与独立 Python v0–v9、`verify_content_hash.py` 全过；Windows `actionlint` 通过（WSL 未装）。同批 release A/B（Windows + WSL，`tools/bench_engine_s1_ab.py`，5 轮交替，原始 JSON 在 `docs/bench-results/pakt-engine/`）：`--version`、`verify` t1/t2、10 GiB STORE 单成员提取 t2、`pack` 中位差两端均在 ±1.4% 内，无稳定越线、无需 `#[inline]`/回退。已本地提交（代码 `c8882ee` + 文档提交）、未推送，无远端 CI run。
+
 ## v0.0.0-preview.1（2026-12-24，私有源码预发行版）
 
 - 现行发布阶段统一称为「预览版」；更新[路线图与退出条件](docs/路线图与预览版退出条件-v1.md)及[发布说明与检查表](docs/预览版发布说明-v1.md)。本次更名不改变 PAKT-1 格式或兼容承诺。

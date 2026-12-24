@@ -22,9 +22,39 @@ Set-Content -Path hello.txt -Value 'Hello, Pakt' -Encoding UTF8
 
 示例使用 **不加密** 的 `--plaintext`。普通 `pack` 默认使用 PaktLZ FAST；需要不压缩时显式传入 `--codec store`。其他命令见 `pakt --help`。
 
+## 作为 Rust 库使用（`pakt-engine`）
+
+`pakt` CLI 与 Opakt 前端共用的归档引擎位于 [`crates/pakt-engine`](crates/pakt-engine)。v0 公共面覆盖读侧：免密钥 `inspect`、整档 `verify`、`ArchiveReader` 打开/列成员/按成员流式读取；错误为 22 个冻结 `ErrorCode` 的 `PaktError`。库不依赖 `pakt-cli`，仅支持 64 位目标，Rust 最低 `1.92`。
+
+```toml
+[dependencies]
+pakt-engine = { path = "../pakt/crates/pakt-engine" }
+```
+
+```rust
+use pakt_engine::{inspect_archive_source, verify_archive_source_with_options, ArchiveReader, FileSource, ReadOptions, Secret};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let source = FileSource::open(std::path::Path::new("hello.pakt")).expect("open archive");
+    let len = source.len();
+    let _meta = inspect_archive_source(&source, len).expect("unauthenticated metadata");
+    let summary = verify_archive_source_with_options(&source, len, Secret::Plaintext, None, ReadOptions::sequential()).expect("verify whole archive");
+    let reader = ArchiveReader::open(source, len, Secret::Plaintext).expect("open reader");
+    let idx = reader.find_file("hello.txt").expect("member exists");
+    let mut out = Vec::new();
+    reader.stream_file_with_options(idx, &mut out, ReadOptions::sequential()).expect("stream member");
+    assert_eq!(out, std::fs::read("hello.txt")?);
+    let _ = summary.merkle_root;
+    Ok(())
+}
+```
+
+完整 API 契约、安全四态、错误码与"新增功能"维护规则见 **[pakt-engine 开发指南](docs/pakt-engine-开发指南-v1.md)**；只依赖 `pakt-engine` 的独立消费端示例见 [`crates/pakt-engine-smoke`](crates/pakt-engine-smoke)。当前为本地 `path` 原型形态，尚未发布到 crates.io；仓库保持私有，外部发布形态（crates.io / git tag）待定。
+
 ## 文档
 
 - [PAKT-1 格式规范](docs/spec-pakt-1.md) · [M1](docs/Pakt-M1-勘误-v0.1.md) / [M2](docs/Pakt-M2-勘误-v0.2.md) / [M3](docs/Pakt-M3-勘误-v0.3.md) 勘误
+- [pakt-engine 开发指南](docs/pakt-engine-开发指南-v1.md) · [pakt-engine API 化参考方案](docs/pakt-engine-API化改造参考方案-v1.md)
 - [路线图与发布条件](docs/路线图与预览版退出条件-v1.md) · [工程质量标准](docs/工程质量标准-v1.md)
 - [变更日志](CHANGELOG.md) · [开发进度与历史记录](docs/开发进度.md)
 - [安全政策与私密漏洞报告](SECURITY.md)

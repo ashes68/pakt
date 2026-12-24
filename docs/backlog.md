@@ -9,6 +9,8 @@
 > 2026-12-23 M3-S2 更新：**E-M3-04 已冻结；S2a–S2f 已完成本地验收**（Windows/WSL workspace 304/309 tests，Rust 与独立 Python v0–v8 均通过；FEC/repair 两入口各 10^6 次确定性 fuzz `status=ok`；远端 CI 未运行，本次收口改动未提交/未推送）。下表暂缓项不变。
 >
 > M3-S3a–S3b：E-M3-05 已冻结；S3b 内部追加世代核心已完成本地 Windows/WSL Rust 门禁，保留 DEK/砖/清单并复制目录/FEC。Windows 316 tests、WSL 321 tests、Rust v0–v8 通过；WSL Python 缺少 `argon2`，远端 CI 未运行。S3c 已接入 CLI 与无覆盖发布；S3d 已实现新 OUT 的祖先槽清零。S3e 已完成 v9、独立 rekey Python 与百万轮确定性 fuzz，本地 Windows/WSL 门禁通过；下一步 S4a 证据矩阵，S4b 签核及远端 CI 另记。下表暂缓项维持既定范围。
+>
+> 2026-12-24 pakt-engine 更新：用户决定启动 **S1 读侧库化** 并明确 Pakt 后续开源、API 与开发者文档同步维护。S1 已本地完成：`crates/pakt-engine` v0 读侧承诺面（`Secret`/`BrickSource`/`Source`/`ReadOptions`/`inspect`/`verify`/`ArchiveReader`）、`pakt-cli` 薄壳化（`pakt_cli::*` 旧路径 re-export 保留）、独立消费端 `crates/pakt-engine-smoke`、`v0_public_api.rs` 集成测试、CI "Engine consumer smoke" 步骤、开发者文档 [`pakt-engine-开发指南-v1.md`](pakt-engine-开发指南-v1.md) 与实施记录 [`pakt-engine-S1实施与证据记录-v1.md`](pakt-engine-S1实施与证据记录-v1.md)（证据与未做项以该记录为准）。S2（写侧/提取/host 错误统一）、S3（签名/repair/rekey 与收回过渡缝）、S4（进度/取消）**未开工**，按触发条件暂缓；D-1 外部发布形态（crates.io / git tag / path）待拍板。
 
 | 项 | 来源 / 决定 | 归属 | 备注 |
 |---|---|---|---|
@@ -18,7 +20,8 @@
 | 追加新砖的增量快照写入、`list --generation N` 历史世代视图、COVER 迷雾砖、XATTR、`--on-unsafe-name=skip\|rename` | 规格 v0.7 §4.1/§4.6/§4.5；M1 仅只读世代链；M3 首批只做 rekey 元数据新世代 | 后续里程碑 | rekey 不新增数据砖、不做增量快照；历史区引用/分区重叠/`--shred-old-slot` 权衡中与 rekey 相关的边界在 E-M3-05 冻结 |
 | `suite_id=2`（AES-256-GCM） | M0 v0.4 §9 曾列 M1 可选；M1-S0 推迟，M2/M3-S0 未纳入首批 | 后续评估（默认不得产出） | 官方 CLI 仅在显式 `--suite aes` 时产出；当前遇 `suite_id=2` 仍 `E_SUITE_UNSUPPORTED`；不半实现 |
 | PaktLZ-HC（0x02）编码器 / PaktCM | 规格 v0.7 路线；M2 仅实现 0x01 FAST 编码与 0x02 必选解码；M3-S0 不纳入首批 | 后续评估 / 远期 | 0x02 HC 编码器需固定语料体积+解码吞吐双胜证据才允许替换 BALANCED 默认；PaktCM 不在 1.0 前堆叠 |
-| `pakt-engine`：CLI 与 Opakt 共用归档库 | 2026-12-23 已确认方向；详见[实施计划 §6](开发节奏与实施计划-v2.md#6-m3-s4-之后的节奏按规格-v07-路线图但先做范围决策) | M3-S4 之后，按实际集成需求单独立项 | 先在旧实现上完成 A5 复查和基线留证；首步仅拆一个 crate 并接通读侧，之后迁移写侧与高级操作。不自动开工，不与性能修复、`pakt-core` / `pakt-host` 进一步拆分或 FFI 一起做 |
+| `pakt-engine`：CLI 与 Opakt 共用归档库 | 2026-12-23 已确认方向；2026-12-24 用户决策启动 S1（后续开源、API 对外开放、开发者文档同步）；详见[实施计划 §6](开发节奏与实施计划-v2.md#6-m3-s4-之后的节奏按规格-v07-路线图但先做范围决策)与[参考方案](pakt-engine-API化改造参考方案-v1.md) | **S1 读侧已完成（本地，未提交/未推送）**；S2–S4 暂缓，按真实集成需求立项 | S1 仅承诺读侧 v0 面（见[开发指南](pakt-engine-开发指南-v1.md)）；7 组 `#[doc(hidden)]` 过渡缝留给 S3 收回；写侧/提取/签名/repair/rekey 仍未承诺；不做 C ABI/FFI 与 `--json`。D-1 外部发布形态待拍板（当前为本地 path 原型）。未与性能修复或 `pakt-core`/`pakt-host` 拆分合并 |
+| `pakt-engine-smoke` 负向夹具未覆盖 `E_HASH_MISMATCH` 与口令错误路径 | 2026-12-24 S1c 验收记录 | S1 后续小补充（不阻塞 S1） | 独立消费端当前覆盖正向 inspect/verify/open/list/extract；口令由本地手动验证（正确/错误口令 → `E_UNLOCK_FAILED`），CI 仅跑明文 + 中点字节篡改 → `E_BRICK_AUTH`；`E_HASH_MISMATCH` 负向尚无 smoke 夹具，已有 `stream::tests`/CLI 测试覆盖。补夹具时同步 CI step |
 | Android 8+ arm64-v8a 原型（JNI/SAF FD、16 KB 页对齐、移动端单砖上限/宿主预算/KDF 档位） | 规格 v0.7 T1/L2 路线；M2 仅源级可移植未编译未实机；M3-S0 明确不纳入首批 | 后续里程碑 / 1.0 前评估 | 当前 desktop KDF 256 MiB/t4/p2 与 24 MiB 单砖/96 MiB 窗口不能直接照搬低内存设备；无 Android 工具链/实机验证条件时不宣称支持 |
 | coverage-guided / 24h fuzz、独立实现/外部审查、安全审计、发布工程（含 Windows ARM64/musl、商店上架） | M0 遗留建议；M2 仍为 11 入口确定性变异各 10^6；M3-S0 不纳入首批 | 预览版门禁与后续专项分别核对 | M3 新解析面只完成确定性 fuzz 与负向表；预览版仍须满足路线图的解析稳健性、安全和发布运维条件。额外平台等不因更名自动加入首发范围。 |
 | proptest 属性测试 | M0 口径 | 待议 | 当前继续无依赖 SplitMix64 确定性循环（D-M1-03） |
