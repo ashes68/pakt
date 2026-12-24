@@ -1,0 +1,1586 @@
+{
+  "schema": "pakt-engine-s2-ab-v1",
+  "label": "windows-x64-msvc",
+  "started_utc": "2026-12-24T08:37:01.433355+00:00",
+  "finished_utc": "2026-12-24T08:37:50.405654+00:00",
+  "environment": {
+    "platform": "Windows-10-10.0.19045-SP0",
+    "system": "Windows",
+    "release": "10",
+    "machine": "AMD64",
+    "python": "3.15.3",
+    "logical_cpus": 12
+  },
+  "executables": {
+    "baseline": {
+      "path": "C:\\Users\\ashes68\\Desktop\\pakt-s2-baseline\\target\\release\\pakt.exe",
+      "bytes": 8626688,
+      "sha256": "bc9396ddb4e21508e7d299b4a7b46cf8391f786b30ca4c22746ba19ca15dd948"
+    },
+    "candidate": {
+      "path": "C:\\Users\\ashes68\\Desktop\\pakt\\target\\release\\pakt.exe",
+      "bytes": 8707072,
+      "sha256": "39805641b146b5c29bb4f07752416fa2e04fd83b7d425b8a69396ee077a9f808"
+    }
+  },
+  "input": {
+    "corpus_bytes": 13652786,
+    "corpus_sha256": "3fa471ab6c516ef609b0343e48bb3791555306236afefd6e06b20239bd9876b1",
+    "fixture_archive_bytes": 5674287,
+    "fixture_archive_sha256": "48e392476f45f22d1db5afbacd81db9966ca5aa24e9a6aae6a4d546c794b48f3",
+    "store_archive_bytes": 10743121055,
+    "extract_member": "bin/data-000.bin",
+    "extract_threads": 2
+  },
+  "method": "Same host, same batch, release binaries, fresh process per sample; wall-clock includes startup and I/O; verify/pack/extract run 5 alternating rounds (order flips by round); --version runs 5 blocks x 10 alternating repeats; no cache eviction, no host-load control; extracted member SHA-256 and pack size checked equal across versions, pack archives cross-verified by the other version (default pack metadata is randomized per run).",
+  "summary": {
+    "version": {
+      "baseline": {
+        "median": 43.187650000000005,
+        "min": 41.631,
+        "max": 4048.0029,
+        "samples": [
+          52.9097,
+          43.3762,
+          44.0171,
+          43.6528,
+          43.5216,
+          44.0614,
+          47.109,
+          44.4356,
+          4043.1367,
+          43.1289,
+          42.7874,
+          42.6231,
+          42.0563,
+          42.5461,
+          4040.2184,
+          43.4504,
+          41.6606,
+          42.313,
+          44.9233,
+          42.9113,
+          43.3759,
+          41.631,
+          42.3772,
+          42.2979,
+          42.9064,
+          42.7599,
+          42.2214,
+          41.9427,
+          43.0231,
+          43.9924,
+          43.0252,
+          42.6252,
+          44.0132,
+          44.5634,
+          43.0045,
+          50.784,
+          43.3126,
+          43.1097,
+          41.9876,
+          43.1976,
+          42.3307,
+          43.25,
+          41.9584,
+          43.1777,
+          43.4333,
+          42.8045,
+          43.4467,
+          4048.0029,
+          59.6777,
+          60.7639
+        ]
+      },
+      "candidate": {
+        "median": 43.213449999999995,
+        "min": 41.4943,
+        "max": 4045.5466,
+        "samples": [
+          46.2127,
+          42.3877,
+          43.2254,
+          43.4702,
+          43.9821,
+          42.6856,
+          43.897,
+          4045.5466,
+          55.9294,
+          42.9998,
+          42.9542,
+          44.126,
+          43.7435,
+          41.8813,
+          43.6461,
+          42.8489,
+          43.7149,
+          44.5585,
+          44.6444,
+          43.1783,
+          43.2219,
+          44.4366,
+          41.7925,
+          44.2088,
+          43.7815,
+          43.1911,
+          42.1251,
+          44.5509,
+          43.038,
+          43.0172,
+          43.3134,
+          43.0053,
+          42.247,
+          4039.3406,
+          63.9093,
+          42.8616,
+          42.8514,
+          42.5856,
+          43.8344,
+          42.4157,
+          41.7654,
+          43.8156,
+          43.2927,
+          43.205,
+          42.1696,
+          43.9401,
+          41.4943,
+          42.9516,
+          42.398,
+          42.2797
+        ]
+      },
+      "delta_median_ms": 0.02579999999998961,
+      "delta_pct": 0.05973930047129122,
+      "paired": [
+        {
+          "block": 0,
+          "delta_ms": -0.35564999999999714
+        },
+        {
+          "block": 1,
+          "delta_ms": 0.9752499999999955
+        },
+        {
+          "block": 2,
+          "delta_ms": 0.6379499999999965
+        },
+        {
+          "block": 3,
+          "delta_ms": -0.2201999999999984
+        },
+        {
+          "block": 4,
+          "delta_ms": -0.6668499999999966
+        }
+      ],
+      "paired_delta_median_ms": -0.2201999999999984,
+      "extra": {
+        "version_output": [
+          "pakt 0.0.0-preview.1 (PAKT-1)\n"
+        ],
+        "blocks": 5,
+        "repeats_per_block": 10,
+        "block_medians_ms": {
+          "baseline": [
+            44.039249999999996,
+            42.70525,
+            42.56855,
+            43.15365,
+            43.34165
+          ],
+          "candidate": [
+            43.6836,
+            43.680499999999995,
+            43.2065,
+            42.93345,
+            42.674800000000005
+          ]
+        }
+      }
+    },
+    "verify_t1": {
+      "baseline": {
+        "median": 83.0605,
+        "min": 82.2417,
+        "max": 83.6092,
+        "samples": [
+          83.6092,
+          83.0605,
+          82.2417,
+          82.7931,
+          83.5026
+        ]
+      },
+      "candidate": {
+        "median": 82.7054,
+        "min": 82.5821,
+        "max": 89.6848,
+        "samples": [
+          82.6159,
+          82.7054,
+          82.5821,
+          89.6848,
+          84.0272
+        ]
+      },
+      "delta_median_ms": -0.3551000000000073,
+      "delta_pct": -0.42751969949615914,
+      "paired": [
+        {
+          "round": 0,
+          "first": "baseline",
+          "delta_ms": -0.993300000000005,
+          "baseline_ms": 83.6092,
+          "candidate_ms": 82.6159
+        },
+        {
+          "round": 1,
+          "first": "candidate",
+          "delta_ms": -0.3551000000000073,
+          "baseline_ms": 83.0605,
+          "candidate_ms": 82.7054
+        },
+        {
+          "round": 2,
+          "first": "baseline",
+          "delta_ms": 0.3404000000000025,
+          "baseline_ms": 82.2417,
+          "candidate_ms": 82.5821
+        },
+        {
+          "round": 3,
+          "first": "candidate",
+          "delta_ms": 6.8917,
+          "baseline_ms": 82.7931,
+          "candidate_ms": 89.6848
+        },
+        {
+          "round": 4,
+          "first": "baseline",
+          "delta_ms": 0.5245999999999924,
+          "baseline_ms": 83.5026,
+          "candidate_ms": 84.0272
+        }
+      ],
+      "paired_delta_median_ms": 0.3404000000000025,
+      "extra": {
+        "stdout_equal": true,
+        "stdout_samples": [
+          "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+        ]
+      }
+    },
+    "verify_t2": {
+      "baseline": {
+        "median": 72.37,
+        "min": 71.8642,
+        "max": 73.563,
+        "samples": [
+          73.563,
+          72.3464,
+          71.8642,
+          72.37,
+          72.9321
+        ]
+      },
+      "candidate": {
+        "median": 72.6941,
+        "min": 72.429,
+        "max": 73.4354,
+        "samples": [
+          72.4557,
+          73.4354,
+          72.6941,
+          72.429,
+          73.2124
+        ]
+      },
+      "delta_median_ms": 0.3241000000000014,
+      "delta_pct": 0.4478375017272369,
+      "paired": [
+        {
+          "round": 0,
+          "first": "baseline",
+          "delta_ms": -1.1073000000000093,
+          "baseline_ms": 73.563,
+          "candidate_ms": 72.4557
+        },
+        {
+          "round": 1,
+          "first": "candidate",
+          "delta_ms": 1.0889999999999986,
+          "baseline_ms": 72.3464,
+          "candidate_ms": 73.4354
+        },
+        {
+          "round": 2,
+          "first": "baseline",
+          "delta_ms": 0.8299000000000092,
+          "baseline_ms": 71.8642,
+          "candidate_ms": 72.6941
+        },
+        {
+          "round": 3,
+          "first": "candidate",
+          "delta_ms": 0.0589999999999975,
+          "baseline_ms": 72.37,
+          "candidate_ms": 72.429
+        },
+        {
+          "round": 4,
+          "first": "baseline",
+          "delta_ms": 0.2802999999999969,
+          "baseline_ms": 72.9321,
+          "candidate_ms": 73.2124
+        }
+      ],
+      "paired_delta_median_ms": 0.2802999999999969,
+      "extra": {
+        "stdout_equal": true,
+        "stdout_samples": [
+          "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+        ]
+      }
+    },
+    "extract_t2": {
+      "baseline": {
+        "median": 73.2779,
+        "min": 72.5218,
+        "max": 78.4888,
+        "samples": [
+          78.4888,
+          74.6316,
+          73.2779,
+          72.5218,
+          72.948
+        ]
+      },
+      "candidate": {
+        "median": 73.7424,
+        "min": 73.137,
+        "max": 79.9565,
+        "samples": [
+          73.137,
+          73.4331,
+          73.7559,
+          79.9565,
+          73.7424
+        ]
+      },
+      "delta_median_ms": 0.464500000000001,
+      "delta_pct": 0.6338882528020058,
+      "paired": [
+        {
+          "round": 0,
+          "first": "baseline",
+          "delta_ms": -5.351799999999997,
+          "baseline_ms": 78.4888,
+          "candidate_ms": 73.137
+        },
+        {
+          "round": 1,
+          "first": "candidate",
+          "delta_ms": -1.19850000000001,
+          "baseline_ms": 74.6316,
+          "candidate_ms": 73.4331
+        },
+        {
+          "round": 2,
+          "first": "baseline",
+          "delta_ms": 0.47799999999999443,
+          "baseline_ms": 73.2779,
+          "candidate_ms": 73.7559
+        },
+        {
+          "round": 3,
+          "first": "candidate",
+          "delta_ms": 7.4347000000000065,
+          "baseline_ms": 72.5218,
+          "candidate_ms": 79.9565
+        },
+        {
+          "round": 4,
+          "first": "baseline",
+          "delta_ms": 0.7944000000000102,
+          "baseline_ms": 72.948,
+          "candidate_ms": 73.7424
+        }
+      ],
+      "paired_delta_median_ms": 0.47799999999999443,
+      "extra": {
+        "stdout_equal": true,
+        "stdout_samples": [
+          "extracted bin/data-000.bin (4194304 bytes)"
+        ],
+        "post": {
+          "baseline-0": {
+            "bytes": 4194304,
+            "sha256": "e44395c1492eb7c8f04e45a737141f81d02e99babcaad3f7bb2581a66467bb92"
+          },
+          "candidate-0": {
+            "bytes": 4194304,
+            "sha256": "e44395c1492eb7c8f04e45a737141f81d02e99babcaad3f7bb2581a66467bb92"
+          },
+          "candidate-1": {
+            "bytes": 4194304,
+            "sha256": "e44395c1492eb7c8f04e45a737141f81d02e99babcaad3f7bb2581a66467bb92"
+          },
+          "baseline-1": {
+            "bytes": 4194304,
+            "sha256": "e44395c1492eb7c8f04e45a737141f81d02e99babcaad3f7bb2581a66467bb92"
+          },
+          "baseline-2": {
+            "bytes": 4194304,
+            "sha256": "e44395c1492eb7c8f04e45a737141f81d02e99babcaad3f7bb2581a66467bb92"
+          },
+          "candidate-2": {
+            "bytes": 4194304,
+            "sha256": "e44395c1492eb7c8f04e45a737141f81d02e99babcaad3f7bb2581a66467bb92"
+          },
+          "candidate-3": {
+            "bytes": 4194304,
+            "sha256": "e44395c1492eb7c8f04e45a737141f81d02e99babcaad3f7bb2581a66467bb92"
+          },
+          "baseline-3": {
+            "bytes": 4194304,
+            "sha256": "e44395c1492eb7c8f04e45a737141f81d02e99babcaad3f7bb2581a66467bb92"
+          },
+          "baseline-4": {
+            "bytes": 4194304,
+            "sha256": "e44395c1492eb7c8f04e45a737141f81d02e99babcaad3f7bb2581a66467bb92"
+          },
+          "candidate-4": {
+            "bytes": 4194304,
+            "sha256": "e44395c1492eb7c8f04e45a737141f81d02e99babcaad3f7bb2581a66467bb92"
+          }
+        },
+        "output_sha256": "e44395c1492eb7c8f04e45a737141f81d02e99babcaad3f7bb2581a66467bb92"
+      }
+    },
+    "pack": {
+      "baseline": {
+        "median": 1672.6749,
+        "min": 1664.7897,
+        "max": 1680.9637,
+        "samples": [
+          1680.9637,
+          1672.6749,
+          1668.1648,
+          1664.7897,
+          1680.1445
+        ]
+      },
+      "candidate": {
+        "median": 1663.2038,
+        "min": 1648.6359,
+        "max": 1687.8469,
+        "samples": [
+          1664.8774,
+          1648.6359,
+          1687.8469,
+          1661.7621,
+          1663.2038
+        ]
+      },
+      "delta_median_ms": -9.471099999999979,
+      "delta_pct": -0.566224793592585,
+      "paired": [
+        {
+          "round": 0,
+          "first": "baseline",
+          "delta_ms": -16.086299999999937,
+          "baseline_ms": 1680.9637,
+          "candidate_ms": 1664.8774
+        },
+        {
+          "round": 1,
+          "first": "candidate",
+          "delta_ms": -24.038999999999987,
+          "baseline_ms": 1672.6749,
+          "candidate_ms": 1648.6359
+        },
+        {
+          "round": 2,
+          "first": "baseline",
+          "delta_ms": 19.68209999999999,
+          "baseline_ms": 1668.1648,
+          "candidate_ms": 1687.8469
+        },
+        {
+          "round": 3,
+          "first": "candidate",
+          "delta_ms": -3.0276000000001204,
+          "baseline_ms": 1664.7897,
+          "candidate_ms": 1661.7621
+        },
+        {
+          "round": 4,
+          "first": "baseline",
+          "delta_ms": -16.940700000000106,
+          "baseline_ms": 1680.1445,
+          "candidate_ms": 1663.2038
+        }
+      ],
+      "paired_delta_median_ms": -16.086299999999937,
+      "extra": {
+        "stdout_equal": true,
+        "stdout_samples": [
+          "packed <WORKDIR>\\pack-<N>.pakt (1 entries, 5674287 bytes)"
+        ],
+        "post": {
+          "baseline-0": {
+            "bytes": 5674287,
+            "sha256": "04df494933d4680a25eec2b096df909bc8e90347094909acfdcca571f94fdd49"
+          },
+          "candidate-0": {
+            "bytes": 5674287,
+            "sha256": "82d868a60ca3990c989a22df0d18051f29f8339db08baaeecf9af24a48c3ec09"
+          },
+          "candidate-1": {
+            "bytes": 5674287,
+            "sha256": "88749202ed26863cc368e6c38af6dcd2937d0a2430e883bc9b87ed679303adbd"
+          },
+          "baseline-1": {
+            "bytes": 5674287,
+            "sha256": "f445e92d0aac48f2aebcf36b5cbd9e558c51f19aebd9e96726264f4024e60af4"
+          },
+          "baseline-2": {
+            "bytes": 5674287,
+            "sha256": "b501d7ae3dd13bf5821eb0028ef64218b528d8db9eb3e26e54f301373740e4e2"
+          },
+          "candidate-2": {
+            "bytes": 5674287,
+            "sha256": "8c947a314a0b207eb7b77ab03953a0d5f1d7e419e759b0b198a1eb873f935d07"
+          },
+          "candidate-3": {
+            "bytes": 5674287,
+            "sha256": "06b76221398b06a5ab7f8c21825558e8ad7afa304da468251927b77647b43e79"
+          },
+          "baseline-3": {
+            "bytes": 5674287,
+            "sha256": "a70db391f2656d72a62296ad000721925ba97c03981048dd76a1f34b873103e3"
+          },
+          "baseline-4": {
+            "bytes": 5674287,
+            "sha256": "d93bbbb03b66ac8939ac85ccb66ae85762a5736297aea1a8ab7dfdc37c0bbd19"
+          },
+          "candidate-4": {
+            "bytes": 5674287,
+            "sha256": "b871a0616788879041175cb979c1690f73402fc3772a4547bcf6aab1a13ca8bd"
+          }
+        },
+        "archive_bytes": 5674287,
+        "size_equal_across_runs_and_versions": true,
+        "sha256_samples": {
+          "baseline": [
+            "04df494933d4680a25eec2b096df909bc8e90347094909acfdcca571f94fdd49",
+            "f445e92d0aac48f2aebcf36b5cbd9e558c51f19aebd9e96726264f4024e60af4",
+            "b501d7ae3dd13bf5821eb0028ef64218b528d8db9eb3e26e54f301373740e4e2",
+            "a70db391f2656d72a62296ad000721925ba97c03981048dd76a1f34b873103e3",
+            "d93bbbb03b66ac8939ac85ccb66ae85762a5736297aea1a8ab7dfdc37c0bbd19"
+          ],
+          "candidate": [
+            "82d868a60ca3990c989a22df0d18051f29f8339db08baaeecf9af24a48c3ec09",
+            "88749202ed26863cc368e6c38af6dcd2937d0a2430e883bc9b87ed679303adbd",
+            "8c947a314a0b207eb7b77ab03953a0d5f1d7e419e759b0b198a1eb873f935d07",
+            "06b76221398b06a5ab7f8c21825558e8ad7afa304da468251927b77647b43e79",
+            "b871a0616788879041175cb979c1690f73402fc3772a4547bcf6aab1a13ca8bd"
+          ]
+        },
+        "cross_verify": {
+          "candidate_reads_baseline": {
+            "rc": 0,
+            "stdout": "OK\nmerkle_root: d8298f241cf1bb110659e2f251a5b82f9e7ead8b25438da1a34269dacbc1eea2\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+          },
+          "baseline_reads_candidate": {
+            "rc": 0,
+            "stdout": "OK\nmerkle_root: a69062dfc96c31ad884c8eba44dddb17016951d374e1ee4d1acfc8439fba3501\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+          },
+          "note": "Default CLI pack includes random archive metadata (salt/uuid), so archive SHA-256 differs across runs; byte-level format invariance is covered by golden vectors v0-v9, size and cross-verify are checked here."
+        }
+      }
+    }
+  },
+  "runs": [
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 0,
+      "version": "baseline",
+      "ms": 52.9097
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 0,
+      "version": "candidate",
+      "ms": 46.2127
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 1,
+      "version": "candidate",
+      "ms": 42.3877
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 1,
+      "version": "baseline",
+      "ms": 43.3762
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 2,
+      "version": "baseline",
+      "ms": 44.0171
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 2,
+      "version": "candidate",
+      "ms": 43.2254
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 3,
+      "version": "candidate",
+      "ms": 43.4702
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 3,
+      "version": "baseline",
+      "ms": 43.6528
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 4,
+      "version": "baseline",
+      "ms": 43.5216
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 4,
+      "version": "candidate",
+      "ms": 43.9821
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 5,
+      "version": "candidate",
+      "ms": 42.6856
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 5,
+      "version": "baseline",
+      "ms": 44.0614
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 6,
+      "version": "baseline",
+      "ms": 47.109
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 6,
+      "version": "candidate",
+      "ms": 43.897
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 7,
+      "version": "candidate",
+      "ms": 4045.5466
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 7,
+      "version": "baseline",
+      "ms": 44.4356
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 8,
+      "version": "baseline",
+      "ms": 4043.1367
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 8,
+      "version": "candidate",
+      "ms": 55.9294
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 9,
+      "version": "candidate",
+      "ms": 42.9998
+    },
+    {
+      "scenario": "version",
+      "block": 0,
+      "repeat": 9,
+      "version": "baseline",
+      "ms": 43.1289
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 0,
+      "version": "candidate",
+      "ms": 42.9542
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 0,
+      "version": "baseline",
+      "ms": 42.7874
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 1,
+      "version": "baseline",
+      "ms": 42.6231
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 1,
+      "version": "candidate",
+      "ms": 44.126
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 2,
+      "version": "candidate",
+      "ms": 43.7435
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 2,
+      "version": "baseline",
+      "ms": 42.0563
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 3,
+      "version": "baseline",
+      "ms": 42.5461
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 3,
+      "version": "candidate",
+      "ms": 41.8813
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 4,
+      "version": "candidate",
+      "ms": 43.6461
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 4,
+      "version": "baseline",
+      "ms": 4040.2184
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 5,
+      "version": "baseline",
+      "ms": 43.4504
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 5,
+      "version": "candidate",
+      "ms": 42.8489
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 6,
+      "version": "candidate",
+      "ms": 43.7149
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 6,
+      "version": "baseline",
+      "ms": 41.6606
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 7,
+      "version": "baseline",
+      "ms": 42.313
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 7,
+      "version": "candidate",
+      "ms": 44.5585
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 8,
+      "version": "candidate",
+      "ms": 44.6444
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 8,
+      "version": "baseline",
+      "ms": 44.9233
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 9,
+      "version": "baseline",
+      "ms": 42.9113
+    },
+    {
+      "scenario": "version",
+      "block": 1,
+      "repeat": 9,
+      "version": "candidate",
+      "ms": 43.1783
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 0,
+      "version": "baseline",
+      "ms": 43.3759
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 0,
+      "version": "candidate",
+      "ms": 43.2219
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 1,
+      "version": "candidate",
+      "ms": 44.4366
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 1,
+      "version": "baseline",
+      "ms": 41.631
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 2,
+      "version": "baseline",
+      "ms": 42.3772
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 2,
+      "version": "candidate",
+      "ms": 41.7925
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 3,
+      "version": "candidate",
+      "ms": 44.2088
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 3,
+      "version": "baseline",
+      "ms": 42.2979
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 4,
+      "version": "baseline",
+      "ms": 42.9064
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 4,
+      "version": "candidate",
+      "ms": 43.7815
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 5,
+      "version": "candidate",
+      "ms": 43.1911
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 5,
+      "version": "baseline",
+      "ms": 42.7599
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 6,
+      "version": "baseline",
+      "ms": 42.2214
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 6,
+      "version": "candidate",
+      "ms": 42.1251
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 7,
+      "version": "candidate",
+      "ms": 44.5509
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 7,
+      "version": "baseline",
+      "ms": 41.9427
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 8,
+      "version": "baseline",
+      "ms": 43.0231
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 8,
+      "version": "candidate",
+      "ms": 43.038
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 9,
+      "version": "candidate",
+      "ms": 43.0172
+    },
+    {
+      "scenario": "version",
+      "block": 2,
+      "repeat": 9,
+      "version": "baseline",
+      "ms": 43.9924
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 0,
+      "version": "candidate",
+      "ms": 43.3134
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 0,
+      "version": "baseline",
+      "ms": 43.0252
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 1,
+      "version": "baseline",
+      "ms": 42.6252
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 1,
+      "version": "candidate",
+      "ms": 43.0053
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 2,
+      "version": "candidate",
+      "ms": 42.247
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 2,
+      "version": "baseline",
+      "ms": 44.0132
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 3,
+      "version": "baseline",
+      "ms": 44.5634
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 3,
+      "version": "candidate",
+      "ms": 4039.3406
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 4,
+      "version": "candidate",
+      "ms": 63.9093
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 4,
+      "version": "baseline",
+      "ms": 43.0045
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 5,
+      "version": "baseline",
+      "ms": 50.784
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 5,
+      "version": "candidate",
+      "ms": 42.8616
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 6,
+      "version": "candidate",
+      "ms": 42.8514
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 6,
+      "version": "baseline",
+      "ms": 43.3126
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 7,
+      "version": "baseline",
+      "ms": 43.1097
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 7,
+      "version": "candidate",
+      "ms": 42.5856
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 8,
+      "version": "candidate",
+      "ms": 43.8344
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 8,
+      "version": "baseline",
+      "ms": 41.9876
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 9,
+      "version": "baseline",
+      "ms": 43.1976
+    },
+    {
+      "scenario": "version",
+      "block": 3,
+      "repeat": 9,
+      "version": "candidate",
+      "ms": 42.4157
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 0,
+      "version": "baseline",
+      "ms": 42.3307
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 0,
+      "version": "candidate",
+      "ms": 41.7654
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 1,
+      "version": "candidate",
+      "ms": 43.8156
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 1,
+      "version": "baseline",
+      "ms": 43.25
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 2,
+      "version": "baseline",
+      "ms": 41.9584
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 2,
+      "version": "candidate",
+      "ms": 43.2927
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 3,
+      "version": "candidate",
+      "ms": 43.205
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 3,
+      "version": "baseline",
+      "ms": 43.1777
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 4,
+      "version": "baseline",
+      "ms": 43.4333
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 4,
+      "version": "candidate",
+      "ms": 42.1696
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 5,
+      "version": "candidate",
+      "ms": 43.9401
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 5,
+      "version": "baseline",
+      "ms": 42.8045
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 6,
+      "version": "baseline",
+      "ms": 43.4467
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 6,
+      "version": "candidate",
+      "ms": 41.4943
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 7,
+      "version": "candidate",
+      "ms": 42.9516
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 7,
+      "version": "baseline",
+      "ms": 4048.0029
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 8,
+      "version": "baseline",
+      "ms": 59.6777
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 8,
+      "version": "candidate",
+      "ms": 42.398
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 9,
+      "version": "candidate",
+      "ms": 42.2797
+    },
+    {
+      "scenario": "version",
+      "block": 4,
+      "repeat": 9,
+      "version": "baseline",
+      "ms": 60.7639
+    },
+    {
+      "scenario": "verify_t1",
+      "round": 0,
+      "version": "baseline",
+      "ms": 83.6092,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t1",
+      "round": 0,
+      "version": "candidate",
+      "ms": 82.6159,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t1",
+      "round": 1,
+      "version": "candidate",
+      "ms": 82.7054,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t1",
+      "round": 1,
+      "version": "baseline",
+      "ms": 83.0605,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t1",
+      "round": 2,
+      "version": "baseline",
+      "ms": 82.2417,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t1",
+      "round": 2,
+      "version": "candidate",
+      "ms": 82.5821,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t1",
+      "round": 3,
+      "version": "candidate",
+      "ms": 89.6848,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t1",
+      "round": 3,
+      "version": "baseline",
+      "ms": 82.7931,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t1",
+      "round": 4,
+      "version": "baseline",
+      "ms": 83.5026,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t1",
+      "round": 4,
+      "version": "candidate",
+      "ms": 84.0272,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t2",
+      "round": 0,
+      "version": "baseline",
+      "ms": 73.563,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t2",
+      "round": 0,
+      "version": "candidate",
+      "ms": 72.4557,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t2",
+      "round": 1,
+      "version": "candidate",
+      "ms": 73.4354,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t2",
+      "round": 1,
+      "version": "baseline",
+      "ms": 72.3464,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t2",
+      "round": 2,
+      "version": "baseline",
+      "ms": 71.8642,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t2",
+      "round": 2,
+      "version": "candidate",
+      "ms": 72.6941,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t2",
+      "round": 3,
+      "version": "candidate",
+      "ms": 72.429,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t2",
+      "round": 3,
+      "version": "baseline",
+      "ms": 72.37,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t2",
+      "round": 4,
+      "version": "baseline",
+      "ms": 72.9321,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "verify_t2",
+      "round": 4,
+      "version": "candidate",
+      "ms": 73.2124,
+      "stdout": "OK\nmerkle_root: 40787f214d0d8767efb4e625717b2d7ef3fc893e73da99327fdbc9d007acc8b5\nused_mirror: false\nfile: corpus.bin (13652786 bytes)"
+    },
+    {
+      "scenario": "extract_t2",
+      "round": 0,
+      "version": "baseline",
+      "ms": 78.4888,
+      "stdout": "extracted bin/data-000.bin (4194304 bytes)"
+    },
+    {
+      "scenario": "extract_t2",
+      "round": 0,
+      "version": "candidate",
+      "ms": 73.137,
+      "stdout": "extracted bin/data-000.bin (4194304 bytes)"
+    },
+    {
+      "scenario": "extract_t2",
+      "round": 1,
+      "version": "candidate",
+      "ms": 73.4331,
+      "stdout": "extracted bin/data-000.bin (4194304 bytes)"
+    },
+    {
+      "scenario": "extract_t2",
+      "round": 1,
+      "version": "baseline",
+      "ms": 74.6316,
+      "stdout": "extracted bin/data-000.bin (4194304 bytes)"
+    },
+    {
+      "scenario": "extract_t2",
+      "round": 2,
+      "version": "baseline",
+      "ms": 73.2779,
+      "stdout": "extracted bin/data-000.bin (4194304 bytes)"
+    },
+    {
+      "scenario": "extract_t2",
+      "round": 2,
+      "version": "candidate",
+      "ms": 73.7559,
+      "stdout": "extracted bin/data-000.bin (4194304 bytes)"
+    },
+    {
+      "scenario": "extract_t2",
+      "round": 3,
+      "version": "candidate",
+      "ms": 79.9565,
+      "stdout": "extracted bin/data-000.bin (4194304 bytes)"
+    },
+    {
+      "scenario": "extract_t2",
+      "round": 3,
+      "version": "baseline",
+      "ms": 72.5218,
+      "stdout": "extracted bin/data-000.bin (4194304 bytes)"
+    },
+    {
+      "scenario": "extract_t2",
+      "round": 4,
+      "version": "baseline",
+      "ms": 72.948,
+      "stdout": "extracted bin/data-000.bin (4194304 bytes)"
+    },
+    {
+      "scenario": "extract_t2",
+      "round": 4,
+      "version": "candidate",
+      "ms": 73.7424,
+      "stdout": "extracted bin/data-000.bin (4194304 bytes)"
+    },
+    {
+      "scenario": "pack",
+      "round": 0,
+      "version": "baseline",
+      "ms": 1680.9637,
+      "stdout": "packed C:\\Users\\ashes68\\Desktop\\pakt\\target\\tmp\\s2-ab-windows-20261224\\pack-baseline-0.pakt (1 entries, 5674287 bytes)"
+    },
+    {
+      "scenario": "pack",
+      "round": 0,
+      "version": "candidate",
+      "ms": 1664.8774,
+      "stdout": "packed C:\\Users\\ashes68\\Desktop\\pakt\\target\\tmp\\s2-ab-windows-20261224\\pack-candidate-0.pakt (1 entries, 5674287 bytes)"
+    },
+    {
+      "scenario": "pack",
+      "round": 1,
+      "version": "candidate",
+      "ms": 1648.6359,
+      "stdout": "packed C:\\Users\\ashes68\\Desktop\\pakt\\target\\tmp\\s2-ab-windows-20261224\\pack-candidate-1.pakt (1 entries, 5674287 bytes)"
+    },
+    {
+      "scenario": "pack",
+      "round": 1,
+      "version": "baseline",
+      "ms": 1672.6749,
+      "stdout": "packed C:\\Users\\ashes68\\Desktop\\pakt\\target\\tmp\\s2-ab-windows-20261224\\pack-baseline-1.pakt (1 entries, 5674287 bytes)"
+    },
+    {
+      "scenario": "pack",
+      "round": 2,
+      "version": "baseline",
+      "ms": 1668.1648,
+      "stdout": "packed C:\\Users\\ashes68\\Desktop\\pakt\\target\\tmp\\s2-ab-windows-20261224\\pack-baseline-2.pakt (1 entries, 5674287 bytes)"
+    },
+    {
+      "scenario": "pack",
+      "round": 2,
+      "version": "candidate",
+      "ms": 1687.8469,
+      "stdout": "packed C:\\Users\\ashes68\\Desktop\\pakt\\target\\tmp\\s2-ab-windows-20261224\\pack-candidate-2.pakt (1 entries, 5674287 bytes)"
+    },
+    {
+      "scenario": "pack",
+      "round": 3,
+      "version": "candidate",
+      "ms": 1661.7621,
+      "stdout": "packed C:\\Users\\ashes68\\Desktop\\pakt\\target\\tmp\\s2-ab-windows-20261224\\pack-candidate-3.pakt (1 entries, 5674287 bytes)"
+    },
+    {
+      "scenario": "pack",
+      "round": 3,
+      "version": "baseline",
+      "ms": 1664.7897,
+      "stdout": "packed C:\\Users\\ashes68\\Desktop\\pakt\\target\\tmp\\s2-ab-windows-20261224\\pack-baseline-3.pakt (1 entries, 5674287 bytes)"
+    },
+    {
+      "scenario": "pack",
+      "round": 4,
+      "version": "baseline",
+      "ms": 1680.1445,
+      "stdout": "packed C:\\Users\\ashes68\\Desktop\\pakt\\target\\tmp\\s2-ab-windows-20261224\\pack-baseline-4.pakt (1 entries, 5674287 bytes)"
+    },
+    {
+      "scenario": "pack",
+      "round": 4,
+      "version": "candidate",
+      "ms": 1663.2038,
+      "stdout": "packed C:\\Users\\ashes68\\Desktop\\pakt\\target\\tmp\\s2-ab-windows-20261224\\pack-candidate-4.pakt (1 entries, 5674287 bytes)"
+    }
+  ]
+}

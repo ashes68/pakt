@@ -123,6 +123,11 @@ jobs:
             exit 1
           fi
           grep -q 'E_BRICK_AUTH' ci-smoke/engine-tamper.err
+          "$SMOKE" --roundtrip ci-smoke/engine-input ci-smoke/engine-api.pakt ci-smoke/engine-api-out --plaintext --expect-member engine-input/hello.txt --expect ci-smoke/engine-input/hello.txt > ci-smoke/engine-api-smoke.txt
+          grep -q '^pack: ok ' ci-smoke/engine-api-smoke.txt
+          grep -q '^verify: ok ' ci-smoke/engine-api-smoke.txt
+          grep -q '^extract: ok ' ci-smoke/engine-api-smoke.txt
+          grep -q '^match: ok$' ci-smoke/engine-api-smoke.txt
           if cargo tree -p pakt-engine --edges normal --locked | grep -q 'pakt-cli'; then
             echo "pakt-engine must not depend on pakt-cli"
             exit 1

@@ -1,0 +1,391 @@
+//! S2 public-API contract tests: only root exports of `pakt-engine`.
+//!
+//! Covers pack/extract round-trips, option defaults, EngineError mapping,
+//! verification-before-output, selected extraction, atomic no-overwrite
+//! behavior, dictionary fallback, password/FEC/signing, and threads.
+
+use pakt_engine::{
+    extract_archive, pack_paths, verify_archive_source_with_options, Codec, EngineError, ErrorCode,
+    ExtractFailure, ExtractOptions, ExtractReport, ExtractWarning, ExtractedEntry, ExtractedKind,
+    FecParams, FileSource, PackOptions, PackSummary, ReadOptions, Secret, SigningKeyPair,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("pakt-s2-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn verify(
+    path: &Path,
+    secret: Secret<'_>,
+) -> Result<pakt_engine::VerifiedSummary, pakt_engine::PaktError> {
+    let source = FileSource::open(path).unwrap();
+    let len = source.len();
+    verify_archive_source_with_options(&source, len, secret, None, ReadOptions::sequential())
+}
+
+fn temp_names(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with(".pakt-tmp-"))
+        .collect()
+}
+
+#[test]
+fn default_pack_uses_store_and_roundtrips_with_extract() {
+    let tmp = TestDir::new("default");
+    let input = tmp.path().join("input.bin");
+    let payload = b"PAKT_S2_STORE_DEFAULT_".repeat(2048);
+    fs::write(&input, payload.as_slice()).unwrap();
+
+    let store_archive = tmp.path().join("store.pakt");
+    let summary: PackSummary = pack_paths(
+        &store_archive,
+        std::slice::from_ref(&input),
+        Secret::Plaintext,
+        &PackOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(summary.entry_count, 1);
+    assert_eq!(summary.logical_input_bytes, payload.len() as u64);
+    assert_eq!(summary.dictionary_bytes, 0);
+    assert!(summary.dict_auto_fallback.is_none());
+    assert!(!summary.signed);
+    assert!(
+        summary.archive_len > payload.len() as u64,
+        "default codec must be STORE (archive_len={}, payload={})",
+        summary.archive_len,
+        payload.len()
+    );
+    let verified = verify(&store_archive, Secret::Plaintext).unwrap();
+    assert_eq!(verified.merkle_root, summary.merkle_root);
+
+    let out = tmp.path().join("extracted");
+    let report: ExtractReport = extract_archive(
+        &store_archive,
+        &out,
+        Secret::Plaintext,
+        &[],
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    let entries: &[ExtractedEntry] = &report.extracted;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, "input.bin");
+    assert_eq!(entries[0].kind, ExtractedKind::File);
+    assert_eq!(entries[0].bytes, payload.len() as u64);
+    let warnings: &[ExtractWarning] = &report.warnings;
+    assert!(warnings.is_empty());
+    assert_eq!(fs::read(out.join("input.bin")).unwrap(), payload.as_slice());
+
+    let compressed_archive = tmp.path().join("paktlz.pakt");
+    let compressed = pack_paths(
+        &compressed_archive,
+        &[input],
+        Secret::Plaintext,
+        &PackOptions {
+            codec: Codec::PaktLz,
+            ..PackOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        compressed.archive_len < summary.archive_len,
+        "PaktLz should compress the repetitive payload smaller than STORE"
+    );
+    verify(&compressed_archive, Secret::Plaintext).unwrap();
+}
+
+#[test]
+fn pack_refuses_existing_output_and_leaves_no_temp_file() {
+    let tmp = TestDir::new("existing-output");
+    let input = tmp.path().join("one.txt");
+    fs::write(&input, b"payload").unwrap();
+    let out_dir = tmp.path().join("out");
+    fs::create_dir(&out_dir).unwrap();
+    let archive = out_dir.join("existing.pakt");
+    fs::write(&archive, b"keep me").unwrap();
+
+    let err: EngineError = pack_paths(
+        &archive,
+        &[input],
+        Secret::Plaintext,
+        &PackOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Path));
+    assert_eq!(fs::read(&archive).unwrap(), b"keep me");
+    assert!(temp_names(&out_dir).is_empty());
+}
+
+#[test]
+fn pack_dict_auto_triggers_and_isolate_falls_back() {
+    let tmp = TestDir::new("dict-auto");
+    let tree = tmp.path().join("tree");
+    fs::create_dir(&tree).unwrap();
+    let pattern = b"PAKT_DICT_TRAIN_LINE_0123456789_ABCDEF\n".repeat(512);
+    for i in 0..64 {
+        fs::write(tree.join(format!("f{i:02}.txt")), pattern.as_slice()).unwrap();
+    }
+    let archive = tmp.path().join("dict.pakt");
+    let summary = pack_paths(
+        &archive,
+        std::slice::from_ref(&tree),
+        Secret::Plaintext,
+        &PackOptions {
+            codec: Codec::PaktLz,
+            dict_auto: true,
+            ..PackOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(summary.dictionary_bytes > 0);
+    assert!(summary.dict_auto_fallback.is_none());
+    verify(&archive, Secret::Plaintext).unwrap();
+
+    let out = tmp.path().join("out");
+    let report = extract_archive(
+        &archive,
+        &out,
+        Secret::Plaintext,
+        &[],
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.extracted.len(), 65);
+    assert_eq!(
+        fs::read(out.join("tree").join("f63.txt")).unwrap(),
+        pattern.as_slice()
+    );
+
+    let fallback_archive = tmp.path().join("fallback.pakt");
+    let fallback = pack_paths(
+        &fallback_archive,
+        &[tree.join("f00.txt")],
+        Secret::Plaintext,
+        &PackOptions {
+            codec: Codec::PaktLz,
+            dict_auto: true,
+            isolate: true,
+            ..PackOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fallback.dictionary_bytes, 0);
+    let reason = fallback.dict_auto_fallback.expect("isolate must fall back");
+    assert!(reason.contains("--isolate"), "reason: {reason}");
+    verify(&fallback_archive, Secret::Plaintext).unwrap();
+}
+
+#[test]
+fn pack_password_fec_signature_and_threaded_extract() {
+    let tmp = TestDir::new("password-fec-sign");
+    let payload = vec![b'P'; 4 * 1024 * 1024];
+    // Four 4 MiB files force four data bricks with PaktLz (4 MiB frames),
+    // completing a 4+2 FEC stripe.
+    let mut inputs = Vec::new();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        let path = tmp.path().join(name);
+        fs::write(&path, payload.as_slice()).unwrap();
+        inputs.push(path);
+    }
+    let sign_key = SigningKeyPair::generate().unwrap();
+    let fingerprint = sign_key.fingerprint();
+    let archive = tmp.path().join("secure.pakt");
+    let summary = pack_paths(
+        &archive,
+        &inputs,
+        Secret::Password("s2-pass"),
+        &PackOptions {
+            codec: Codec::PaktLz,
+            fec: Some(FecParams::new(4, 2).unwrap()),
+            signing_key: Some(sign_key),
+            ..PackOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(summary.signed);
+    assert_eq!(summary.entry_count, 4);
+    let verified = verify(&archive, Secret::Password("s2-pass")).unwrap();
+    assert_eq!(verified.signature_fingerprint, Some(fingerprint));
+    let wrong = verify(&archive, Secret::Password("wrong")).unwrap_err();
+    assert_eq!(wrong.code, ErrorCode::UnlockFailed);
+
+    let out = tmp.path().join("out");
+    let report = extract_archive(
+        &archive,
+        &out,
+        Secret::Password("s2-pass"),
+        &[],
+        &ExtractOptions {
+            read: ReadOptions::with_threads(2),
+        },
+    )
+    .unwrap();
+    assert_eq!(report.extracted.len(), 4);
+    assert_eq!(fs::read(out.join("a.txt")).unwrap(), payload.as_slice());
+}
+
+#[test]
+fn extract_selected_member_and_rejects_invalid_members_before_output() {
+    let tmp = TestDir::new("selected");
+    let tree = tmp.path().join("tree");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("one.txt"), b"one").unwrap();
+    fs::create_dir(tree.join("sub")).unwrap();
+    fs::write(tree.join("sub").join("two.txt"), b"two bytes").unwrap();
+    let archive = tmp.path().join("tree.pakt");
+    pack_paths(
+        &archive,
+        &[tree],
+        Secret::Plaintext,
+        &PackOptions::default(),
+    )
+    .unwrap();
+
+    let out = tmp.path().join("selected-out");
+    let report = extract_archive(
+        &archive,
+        &out,
+        Secret::Plaintext,
+        &["tree/sub/two.txt".to_string()],
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.extracted.len(), 1);
+    assert_eq!(report.extracted[0].path, "tree/sub/two.txt");
+    assert_eq!(
+        fs::read(out.join("tree").join("sub").join("two.txt")).unwrap(),
+        b"two bytes"
+    );
+    assert!(!out.join("tree").join("one.txt").exists());
+
+    let missing_out = tmp.path().join("missing-out");
+    let failure: ExtractFailure = extract_archive(
+        &archive,
+        &missing_out,
+        Secret::Plaintext,
+        &["tree/nope.txt".to_string()],
+        &ExtractOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(failure.error.code(), Some(ErrorCode::Arg));
+    assert!(failure
+        .error
+        .to_string()
+        .contains("member not found in archive"));
+    assert!(!missing_out.exists());
+
+    let dir_out = tmp.path().join("dir-out");
+    let failure = extract_archive(
+        &archive,
+        &dir_out,
+        Secret::Plaintext,
+        &["tree/sub".to_string()],
+        &ExtractOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(failure.error.code(), Some(ErrorCode::Arg));
+    assert!(failure.error.to_string().contains("not a regular file"));
+    assert!(!dir_out.exists());
+
+    let dup_out = tmp.path().join("dup-out");
+    let failure = extract_archive(
+        &archive,
+        &dup_out,
+        Secret::Plaintext,
+        &["tree/one.txt".to_string(), "tree/one.txt".to_string()],
+        &ExtractOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(failure.error.code(), Some(ErrorCode::Arg));
+    assert!(failure.error.to_string().contains("duplicate member"));
+    assert!(!dup_out.exists());
+}
+
+#[test]
+fn extract_refuses_overwrite_and_tampered_full_archive_never_touches_output() {
+    let tmp = TestDir::new("no-overwrite");
+    let input = tmp.path().join("one.txt");
+    fs::write(&input, b"new data").unwrap();
+    let archive = tmp.path().join("one.pakt");
+    pack_paths(
+        &archive,
+        &[input],
+        Secret::Plaintext,
+        &PackOptions::default(),
+    )
+    .unwrap();
+
+    let out = tmp.path().join("existing-out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("one.txt"), b"keep").unwrap();
+    let failure = extract_archive(
+        &archive,
+        &out,
+        Secret::Plaintext,
+        &[],
+        &ExtractOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(failure.error.code(), Some(ErrorCode::Path));
+    assert_eq!(fs::read(out.join("one.txt")).unwrap(), b"keep");
+    assert!(temp_names(&out).is_empty());
+
+    let mut bytes = fs::read(&archive).unwrap();
+    bytes.truncate(bytes.len() - 1);
+    let tampered = tmp.path().join("tampered.pakt");
+    fs::write(&tampered, &bytes).unwrap();
+    let untouched = tmp.path().join("never-created");
+    let failure = extract_archive(
+        &tampered,
+        &untouched,
+        Secret::Plaintext,
+        &[],
+        &ExtractOptions::default(),
+    )
+    .unwrap_err();
+    assert_ne!(failure.error.code(), Some(ErrorCode::Arg));
+    assert!(failure.report.extracted.is_empty());
+    assert!(failure.report.warnings.is_empty());
+    assert!(!untouched.exists());
+
+    // Selected extraction on a valid archive still validates and streams only
+    // the selected member into a fresh directory.
+    let empty_out = tmp.path().join("fresh-empty");
+    let report = extract_archive(
+        &archive,
+        &empty_out,
+        Secret::Plaintext,
+        &["one.txt".to_string()],
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.extracted.len(), 1);
+    assert!(report.warnings.is_empty());
+}

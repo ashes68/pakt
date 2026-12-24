@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Same-batch A/B for the pakt-engine S1 crate split.
+"""Same-batch A/B for the pakt-engine library split (S1 and S2).
 
-Compares two release `pakt` CLIs (baseline `6a2d0de` vs candidate working tree)
-on the S1 acceptance scenarios from docs/pakt-engine-API化改造参考方案-v1.md §8.3:
+Compares two release `pakt` CLIs (baseline vs candidate working tree) on the
+acceptance scenarios from docs/pakt-engine-API化改造参考方案-v1.md §8.3
+(S1 baseline `6a2d0de`, S2 baseline `7bd8a21`):
 
 * `--version` paired startup probe (lightweight code-layout / startup drift);
 * `pakt verify` 13.65 MB fixture archive, threads 1 and 2;
@@ -29,7 +30,6 @@ import sys
 import time
 from datetime import datetime, timezone
 
-SCHEMA = "pakt-engine-s1-ab-v1"
 VERSION_ROUNDS = 5
 VERSION_REPEATS = 10
 SCENARIO_ROUNDS = 5
@@ -180,6 +180,7 @@ def main() -> int:
     parser.add_argument("--workdir", required=True, help="scratch directory for fixtures/outputs")
     parser.add_argument("--out", required=True, help="raw JSON output path")
     parser.add_argument("--label", default="", help="free-form label (platform / host)")
+    parser.add_argument("--phase", choices=("s1", "s2"), default="s1", help="evidence phase / schema tag")
     args = parser.parse_args()
 
     baseline = os.path.abspath(args.baseline)
@@ -309,7 +310,7 @@ def main() -> int:
     runs.extend({"scenario": "pack", **row} for row in pack_raw)
 
     result = {
-        "schema": SCHEMA,
+        "schema": f"pakt-engine-{args.phase}-ab-v1",
         "label": args.label,
         "started_utc": started,
         "finished_utc": datetime.now(timezone.utc).isoformat(),

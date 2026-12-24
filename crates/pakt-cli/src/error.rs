@@ -63,6 +63,16 @@ impl From<pakt_engine::stream::StreamError> for CliError {
     }
 }
 
+impl From<pakt_engine::EngineError> for CliError {
+    fn from(value: pakt_engine::EngineError) -> Self {
+        match value {
+            pakt_engine::EngineError::Pakt(err) => CliError::pakt(err),
+            pakt_engine::EngineError::Io { context, source } => CliError::io(context, source),
+            pakt_engine::EngineError::Arg(message) => CliError::arg(message),
+        }
+    }
+}
+
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)

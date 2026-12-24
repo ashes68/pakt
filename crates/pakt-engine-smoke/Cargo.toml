@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Standalone consumer of the pakt-engine v0 read API (must not depend on pakt-cli)"
+description = "Standalone consumer of the pakt-engine read, pack and extract APIs (must not depend on pakt-cli)"
 
 [dependencies]
 pakt-engine = { path = "../pakt-engine" }
