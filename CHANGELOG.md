@@ -2,6 +2,15 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 未发布 — pakt-engine S4 进度/取消与公开 push 流写入器（2026-12-24，本地完成；未推送）
+
+- 新增公开 **push 式流写入器**：`PackEntry`（`path`/`kind`/`size`/`mode`/`mtime_ns`，`file`/`directory`/`with_mode`）与 `PushArchiveWriter<W: Write>`（`new`/`begin_file`/`push_chunk`/`end_file`/`push_file`/`input_bytes`/`emitted_brick_count`/`finish -> (W, PackSummary)`）。调用方预先声明按路径字节排序的清单，从任意 `Read` 或分块喂数据；拒绝空 entries、`Secret::Identity`、`dict_auto`（`E_ARG`），其余 `PackOptions` 能力（codec/compete/filters/FEC/内容哈希/名称策略/签名）沿用内部流式写入；sink 清理/原子发布由调用方负责，取消=停止 push 并丢弃 writer。
+- 新增 **S4 进度与协作式取消**：`ProgressPhase`、`ProgressEvent`、`ProgressObserver`（`Fn` blanket impl）、`CancelToken`（粘性）、`OperationControl<'a>`（进度/取消均可选），以及新入口 `verify_archive_source_with_control`、`ArchiveReader::stream_file_with_control`、`extract_archive_with_control`、`pack_paths_with_control`、`sign_archive_with_control`、`rekey_archive_with_control`/`write_rekey_archive_with_control`、`repair_no_key_with_control`/`repair_keyed_with_control`。检查只在砖/stripe/条目/64 KiB 边界；取消返回新增 `EngineError::Cancelled`（`code() == None`、`is_cancelled()`，CLI 映射退出码 2），归档生成操作清理临时文件且不发布半成品；提取保留已 rename 成员并随 `ExtractFailure.report` 返回，stream_file 不回滚已写 `out`。既有函数签名保持，内部改调对应受控入口传 `OperationControl::default()`。
+- 兼容与消费端：不新增/修改 22 个冻结 `ErrorCode`、不改规范/向量/`Cargo.toml`/`Cargo.lock`；更新 CLI/error、smoke、conformance `vectors_v9`、fuzz `fuzz_rekey_history` 的穷尽匹配。`pakt-engine-smoke` 新增 `--s4-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)`（push 写入→受控 verify 进度→预取消返回 `Cancelled`），CI "Engine consumer smoke" 增加运行与 3 条 grep 断言。
+- 测试与门禁：新增 `control.rs` 2 项单测与 `crates/pakt-engine/tests/s4_public_api.rs` 6 项仅根导出集成测试（push 多 entry/目录/短读/dict_auto 拒绝；verify 进度与预取消；stream/get extract 取消的部分输出与临时文件清理；pack 取消无目标；sign/rekey 取消不留目标；FEC 归档 repair 取消原档不变）。Windows **365 passed, 0 failed**、WSL Ubuntu-26.04 **371 passed, 0 failed**；双端 fmt/clippy `-D warnings`/release、Rust 与独立 Python v0–v9、`--s4-ops`/`--s3-ops` release smoke、Windows `actionlint`、`cargo tree`、源约束扫描、`git diff --check` 通过；WSL 未装 `actionlint`、未另跑 `cargo tree`。
+- 同批 A/B（工具新增 `s4` phase，基线 `fbac484`，原始 JSON `docs/bench-results/pakt-engine/s4-ab-{windows,wsl}-20261224.json`）：Windows 中位 `--version` −0.66%、verify t1 −1.78%、verify t2 +1.23%、extract −6.78%、pack −0.32%；WSL 最大 +0.18%（`--version`），其余 −0.08%～−0.50%；两端无场景越线，归档均 5,674,287 B、跨版本 cross-verify rc=0、提取 SHA-256 一致。
+- 文档与边界：开发指南升至 v1.4，新增 [`docs/pakt-engine-S4与公开push写入器实施与证据记录-v1.md`](docs/pakt-engine-S4与公开push写入器实施与证据记录-v1.md)，同步参考方案、README、进度、backlog 与实施计划 §6。CLI 尚未接进度条/取消；未推送、无远端 CI；未重跑 deny/audit 与百万轮 fuzz；D-1 发布形态仍待拍板。代码提交 `4261447`。
+
 ## 未发布 — pakt-engine API 化补遗：密钥与密钥文件（2026-12-24，本地完成；未推送）
 
 - 查缺补漏审计 `pakt-cli` 全部源文件，确认剩余未 API 化的现有功能只有密钥生成/密钥文件写出（`keygen`/`sign-keygen`）与密钥文件加载；新增 `pakt-engine::keys` 并从 crate 根导出：`Identity`、`IdentityKeySummary { public_key }`、`keygen_identity`、`read_identity_key`、`SigningKeySummary { fingerprint }`、`keygen_signing_key`、`read_signing_key`。

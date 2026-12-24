@@ -1,12 +1,12 @@
 # Pakt API 化（pakt-engine 库化）改造参考方案 v1
 
-> 性质：**已采纳并完成 S1、S2、S3 与 API 化补遗（S1 = 读侧 `pakt-engine` 库 + v0 承诺面 + 独立消费端 `pakt-engine-smoke`；S2 = 写侧 `pack_paths`、目录提取 `extract_archive`、`pakt-engine::host` 与统一 `EngineError`；S3 = `sign_archive`、`repair_keyed`/`repair_no_key` 类型化结果、`rekey_archive` 与收回 7 组过渡缝；API 化补遗 = 密钥生成与密钥文件加载 API；S4 尚未开工，按触发条件暂缓）**
+> 性质：**已采纳并完成 S1、S2、S3、API 化补遗与 S4（S1 = 读侧 `pakt-engine` 库 + v0 承诺面 + 独立消费端 `pakt-engine-smoke`；S2 = 写侧 `pack_paths`、目录提取 `extract_archive`、`pakt-engine::host` 与统一 `EngineError`；S3 = `sign_archive`、`repair_keyed`/`repair_no_key` 类型化结果、`rekey_archive` 与收回 7 组过渡缝；API 化补遗 = 密钥生成与密钥文件加载 API；S4 = 进度/协作式取消与公开 push 式流写入器）**
 > 日期：2026-12-24
 > 基线：`main@6a2d0de`（相对预览候选 `214952d` 只多 7 个文档文件改动），workspace `0.0.0-preview.1`；M3 已签核，首个私有源码预发行版已发布
 > 依据：`docs/开发节奏与实施计划-v2.md` §6、`docs/backlog.md`、`docs/路线图与预览版退出条件-v1.md`、`docs/工程质量标准-v1.md`、`../Opakt/docs/Opakt技术方案与实施路线-v1.md`
 > 读者：Pakt 维护者、Opakt P1 设计者
 
-> **实施状态（2026-12-24）**：用户决定**现在启动 S1**，并明确 Pakt 后续开源、API 将对外开放，开发者文档与实现同步维护。S1 已落地：`crates/pakt-engine`（v0 读侧承诺面）、`pakt-cli` 薄壳化并保留 `pakt_cli::*` 旧路径 re-export、`crates/pakt-engine-smoke` 独立消费端、`crates/pakt-engine/tests/v0_public_api.rs`、CI "Engine consumer smoke" 步骤；开发者文档见 [`pakt-engine-开发指南-v1.md`](pakt-engine-开发指南-v1.md)，实施与证据见 [`pakt-engine-S1实施与证据记录-v1.md`](pakt-engine-S1实施与证据记录-v1.md)。S1 范围按 §6 收紧（不做 C ABI/FFI、不做进度取消、不顺手优化）。随后按计划完成 **S2**：`pack_paths`/`PackOptions`/`PackSummary`、`extract_archive`/`ExtractOptions`/`ExtractReport`/`ExtractWarning`/`ExtractFailure`、`pakt-engine::host`、统一 `EngineError`、CLI `pack`/`extract` 薄壳化、`s2_public_api.rs`（6 项）与 `pakt-engine-smoke --roundtrip` + CI 断言；实施与证据见 [`pakt-engine-S2实施与证据记录-v1.md`](pakt-engine-S2实施与证据记录-v1.md)。D-1（crates.io / git tag / path）**仍未拍板**，当前为方案 C 本地 path 原型形态。随后按计划完成 **S3**：`sign_archive`/`SignOptions`/`SignSummary`、`repair_keyed`/`repair_no_key`/`RepairOutcome`/`RepairMode`、`rekey_archive`/`write_rekey_archive`/`RekeyOptions`/`RekeySummary`/`ShredOldSlots`，7 组 `#[doc(hidden)]` 过渡缝收回为 `pub(crate)`，CLI `sign`/`repair`/`rekey` 薄壳化、conformance/fuzz 切到 engine、`s3_public_api.rs`（3 项）与 `pakt-engine-smoke --s3-ops` + CI 断言；实施与证据见 [`pakt-engine-S3实施与证据记录-v1.md`](pakt-engine-S3实施与证据记录-v1.md)。随后按用户要求完成**查缺补漏（API 化补遗）**：新增 `keygen_identity`/`keygen_signing_key`/`read_identity_key`/`read_signing_key`、`IdentityKeySummary`/`SigningKeySummary` 与 `Identity` 根导出，CLI `keygen`/`sign-keygen` 和身份/签名密钥文件读取薄壳化，新增 `keys_public_api.rs`（4 项；WSL 含 `cfg(unix)` 符号链接用例共 5 项）与 `pakt-engine-smoke --key-ops` + CI 断言；实施与证据见 [`pakt-engine-API补遗实施与证据记录-v1.md`](pakt-engine-API补遗实施与证据记录-v1.md)。查缺补漏确认其余 CLI 侧代码为参数/输出/退出码、`--trust` 信任锚、口令文件与 `PAKT_PASSWORD`、安全确认闸及 `bench` 诊断，不属于归档引擎漏迁；S4（进度/取消）与公开 push 式流写入器仍是未实现的新能力，不顺手实现。D-1 仍未拍板。
+> **实施状态（2026-12-24）**：用户决定**现在启动 S1**，并明确 Pakt 后续开源、API 将对外开放，开发者文档与实现同步维护。S1 已落地：`crates/pakt-engine`（v0 读侧承诺面）、`pakt-cli` 薄壳化并保留 `pakt_cli::*` 旧路径 re-export、`crates/pakt-engine-smoke` 独立消费端、`crates/pakt-engine/tests/v0_public_api.rs`、CI "Engine consumer smoke" 步骤；开发者文档见 [`pakt-engine-开发指南-v1.md`](pakt-engine-开发指南-v1.md)，实施与证据见 [`pakt-engine-S1实施与证据记录-v1.md`](pakt-engine-S1实施与证据记录-v1.md)。S1 范围按 §6 收紧（不做 C ABI/FFI、不做进度取消、不顺手优化）。随后按计划完成 **S2**：`pack_paths`/`PackOptions`/`PackSummary`、`extract_archive`/`ExtractOptions`/`ExtractReport`/`ExtractWarning`/`ExtractFailure`、`pakt-engine::host`、统一 `EngineError`、CLI `pack`/`extract` 薄壳化、`s2_public_api.rs`（6 项）与 `pakt-engine-smoke --roundtrip` + CI 断言；实施与证据见 [`pakt-engine-S2实施与证据记录-v1.md`](pakt-engine-S2实施与证据记录-v1.md)。D-1（crates.io / git tag / path）**仍未拍板**，当前为方案 C 本地 path 原型形态。随后按计划完成 **S3**：`sign_archive`/`SignOptions`/`SignSummary`、`repair_keyed`/`repair_no_key`/`RepairOutcome`/`RepairMode`、`rekey_archive`/`write_rekey_archive`/`RekeyOptions`/`RekeySummary`/`ShredOldSlots`，7 组 `#[doc(hidden)]` 过渡缝收回为 `pub(crate)`，CLI `sign`/`repair`/`rekey` 薄壳化、conformance/fuzz 切到 engine、`s3_public_api.rs`（3 项）与 `pakt-engine-smoke --s3-ops` + CI 断言；实施与证据见 [`pakt-engine-S3实施与证据记录-v1.md`](pakt-engine-S3实施与证据记录-v1.md)。随后按用户要求完成**查缺补漏（API 化补遗）**：新增 `keygen_identity`/`keygen_signing_key`/`read_identity_key`/`read_signing_key`、`IdentityKeySummary`/`SigningKeySummary` 与 `Identity` 根导出，CLI `keygen`/`sign-keygen` 和身份/签名密钥文件读取薄壳化，新增 `keys_public_api.rs`（4 项；WSL 含 `cfg(unix)` 符号链接用例共 5 项）与 `pakt-engine-smoke --key-ops` + CI 断言；实施与证据见 [`pakt-engine-API补遗实施与证据记录-v1.md`](pakt-engine-API补遗实施与证据记录-v1.md)。查缺补漏确认其余 CLI 侧代码为参数/输出/退出码、`--trust` 信任锚、口令文件与 `PAKT_PASSWORD`、安全确认闸及 `bench` 诊断，不属于归档引擎漏迁。随后用户要求实现 **S4 进度/协作式取消与公开 push 式流写入器**，已落地 `ProgressPhase`/`ProgressEvent`/`ProgressObserver`/`CancelToken`/`OperationControl`、`EngineError::Cancelled`、全部 `*_with_control` 入口、`PackEntry`/`PushArchiveWriter`、`s4_public_api.rs`（6 项）与 `pakt-engine-smoke --s4-ops` + CI 断言；实施与证据见 [`pakt-engine-S4与公开push写入器实施与证据记录-v1.md`](pakt-engine-S4与公开push写入器实施与证据记录-v1.md)。D-1 仍未拍板。
 
 ## 0. 结论摘要
 
@@ -67,7 +67,7 @@
 | S2 打包、目录提取、本地输出发布 | 暂缓 | 等 Opakt P1 真调用到 pack/extract，或出现第二个消费者 |
 | S3 签名、`repair`、`rekey` | **已交付（2026-12-24）** | 按计划完成；详见 S3 实施与证据记录 |
 | API 化补遗：密钥生成与密钥文件加载 | **已交付（2026-12-24）** | 查缺补漏发现 `keygen`/`sign-keygen` 与密钥文件读取仍在 CLI；已迁入 engine 并保持 CLI 行为，详见 API 补遗实施与证据记录 |
-| S4 进度、协作式取消 | 暂缓 | 等 Opakt 的 `operation_id` / 事件模型冻结 |
+| S4 进度、协作式取消与 push 写入器 | 已交付（2026-12-24） | 见 §6 S4 与开发指南 §6.10 |
 | C ABI / FFI | **不做** | 只有 Flutter 路线胜出才评估；放 Opakt 仓（`opakt-bridge`）或将来独立 `pakt-capi` 薄层 |
 | CLI `--json` / JSON-RPC | **不做** | 不是 Opakt 的接入方式；将来脚本需要属 CLI 独立功能 |
 
@@ -244,11 +244,11 @@ pub use stream::{
 | 整档完整验证成功 | `verify_archive_source_with_options` 返回 `Ok(VerifiedSummary)`（Merkle 根、全部砖、FEC `parity_mac`、`sb_mac` 均通过） | 不证明发布者身份 |
 | 签名有效且可信 | `summary.signature_fingerprint == Some(fp)`，且调用方用自己的信任锚判定 `fp` 匹配 | **engine 不判信任**；`--trust` 匹配逻辑留在调用方 / CLI |
 
-### 5.5 预留但不实现（S4 形状，现在不写一行）
+### 5.5 预留形状（已按 S4 交付）
 
-- **进度**：将来新增 `ProgressObserver`（已处理砖数/字节、阶段），以新方法或选项加入，不破坏 v0。
-- **取消**：协作式 `CancelToken`，只在砖 / 条带 / 64 KiB chunk 边界检查。语义：取消 = 停止派发；是否已提交由调用方 host 事务决定（整档 pack/repair/rekey 取消 = 清理临时文件、不发布；目录提取取消 = 已 rename 的成员保留，返回已提交清单）。
-- 两者都等 Opakt 的 `operation_id` / 事件模型冻结后再冻结接口；v0 不加空 trait、不加占位参数。
+- **进度**：新增 `ProgressObserver`（`ProgressEvent`：阶段、砖/stripe 计数与字节快照），以 `*_with_control` 新方法加入，不破坏既有签名。
+- **取消**：协作式 `CancelToken`，只在砖 / 条带 / 64 KiB chunk 边界检查；取消 = 停止派发并返回 `EngineError::Cancelled`，整档 pack/sign/repair/rekey 清理临时文件、不发布；目录提取保留已 rename 成员并返回已提交清单/报告。
+- 交付：控制类型与受控入口见开发指南 §6.10；未做异步/墙钟超时，CLI 尚未接进度条/取消。
 
 ## 6. 分阶段改造路线
 
@@ -283,11 +283,11 @@ pub use stream::{
 - 交付事实：公开 `sign_archive` / `repair_no_key` / `repair_keyed` / `rekey_archive` / `write_rekey_archive` 及选项/摘要类型；CLI `sign`/`repair`/`rekey` 薄壳化；7 组过渡缝改 `pub(crate)`；公开调用方测试 `s3_public_api.rs` 3 项、`--s3-ops` smoke 与 CI 断言；公开 push 式流写入器未随 S3 实现（留作后续）。
 - 验收：`repair` / `rekey` / `signature` 既有测试与 CLI stdout/退出码保持不变；Opakt 能拿到 typed outcome 并通过 `pakt_engine` 根导出完成 sign/repair/rekey。
 
-### S4 进度与协作式取消（等 Opakt 事件模型）
+### S4 进度、协作式取消与公开 push 流写入器（已交付 2026-12-24）
 
-- 在 `verify` / `stream_file` / `extract` / `pack` / `repair` / `rekey` 的砖 / 条带 / chunk 边界打点；新增方法，不破坏 v0。
-- 写清取消语义（哪些输出已提交、临时文件如何清理、能否续跑=否）。
-- 门禁：性能回退 ≤5%；新增取消/短读/预算单测。
+- 在 `verify` / `stream_file` / `extract` / `pack` / `sign` / `repair` / `rekey` 的砖 / 条带 / 64 KiB 边界打点，新增 `*_with_control` 入口，不破坏既有签名。
+- 写清取消语义（哪些输出已提交、临时文件如何清理、不能续跑）；`PushArchiveWriter` 以调用方驱动、停止 push 即取消，不内建控制对象。
+- 交付事实：`ProgressPhase`/`ProgressEvent`/`ProgressObserver`/`CancelToken`/`OperationControl`、`EngineError::Cancelled`、`verify_archive_source_with_control`、`stream_file_with_control`、`extract_archive_with_control`、`pack_paths_with_control`、`sign_archive_with_control`、`rekey_archive_with_control`/`write_rekey_archive_with_control`、`repair_*_with_control`、`PackEntry`/`PushArchiveWriter`；集成测试 `s4_public_api.rs` 6 项、`--s4-ops` smoke 与 CI 断言。
 
 ## 7. 外部可消费形态与版本（D-1，请在 S1 开工前拍板）
 
@@ -356,7 +356,7 @@ Windows 本地与 WSL Ubuntu-26.04 两端都要跑（`~/pakt` 副本）；改了
 | API 承诺过早/过宽 | 中 | v0 只承诺读侧 12 个符号左右；其余 `#[doc(hidden)]`/非承诺；0.x 允许演进并写清破坏政策 |
 | Pakt 私有 vs Opakt 开源 | 高（仅对 Opakt 发布） | D-1 在 Opakt 对外前闭合：优先 crates.io 发布四个库 crate；原型期 path 不对外 |
 | 错误语义混淆（I/O 冒充 `E_TRUNCATED`） | 中 | v0 照旧并写明（§3.4）；S2/S3 统一引擎错误时单独冻结 + CLI 映射回归 |
-| 范围蔓延（FFI / 进度 / 取消 / 异步一起做） | 中 | §4.3 硬约束 + §2.3 时机表 + 启动条件；S4 等 Opakt 事件模型 |
+| 范围蔓延（FFI / 异步 / 墙钟超时一起做） | 中 | §4.3 硬约束 + 非目标表；S4 已交付协作式取消与进度，异步/FFI 不在范围 |
 | `pakt-conformance` / `pakt-fuzz` 改依赖后覆盖下降 | 低 | 向量命令与 fuzz 入口名/参数不变；CI 的 100k fuzz smoke 保持 |
 | 时间被证据线挤占 | 中 | S1 只占 1–2 个专注时段；不阻塞 preview 证据工作；Opakt 暂缓就继续留在 backlog |
 
