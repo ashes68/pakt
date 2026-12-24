@@ -1,9 +1,11 @@
 //! CLI adapter for the append-only rekey core (E-M3-05).
 
-use super::{read_identity_file, read_password_file, read_signing_key, ParsedSecret};
+use super::{read_password_file, ParsedSecret};
 use crate::error::CliError;
 use pakt_crypto::identity::decode_public_key_bech32;
-use pakt_engine::{rekey_archive, RekeyOptions, ShredOldSlots};
+use pakt_engine::{
+    read_identity_key, read_signing_key, rekey_archive, RekeyOptions, ShredOldSlots,
+};
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -27,7 +29,7 @@ impl Credential<'_> {
                 }
                 Ok(ParsedSecret::Password(password))
             }
-            Self::Identity(path) => Ok(ParsedSecret::Identity(Box::new(read_identity_file(
+            Self::Identity(path) => Ok(ParsedSecret::Identity(Box::new(read_identity_key(
                 Path::new(path),
             )?))),
         }
@@ -145,7 +147,10 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 .collect::<Result<_, _>>()?,
         ),
     };
-    let signing_key = args.sign_key.map(read_signing_key).transpose()?;
+    let signing_key = args
+        .sign_key
+        .map(|path| read_signing_key(Path::new(path)))
+        .transpose()?;
     let summary = rekey_archive(
         args.archive,
         args.output,

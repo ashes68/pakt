@@ -1,16 +1,13 @@
 //! `pakt sign-keygen --secret-out FILE [--fingerprint-out FILE]`
 //!
-//! Generates an Ed25519 + ML-DSA-65 signing key pair, writes the frozen 80 B
-//! `PAKSIGN1` private key file (POSIX 0600, never overwrites, rejects
-//! symlinks) and optionally writes the 64-hex key fingerprint plus newline.
-//! The fingerprint is also printed to stdout.
+//! CLI thin shell: argument parsing, terminal output and exit-code mapping
+//! only. Signing-key generation and exclusive key-file publication live in
+//! `pakt_engine::keygen_signing_key`.
 
-use crate::cmd::keygen::{ensure_absent, write_new_file};
 use crate::cmd::set_once;
 use crate::error::CliError;
 use crate::hexutil;
-use pakt_crypto::signature::SigningKeyPair;
-use std::fs;
+use pakt_engine::keygen_signing_key;
 use std::path::Path;
 
 const USAGE: &str = "usage: pakt sign-keygen --secret-out FILE [--fingerprint-out FILE]";
@@ -53,36 +50,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     let secret_out = secret_out.ok_or_else(|| CliError::arg("missing --secret-out"))?;
     let secret_path = Path::new(&secret_out);
     let fingerprint_path = fingerprint_out.as_deref().map(Path::new);
-    ensure_absent(secret_path, "secret output")?;
-    if let Some(path) = fingerprint_path {
-        if path == secret_path {
-            return Err(CliError::arg(
-                "--fingerprint-out must differ from --secret-out",
-            ));
-        }
-        ensure_absent(path, "fingerprint output")?;
-    }
-
-    let signing_key = SigningKeyPair::generate()?;
-    let file_bytes = signing_key.to_file_bytes();
-    let fingerprint = hexutil::encode(&signing_key.fingerprint());
-    if file_bytes.len() != pakt_crypto::signature::SIGN_KEY_FILE_LEN || fingerprint.len() != 64 {
-        return Err(CliError::message(
-            1,
-            "internal error: generated signing key length mismatch",
-        ));
-    }
-
-    write_new_file(secret_path, &file_bytes[..], 0o600, "secret output")?;
-    if let Some(path) = fingerprint_path {
-        let mut fingerprint_file = Vec::with_capacity(fingerprint.len() + 1);
-        fingerprint_file.extend_from_slice(fingerprint.as_bytes());
-        fingerprint_file.push(b'\n');
-        if let Err(err) = write_new_file(path, &fingerprint_file, 0o644, "fingerprint output") {
-            let _ = fs::remove_file(secret_path);
-            return Err(err);
-        }
-    }
-    println!("{fingerprint}");
+    let summary = keygen_signing_key(secret_path, fingerprint_path)?;
+    println!("{}", hexutil::encode(&summary.fingerprint));
     Ok(())
 }

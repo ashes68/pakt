@@ -7,10 +7,10 @@
 //! superblock pair. Re-signing an already signed archive replaces the old
 //! signature block and superblock pair without changing archive length.
 
-use crate::cmd::{parse_read_options, read_signing_key, resolve_secret, set_once};
+use crate::cmd::{parse_read_options, resolve_secret, set_once};
 use crate::error::CliError;
 use crate::hexutil;
-use pakt_engine::{sign_archive, SignOptions};
+use pakt_engine::{read_signing_key, sign_archive, SignOptions};
 use std::fs;
 use std::path::Path;
 
@@ -104,7 +104,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     }
     let read_options = parse_read_options(threads)?;
     let secret = resolve_secret(plaintext, password, password_file, identity, &[])?;
-    let signing_key = read_signing_key(&sign_key)?;
+    let signing_key = read_signing_key(Path::new(&sign_key))?;
     let summary = sign_archive(
         archive_path,
         out_path,

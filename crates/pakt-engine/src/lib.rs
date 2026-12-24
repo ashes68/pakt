@@ -5,7 +5,7 @@
 //! Opakt front end. It owns archive-level behavior: superblock and key-slot
 //! handling, directory/manifest validation, filters and codecs, brick
 //! authentication, Merkle verification, FEC repair, rekeying, signing,
-//! path-based packing and extraction.
+//! path-based packing, extraction, and key-file generation/loading.
 //! The CLI keeps argument parsing, CLI-specific defaults, terminal output and
 //! exit codes.
 //!
@@ -44,6 +44,13 @@
 //! * credential rotation: [`RekeyOptions`], [`RekeySummary`], [`ShredOldSlots`],
 //!   [`rekey_archive`] (path API), [`write_rekey_archive`] (caller-supplied
 //!   writer)
+//!
+//! **Key generation and key files (API gap-fill):**
+//!
+//! * recipient identities: [`Identity`], [`IdentityKeySummary`],
+//!   [`keygen_identity`], [`read_identity_key`]
+//! * signing keys: [`SigningKeyPair`], [`SigningKeySummary`],
+//!   [`keygen_signing_key`], [`read_signing_key`]
 //!
 //! Everything else in this crate — other module paths, the legacy in-memory
 //! builders in [`archive`], the internal streaming writer in [`stream`],
@@ -92,11 +99,16 @@
 //!   create-if-absent; filesystems without hard links fail closed). Shredding
 //!   only zeroes historical key slots in the output; it is not physical
 //!   erasure and does not prevent rollback to an unshredded copy.
-//! * S2/S3 operations report source and destination I/O through
+//! * S2/S3/key-file operations report source and destination I/O through
 //!   [`EngineError::Io`] (including legacy `FileSource` positional-read I/O);
 //!   protocol/authentication failures stay in [`EngineError::Pakt`], and
 //!   dynamic caller-argument failures use [`EngineError::Arg`]. The v0 read
 //!   APIs keep their original `PaktError` / `StreamError` signatures.
+//! * [`keygen_identity`] and [`keygen_signing_key`] never overwrite existing
+//!   paths or follow symlink outputs; the secret file is created exclusively
+//!   with POSIX `0600` (no Windows ACL claim), synced, and removed if writing
+//!   the optional sidecar fails. [`read_identity_key`] and
+//!   [`read_signing_key`] reject symlinks and non-regular files before reading.
 
 #![forbid(unsafe_code)]
 
@@ -107,6 +119,7 @@ pub mod extract;
 pub mod fec_writer;
 pub mod hexutil;
 pub mod host;
+pub mod keys;
 pub mod layout;
 pub mod pack;
 pub mod paktlz;
@@ -132,7 +145,12 @@ pub use extract::{
     ExtractWarningKind, ExtractedEntry, ExtractedKind,
 };
 pub use fec_writer::{FecParams, FEC_DEFAULT_K, FEC_DEFAULT_R};
+pub use keys::{
+    keygen_identity, keygen_signing_key, read_identity_key, read_signing_key, IdentityKeySummary,
+    SigningKeySummary,
+};
 pub use pack::{pack_paths, PackOptions, PackSummary};
+pub use pakt_crypto::identity::Identity;
 pub use pakt_crypto::signature::SigningKeyPair;
 pub use pakt_spec::error::{ErrorCode, PaktError};
 pub use pakt_spec::frame::FilterSpec;

@@ -4,11 +4,11 @@
 //! output only. Input walking, dictionary planning, the streaming writer and
 //! atomic output publication live in `pakt_engine::pack_paths`.
 
-use crate::cmd::{read_signing_key, resolve_secret, set_once};
+use crate::cmd::{resolve_secret, set_once};
 use crate::error::CliError;
 use pakt_engine::{
-    pack_paths, Codec, FecParams, FilterSpec, PackOptions, FEC_DEFAULT_K, FEC_DEFAULT_R,
-    NAME_POLICY_LOOSE, NAME_POLICY_PORTABLE,
+    pack_paths, read_signing_key, Codec, FecParams, FilterSpec, PackOptions, FEC_DEFAULT_K,
+    FEC_DEFAULT_R, NAME_POLICY_LOOSE, NAME_POLICY_PORTABLE,
 };
 use pakt_spec::consts::{
     FILTER_ID_BCJ_ARM64, FILTER_ID_BCJ_X86, FILTER_ID_DELTA, FILTER_ID_NONE, FILTER_ID_SHUFFLE,
@@ -195,7 +195,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     }
     let secret = resolve_secret(plaintext, password, password_file, None, &recipients)?;
     let signing_key = match sign_key.as_deref() {
-        Some(path) => Some(read_signing_key(path)?),
+        Some(path) => Some(read_signing_key(Path::new(path))?),
         None => None,
     };
     // E-M3-01.2: change only the ordinary CLI default. An omitted codec

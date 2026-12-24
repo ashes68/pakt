@@ -16,7 +16,6 @@ use crate::archive::Secret;
 use crate::error::CliError;
 use crate::pipeline::ReadOptions;
 use pakt_crypto::identity::{decode_public_key_bech32, Identity, PUBLIC_KEY_LEN};
-use pakt_crypto::signature::SigningKeyPair;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -70,9 +69,9 @@ pub(crate) fn resolve_secret(
         return Ok(ParsedSecret::RecipientPublicKeys(keys));
     }
     if let Some(path) = identity_file {
-        return Ok(ParsedSecret::Identity(Box::new(read_identity_file(
-            Path::new(&path),
-        )?)));
+        return Ok(ParsedSecret::Identity(Box::new(
+            pakt_engine::read_identity_key(Path::new(&path))?,
+        )));
     }
     if count == 0 {
         match env::var("PAKT_PASSWORD") {
@@ -129,9 +128,9 @@ pub(crate) fn resolve_explicit_secret(
         return Ok(ParsedSecret::Plaintext);
     }
     if let Some(path) = identity_file {
-        return Ok(ParsedSecret::Identity(Box::new(read_identity_file(
-            Path::new(&path),
-        )?)));
+        return Ok(ParsedSecret::Identity(Box::new(
+            pakt_engine::read_identity_key(Path::new(&path))?,
+        )));
     }
     let password = if let Some(pw) = password {
         pw
@@ -146,18 +145,6 @@ pub(crate) fn resolve_explicit_secret(
         return Err(CliError::arg("password must not be empty"));
     }
     Ok(ParsedSecret::Password(Zeroizing::new(password)))
-}
-
-fn read_identity_file(path: &Path) -> Result<Identity, CliError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| CliError::io("stat identity file", e))?;
-    if meta.file_type().is_symlink() {
-        return Err(CliError::arg("identity file must not be a symlink"));
-    }
-    if !meta.is_file() {
-        return Err(CliError::arg("identity path is not a regular file"));
-    }
-    let bytes = fs::read(path).map_err(|e| CliError::io("read identity file", e))?;
-    Ok(Identity::from_file_bytes(&bytes)?)
 }
 
 fn read_password_file(path: &Path) -> Result<String, CliError> {
@@ -179,21 +166,6 @@ pub(crate) fn set_once(
     }
     *slot = Some(value);
     Ok(())
-}
-
-/// Read and validate a `PAKSIGN1` signing key file; symlinks and non-regular
-/// paths are rejected before reading.
-pub(crate) fn read_signing_key(path: &str) -> Result<SigningKeyPair, CliError> {
-    let path = Path::new(path);
-    let meta = fs::symlink_metadata(path).map_err(|e| CliError::io("stat signing key file", e))?;
-    if meta.file_type().is_symlink() {
-        return Err(CliError::arg("signing key file must not be a symlink"));
-    }
-    if !meta.is_file() {
-        return Err(CliError::arg("signing key path is not a regular file"));
-    }
-    let bytes = fs::read(path).map_err(|e| CliError::io("read signing key file", e))?;
-    Ok(SigningKeyPair::from_file_bytes(&bytes)?)
 }
 
 /// Parse the optional `--threads N` value into read options. Absence keeps the

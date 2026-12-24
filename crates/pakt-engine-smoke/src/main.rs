@@ -7,16 +7,19 @@
 //!     (--plaintext | --password PW)
 //!     [--expect-member ARCHIVE_PATH --expect FILE]
 //! pakt-engine-smoke --s3-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)
+//! pakt-engine-smoke --key-ops INPUT_DIR WORK_DIR
 //! ```
 //!
 //! Deliberately depends only on `pakt-engine` (and `std`): it is the proof
 //! that the public surface is sufficient to inspect, fully verify, open,
-//! list, stream, pack, sign, rekey, verify and extract without `pakt-cli`.
+//! list, stream, pack, sign, rekey, verify, extract and manage key files
+//! without `pakt-cli`.
 //! Exit status: `0` on success, the `ErrorCode` numeric value for protocol
 //! failures (`2` for argument errors, `1` for local I/O or usage problems).
 
 use pakt_engine::{
-    extract_archive, inspect_archive_source, pack_paths, rekey_archive, sign_archive,
+    extract_archive, inspect_archive_source, keygen_identity, keygen_signing_key, pack_paths,
+    read_identity_key, read_signing_key, rekey_archive, sign_archive,
     verify_archive_source_with_options, ArchiveReader, EngineError, ExtractOptions, FileSource,
     PackOptions, PaktError, ReadOptions, RekeyOptions, Secret, ShredOldSlots, SignOptions,
     SigningKeyPair, StreamError,
@@ -26,7 +29,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: pakt-engine-smoke ARCHIVE (--plaintext | --password PW) [--member PATH] [--out FILE] [--expect FILE]\n       pakt-engine-smoke --roundtrip INPUT_DIR OUT_ARCHIVE OUT_DIR (--plaintext | --password PW) [--expect-member PATH --expect FILE]\n       pakt-engine-smoke --s3-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)";
+const USAGE: &str = "usage: pakt-engine-smoke ARCHIVE (--plaintext | --password PW) [--member PATH] [--out FILE] [--expect FILE]\n       pakt-engine-smoke --roundtrip INPUT_DIR OUT_ARCHIVE OUT_DIR (--plaintext | --password PW) [--expect-member PATH --expect FILE]\n       pakt-engine-smoke --s3-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)\n       pakt-engine-smoke --key-ops INPUT_DIR WORK_DIR";
 
 enum SmokeError {
     Pakt(PaktError),
@@ -314,6 +317,134 @@ fn run_s3_ops(args: &[String]) -> Result<(), SmokeError> {
     Ok(())
 }
 
+fn run_key_ops(args: &[String]) -> Result<(), SmokeError> {
+    let mut positionals: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            other if other.starts_with('-') => {
+                return Err(SmokeError::Local(format!(
+                    "unknown option {other}: {USAGE}"
+                )));
+            }
+            other => positionals.push(other.to_string()),
+        }
+    }
+    if positionals.len() != 2 {
+        return Err(SmokeError::Local(format!(
+            "--key-ops expects INPUT_DIR WORK_DIR: {USAGE}"
+        )));
+    }
+    let input_dir = PathBuf::from(&positionals[0]);
+    let work_dir = PathBuf::from(&positionals[1]);
+    std::fs::create_dir_all(&work_dir)
+        .map_err(|err| SmokeError::Local(format!("create {}: {err}", work_dir.display())))?;
+    let identity_secret = work_dir.join("identity.key");
+    let identity_public = work_dir.join("identity.pub");
+    let signing_secret = work_dir.join("signing.key");
+    let signing_fingerprint = work_dir.join("signing.fp");
+    let archive = work_dir.join("key-base.pakt");
+    let signed = work_dir.join("key-signed.pakt");
+
+    let identity_summary = keygen_identity(&identity_secret, Some(&identity_public))?;
+    let identity = read_identity_key(&identity_secret)?;
+    if identity.public_key_bech32()? != identity_summary.public_key {
+        return Err(SmokeError::Local(
+            "identity public key differs from generated summary".into(),
+        ));
+    }
+    let expected_public_file = format!("{}\n", identity_summary.public_key);
+    let actual_public_file = std::fs::read_to_string(&identity_public)
+        .map_err(|err| SmokeError::Local(format!("read {}: {err}", identity_public.display())))?;
+    if actual_public_file != expected_public_file {
+        return Err(SmokeError::Local(
+            "identity public key file differs from generated summary".into(),
+        ));
+    }
+
+    let signing_summary = keygen_signing_key(&signing_secret, Some(&signing_fingerprint))?;
+    let signing_key = read_signing_key(&signing_secret)?;
+    if signing_key.fingerprint() != signing_summary.fingerprint {
+        return Err(SmokeError::Local(
+            "signing key fingerprint differs from generated summary".into(),
+        ));
+    }
+    let expected_fp_file = format!("{}\n", hex(&signing_summary.fingerprint));
+    let actual_fp_file = std::fs::read_to_string(&signing_fingerprint).map_err(|err| {
+        SmokeError::Local(format!("read {}: {err}", signing_fingerprint.display()))
+    })?;
+    if actual_fp_file != expected_fp_file {
+        return Err(SmokeError::Local(
+            "signing fingerprint file differs from generated summary".into(),
+        ));
+    }
+    println!(
+        "keygen: ok identity_public_len={} signing_fingerprint={}",
+        identity_summary.public_key.len(),
+        hex(&signing_summary.fingerprint)
+    );
+
+    let public_bytes = identity.public_key_bytes()?;
+    let packed = pack_paths(
+        &archive,
+        std::slice::from_ref(&input_dir),
+        Secret::RecipientPublicKeys(std::slice::from_ref(&public_bytes)),
+        &PackOptions::default(),
+    )?;
+    println!(
+        "pack: ok entries={} archive_len={}",
+        packed.entry_count, packed.archive_len
+    );
+
+    let source = FileSource::open(&archive)?;
+    let len = source.len();
+    let verified_plain = verify_archive_source_with_options(
+        &source,
+        len,
+        Secret::Identity(&identity),
+        None,
+        ReadOptions::sequential(),
+    )?;
+    println!("verify: ok entries={}", verified_plain.entries.len());
+
+    let signed_summary = sign_archive(
+        &archive,
+        &signed,
+        Secret::Identity(&identity),
+        &signing_key,
+        &SignOptions::default(),
+    )?;
+    println!(
+        "sign: ok archive_len={} key_fingerprint={}",
+        signed_summary.archive_len,
+        hex(&signed_summary.key_fingerprint)
+    );
+
+    let source = FileSource::open(&signed)?;
+    let len = source.len();
+    let verified = verify_archive_source_with_options(
+        &source,
+        len,
+        Secret::Identity(&identity),
+        None,
+        ReadOptions::sequential(),
+    )?;
+    if verified.signature_fingerprint != Some(signing_summary.fingerprint) {
+        return Err(SmokeError::Local(
+            "signed archive signature fingerprint mismatch".into(),
+        ));
+    }
+    println!(
+        "key-verify: ok entries={} signed={}",
+        verified.entries.len(),
+        verified.signature_fingerprint.is_some()
+    );
+    Ok(())
+}
+
 fn run() -> Result<(), SmokeError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--roundtrip") {
@@ -321,6 +452,9 @@ fn run() -> Result<(), SmokeError> {
     }
     if args.first().map(String::as_str) == Some("--s3-ops") {
         return run_s3_ops(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("--key-ops") {
+        return run_key_ops(&args[1..]);
     }
     let mut archive: Option<String> = None;
     let mut plaintext = false;
