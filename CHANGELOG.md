@@ -2,6 +2,14 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 未发布 — pakt-engine API 化补遗：密钥与密钥文件（2026-12-24，本地完成；未推送）
+
+- 查缺补漏审计 `pakt-cli` 全部源文件，确认剩余未 API 化的现有功能只有密钥生成/密钥文件写出（`keygen`/`sign-keygen`）与密钥文件加载；新增 `pakt-engine::keys` 并从 crate 根导出：`Identity`、`IdentityKeySummary { public_key }`、`keygen_identity`、`read_identity_key`、`SigningKeySummary { fingerprint }`、`keygen_signing_key`、`read_signing_key`。
+- 语义：生成前检查全部输出路径（已存在/symlink/同路径 `E_ARG`，不覆盖）；私钥 `PAKTKEY1` 2448 B / `PAKSIGN1` 80 B 以独占 create-new + POSIX `0600` + `sync_all` 写出，可选侧文件 `0644`（公钥+换行 / 64 hex 指纹+换行），侧文件失败删除本次私钥；读取拒绝 symlink/非普通文件。摘要只含公钥/指纹，私钥缓冲 `Zeroizing`；不宣称 Windows ACL/KMS/跨文件事务。CLI `keygen`/`sign-keygen` 与 `cmd/mod.rs`/`pack`/`sign`/`rekey` 的密钥文件读取改调 engine，参数/stdout/stderr/退出码保持不变。
+- 测试与 CI：新增 `crates/pakt-engine/tests/keys_public_api.rs`（Windows 4 项，Unix 另 1 项 symlink 用例）、`keys.rs` Unix 独占写单测 1 项（自 CLI 迁入）；`pakt-engine-smoke` 新增 `--key-ops INPUT_DIR WORK_DIR`（生成/加载密钥→收件人加密打包→身份解锁 verify→加载密钥签名→指纹验证），CI 增加运行与 5 条 grep 断言。`Cargo.toml`/`Cargo.lock` 无变化。
+- 门禁：Windows **357 passed, 0 failed**、WSL Ubuntu-26.04 **363 passed, 0 failed**；双端 fmt/clippy `-D warnings`/release、Rust 与独立 Python v0–v9、`--key-ops` 与 `--s3-ops` release smoke、`cargo tree`（engine/smoke/fuzz 无 `pakt-cli`）、源约束扫描、`git diff --check` 通过；Windows `actionlint` 通过（WSL 未装）。未改归档热路径，不跑 A/B、不声明性能结论；不重跑 deny/audit/百万轮 fuzz。
+- 文档与边界：开发指南升至 v1.3，新增 [`docs/pakt-engine-API补遗实施与证据记录-v1.md`](docs/pakt-engine-API补遗实施与证据记录-v1.md)，同步参考方案、README、进度、backlog 与实施计划 §6。`bench`、`--trust`、口令文件/`PAKT_PASSWORD`、`--confirm` 安全闸有意留在 CLI；公开 push 式流写入器与 S4（进度/取消）仍未实现；未推送、无远端 CI；D-1 仍待拍板。代码提交 `151b90a`。
+
 ## 未发布 — pakt-engine S3 签名/修复/换钥与收回过渡缝（2026-12-24，本地完成；未推送）
 
 - 新增签名写入公共 API：**`sign_archive`** / `SignOptions { read }` / `SignSummary { archive_len, key_fingerprint }`。先按 `ReadOptions` 完整验证输入，再复制并写入新 `SignatureBlock` 与双超块；同路径 `E_ARG`、目标已存在 `E_PATH`、re-sign 不改变归档长度；指纹不是信任判决。

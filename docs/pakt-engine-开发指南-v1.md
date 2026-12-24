@@ -1,9 +1,9 @@
 # `pakt-engine` 开发指南 v1
 
-> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host API + S3 签名写入/repair/rekey 已落地**，随 workspace `0.0.0-preview.1` 预览版线维护
+> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host API + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）已落地**，随 workspace `0.0.0-preview.1` 预览版线维护
 > 日期：2026-12-24
 > 适用对象：`pakt-engine` 内部维护者、`pakt-cli` 维护者、Opakt（`opakt-bridge`）及其他外部 Rust 消费者
-> 参考：`docs/pakt-engine-API化改造参考方案-v1.md`、`docs/spec-pakt-1.md`、`docs/工程质量标准-v1.md`、`docs/backlog.md`、`docs/pakt-engine-S2实施与证据记录-v1.md`、`docs/pakt-engine-S3实施与证据记录-v1.md`
+> 参考：`docs/pakt-engine-API化改造参考方案-v1.md`、`docs/spec-pakt-1.md`、`docs/工程质量标准-v1.md`、`docs/backlog.md`、`docs/pakt-engine-S2实施与证据记录-v1.md`、`docs/pakt-engine-S3实施与证据记录-v1.md`、`docs/pakt-engine-API补遗实施与证据记录-v1.md`
 
 本指南同时承担两份职责：
 
@@ -29,6 +29,7 @@
 | 目录/成员提取（`extract_archive`，安全路径、原子写、mtime/mode 回填与告警） | 逐条打印文案、环境变量口令解析 |
 | 宿主基础件（`host`：原子写/无覆盖发布/临时文件/随机/权限 mtime） | repair / rekey 警告文案、`--confirm` 等 CLI 安全闸 |
 | 签名写入（`sign_archive`）、原地 FEC 修复（`repair_no_key`/`repair_keyed`）、换密换钥（`rekey_archive`/`write_rekey_archive`） | 进度回调与取消（S4）、调用方自己的信任锚决策 |
+| 身份/签名密钥生成（`keygen_identity`/`keygen_signing_key`）与冻结密钥文件加载（`read_identity_key`/`read_signing_key`） | KMS/密钥托管、口令文件/环境变量解析、CLI `bench` 诊断与参数策略 |
 
 **架构约束（不可破）**
 
@@ -56,11 +57,12 @@
 pakt-engine = { path = "../pakt/crates/pakt-engine" }
 ```
 
-v0 根导出已包含读侧全部所需类型；S2/S3 起写侧、提取、签名、repair、rekey 的选项与摘要类型也由根导出：
+v0 根导出已包含读侧全部所需类型；S2/S3 起写侧、提取、签名、repair、rekey、密钥与密钥文件的选项与摘要类型也由根导出：
 
 - 明文 / 口令：只依赖 `pakt-engine` 即可（`Secret::Plaintext` / `Secret::Password(&str)`）。
 - 收件人公钥：`Secret::RecipientPublicKeys(&[[u8; 32]])`，只需 `pakt-engine`。
-- 身份文件（`Secret::Identity(&Identity)`）：`Identity` 类型来自 `pakt-crypto`（根导出未包含），需要同名同位 crate 级依赖 `pakt-crypto` 并按 workspace 精确 pin 同版本；**不要自己解析 `PAKTKEY1` 格式**。
+- 身份文件（`Secret::Identity(&Identity)`）：`Identity` 已从 `pakt-engine` 根导出，配合 `read_identity_key` 加载冻结的 `PAKTKEY1` 文件即可，只依赖 `pakt-engine`；**不要自己解析 `PAKTKEY1` 格式**。
+- 身份与签名密钥文件：`keygen_identity`/`keygen_signing_key` 生成并独占写出 `PAKTKEY1`/`PAKSIGN1` 与可选公钥/指纹文件；`read_identity_key`/`read_signing_key` 拒绝 symlink 与非普通文件后加载。生成摘要只含公钥/指纹，不含私钥。
 - 打包选项：`Codec`、`FecParams`、`FilterSpec`、`SigningKeyPair`、`NAME_POLICY_LOOSE`/`NAME_POLICY_PORTABLE`、`FEC_DEFAULT_K`/`FEC_DEFAULT_R` 均从 `pakt-engine` 根导出；使用 `FilterSpec` 构造过滤器时需要 `pakt-spec::consts::FILTER_ID_*` 常量，可加同版本 `pakt-spec` 依赖（或只依赖 `pakt-engine` 并在需要过滤器时显式加 `pakt-spec`）。
 - 函数返回/字段里的 `Superblock`、`Argon2Params` 等格式类型同样来自 `pakt-spec` / `pakt-crypto`；正常字段访问无需显式命名类型，需要命名时再加对应依赖。
 
@@ -138,6 +140,8 @@ fn read_member(archive: &Path, password: Option<&str>, member: &str) -> Result<V
 - `crates/pakt-engine-smoke/src/main.rs`（只依赖 `pakt-engine` 的独立消费端 CLI，含读侧与 `--roundtrip` 打包/验证/提取）
 - `crates/pakt-engine/tests/v0_public_api.rs`（v0 读侧公共面集成测试）
 - `crates/pakt-engine/tests/s2_public_api.rs`（S2 打包/提取公共面集成测试）
+- `crates/pakt-engine/tests/s3_public_api.rs`（S3 签名/修复/换钥公共面集成测试）
+- `crates/pakt-engine/tests/keys_public_api.rs`（密钥生成/加载与归档联用公共面集成测试）
 
 ### 3.1 打包与提取最小流程（S2）
 
@@ -236,6 +240,37 @@ fn sign_repair_rekey(
 - `rekey_archive` 先整档验证输入，再写同目录临时文件并通过硬链接 create-if-absent 发布（不覆盖已有目标；不支持硬链接的文件系统 fail-closed）。失败不保留临时文件。
 - CLI 保留安全闸与文案：`pakt repair` 要求 `--confirm`/`--no-key` 等参数、`pakt rekey --shred-old-slot --confirm` 不可逆警告、`pakt sign` 同路径参数检查顺序。
 
+### 3.3 密钥生成与密钥文件最小流程（API 化补遗）
+
+```rust
+use pakt_engine::{
+    keygen_identity, keygen_signing_key, read_identity_key, read_signing_key, EngineError,
+};
+use std::path::Path;
+
+fn make_and_load_keys(dir: &Path) -> Result<(), EngineError> {
+    let identity_secret = dir.join("identity.key");
+    let identity_public = dir.join("identity.pub");
+    let identity_summary = keygen_identity(&identity_secret, Some(&identity_public))?;
+    let identity = read_identity_key(&identity_secret)?;
+    assert_eq!(identity.public_key_bech32()?, identity_summary.public_key);
+
+    let signing_secret = dir.join("signing.key");
+    let fingerprint_file = dir.join("signing.fp");
+    let signing_summary = keygen_signing_key(&signing_secret, Some(&fingerprint_file))?;
+    let signing_key = read_signing_key(&signing_secret)?;
+    assert_eq!(signing_key.fingerprint(), signing_summary.fingerprint);
+    Ok(())
+}
+```
+
+要点：
+
+- 两个生成 API 在生成密钥前先检查全部输出路径：已存在或 symlink 返回 `EngineError::Arg`，不会覆盖已有文件；两个输出相同路径也返回 `Arg`（`--public-out`/`--fingerprint-out` 必须不同于 `--secret-out`）。
+- 私钥文件以独占 create-new 方式写出，POSIX 权限 `0600`、写入后 `sync_all`；可选公钥/指纹文件权限 `0644`，公钥为小写 bech32 `pakt1...` 加换行，指纹为 64 位小写十六进制加换行；若侧文件写出失败，本次已创建的私钥文件会被删除。Windows 不宣称 ACL 隔离。
+- `keygen_identity`/`keygen_signing_key` 只返回公钥/指纹摘要，不返回私钥字节；密钥材料在生成函数内部以 `Zeroizing` 缓冲使用。
+- `read_identity_key`/`read_signing_key` 在读取前拒绝 symlink 和非普通文件（`Arg`）；读取失败为 `Io`；magic/格式错误透传底层 `Pakt` 错误。库不打印私钥，不读取环境变量或口令文件。
+
 ---
 
 ## 4. 安全语义：四个结论不能混用
@@ -255,6 +290,7 @@ fn sign_repair_rekey(
 
 - `Secret<'a>` 只借用凭据（`Plaintext` / `Password(&str)` / `RecipientPublicKeys(&[[u8; 32]])` / `Identity(&Identity)`），不复制、不序列化；口令/身份的生命周期由调用方管理，调用方不要在日志/错误里打印口令。
 - DEK 只在 `ArchiveReader` 内部持有（`Zeroizing`），不对外暴露；解锁派生临时 key 用完清零。
+- `keygen_identity`/`keygen_signing_key` 生成密钥时使用 `Zeroizing` 缓冲，摘要类型只含公钥/指纹；私钥只写入 `0600` 独占创建的密钥文件（不放宽为覆盖写，不跟随输出 symlink）。`read_*_key` 拒绝 symlink/非普通文件。这里的 `0600` 是 POSIX 权限语义，Windows 不宣称 ACL 隔离，也不做 KMS/硬件密钥托管。
 
 **S2 写侧/提取语义（`pack_paths` / `extract_archive`）**：
 
@@ -306,6 +342,7 @@ pub struct PaktError {
 | `stream_file` / `stream_file_with_options` | `StreamError` | `Io` 仅指 `out.write` 失败 |
 | `pack_paths` / `extract_archive` | `EngineError`（`extract_archive` 失败返回 `ExtractFailure`，`error` 为 `EngineError`） | S2 新接口：源打开/读、目标 I/O 为 `Io`；协议/认证为 `Pakt`；成员缺失/冲突等动态参数为 `Arg` |
 | `sign_archive` / `repair_no_key` / `repair_keyed` / `rekey_archive` / `write_rekey_archive` | `EngineError` | S3 新接口：协议/认证为 `Pakt`，宿主 I/O 为 `Io`，动态参数为 `Arg`（如签名/换钥同路径；换钥输出已存在/输入非普通文件）；签名目标已存在由 `AtomicFile` 返回 `Pakt(Path)` |
+| `keygen_identity` / `keygen_signing_key` / `read_identity_key` / `read_signing_key` | `EngineError` | 密钥文件 API：已存在路径/symlink/同路径/非普通文件为 `Arg`；stat/创建/写/sync/读失败为 `Io`；密钥格式错误与生成内部长度异常为 `Pakt` |
 | `host::*`（`AtomicFile`/`write_new_atomic*`/`random_bytes`） | `EngineError` | 目标已存在等为 `Pakt(Path)`；I/O 失败为 `Io`；随机源失败为 `Io` |
 
 **22 个冻结错误码**（`ErrorCode::code()` / `name()`）：
@@ -343,7 +380,7 @@ pub struct PaktError {
 
 ## 6. 公共 API 参考（crate 根 re-export）
 
-`crates/pakt-engine/src/lib.rs` 根部的 `pub use` 即公开承诺面：v0 读侧符号（S1，签名不变）、S2 新增的写侧/提取/host 符号与 S3 新增的签名/修复/换钥符号。其余 `pub` 项（模块路径下的 legacy `archive` 构建器、`M1StreamingArchive`、`stream::open_archive_path`、`OwnedManifest`、`layout::VerifyPhase`、`testutil`、`host` 模块内未在根导出的实现）**不承诺**，随实现调整。
+`crates/pakt-engine/src/lib.rs` 根部的 `pub use` 即公开承诺面：v0 读侧符号（S1，签名不变）、S2 新增的写侧/提取/host 符号、S3 新增的签名/修复/换钥符号与 API 化补遗的密钥/密钥文件符号。其余 `pub` 项（模块路径下的 legacy `archive` 构建器、`M1StreamingArchive`、`stream::open_archive_path`、`OwnedManifest`、`layout::VerifyPhase`、`testutil`、`host` 模块内未在根导出的实现）**不承诺**，随实现调整。
 
 ### 6.1 v0 读侧符号总表
 
@@ -372,7 +409,7 @@ pub struct PaktError {
 - `Secret::Plaintext`：未加密归档（仍做砖头/结构/Merkle/签名校验）。
 - `Secret::Password(&str)`：口令解锁密钥槽（Argon2id）。
 - `Secret::RecipientPublicKeys(&[[u8; 32]])`：按收件人公钥尝试槽位，不泄露私钥。
-- `Secret::Identity(&Identity)`：身份文件解锁；`Identity` 来自 `pakt-crypto`。
+- `Secret::Identity(&Identity)`：身份文件解锁；`Identity` 由 `pakt-engine` 根导出，可用 `read_identity_key` 从 `PAKTKEY1` 文件加载（或由调用方用 `pakt-crypto` 构造）。
 
 同一 `Secret` 值可重复使用（`Copy`）于 verify 与 open；哪个变体能解锁由归档密钥槽决定，错误时为 `E_UNLOCK_FAILED`。
 
@@ -422,7 +459,7 @@ pub struct PaktError {
 | `FEC_DEFAULT_K` / `FEC_DEFAULT_R` | `16` / `2` | CLI 裸 `--fec` 与库默认推荐值 |
 | `FilterSpec` | re-export 自 `pakt-spec::frame::FilterSpec { id: u8, param: u8 }` | 过滤器链元素；常量在 `pakt-spec::consts::FILTER_ID_*` |
 | `NAME_POLICY_LOOSE` / `NAME_POLICY_PORTABLE` | `0` / `1` | 归档名称策略常量 |
-| `SigningKeyPair` | re-export 自 `pakt-crypto::signature::SigningKeyPair` | `generate()`、`from_file_bytes(&[u8])`、`fingerprint()`（CLI 密钥文件格式见 `pakt sign-keygen`） |
+| `SigningKeyPair` | re-export 自 `pakt-crypto::signature::SigningKeyPair` | `generate()`、`from_file_bytes(&[u8])`、`fingerprint()`；文件生成/加载优先用 `keygen_signing_key`/`read_signing_key`（`PAKSIGN1`，80 B） |
 | `PackOptions` | 字段：`codec: Codec`（默认 `Store`）、`compete: bool`、`content_hash: bool`（默认 `true`）、`filters: Vec<FilterSpec>`、`dict_auto: bool`、`isolate: bool`、`fec: Option<FecParams>`、`name_policy: u8`（默认 portable）、`signing_key: Option<SigningKeyPair>`；`Default` + 脱敏 `Debug`（只显示签名密钥指纹） | 写侧全部选项；后续新增字段走 `Default` 扩展（调用方用 `..Default::default()` 构造） |
 | `PackSummary` | `archive_len`、`entry_count`、`total_bricks`、`data_bricks`、`manifest_brick`、`manifest_brick_count`、`logical_input_bytes`、`merkle_root`、`dictionary_bytes`、`dict_auto_fallback: Option<&'static str>`、`signed: bool` | 成功打包摘要；`dict_auto_fallback` 供调用方转发回退原因 |
 | `pack_paths` | `fn(out_path: &Path, inputs: &[impl AsRef<Path>], secret: Secret<'_>, options: &PackOptions) -> Result<PackSummary, EngineError>` | 收集路径（排序、NFC/loose、拒 symlink）、可选 dict auto 训练/FEC/签名，流式写入并原子发布；目标已存在 `E_PATH` |
@@ -478,6 +515,20 @@ pub struct PaktError {
 
 > `repair_no_key` / `repair_keyed` 是原地原子替换（同目录临时副本 + rename）；`rekey --shred-old-slot` 不可逆警告/`--confirm` 与 `repair --confirm` 属于 CLI 安全闸，库调用方必须自行确认用户意图。`write_rekey_archive` 失败可能留下部分目标，调用方负责丢弃。
 
+### 6.9 密钥与密钥文件符号（API 化补遗，根导出）
+
+| 符号 | 签名 / 形态 | 说明 |
+|---|---|---|
+| `Identity` | re-export 自 `pakt-crypto::identity::Identity` | 收件人身份（X25519 + ML-KEM-768）；`public_key_bech32()`、`public_key_bytes()`、`to_file_bytes()` 等 |
+| `IdentityKeySummary` | `public_key: String` | `keygen_identity` 成功摘要；公钥为小写 bech32 `pakt1...`，不含私钥 |
+| `keygen_identity` | `fn(secret_out: &Path, public_out: Option<&Path>) -> Result<IdentityKeySummary, EngineError>` | 先检查路径（已存在/symlink/同路径 `Arg`），生成身份并以 `0600` 独占写 `PAKTKEY1`（2448 B），可选 `0644` 写公钥+换行；侧文件失败清理私钥 |
+| `read_identity_key` | `fn(path: &Path) -> Result<Identity, EngineError>` | 拒绝 symlink 与非普通文件后读取/校验 `PAKTKEY1`；stat/读失败 `Io`，格式错误 `Pakt` |
+| `SigningKeySummary` | `fingerprint: [u8; 32]` | `keygen_signing_key` 成功摘要；指纹在归档验签中也以同一字节形式出现 |
+| `keygen_signing_key` | `fn(secret_out: &Path, fingerprint_out: Option<&Path>) -> Result<SigningKeySummary, EngineError>` | 先检查路径（已存在/symlink/同路径 `Arg`），生成签名密钥并以 `0600` 独占写 `PAKSIGN1`（80 B），可选 `0644` 写 64 位十六进制指纹+换行；侧文件失败清理私钥 |
+| `read_signing_key` | `fn(path: &Path) -> Result<SigningKeyPair, EngineError>` | 拒绝 symlink 与非普通文件后读取/校验 `PAKSIGN1`；stat/读失败 `Io`，格式错误 `Pakt` |
+
+> 密钥生成/加载 API 只处理冻结文件格式与安全写出，不做 KMS/硬件槽、口令管理或信任锚判断；`keygen`/`sign-keygen` 的 stdout 文案与退出码仍由 CLI 决定。
+
 ---
 
 ## 7. 与 CLI 的对应关系
@@ -490,8 +541,11 @@ pub struct PaktError {
 | `pakt extract ARCHIVE -C DIR MEMBER...` | `extract_archive`（安全 join、Windows loose 碰撞、原子写、mtime/mode 告警、`ExtractReport`） | 参数/口令解析、报告逐条打印、退出码 |
 | `pakt pack` | `pack_paths` + `PackOptions`（CLI 填默认 codec：无 `--compete` 时 `PaktLz` FAST 4 MiB；无 `--codec` 且 `--compete` 时 `Store`） | 参数解析、`--dedupe` no-op/冲突、`--dict auto` 回退 stderr 文案、stdout |
 | `pakt repair` / `pakt rekey` / `pakt sign` | `repair_no_key` / `repair_keyed`（`RepairOutcome`/`RepairMode`）、`rekey_archive`（`RekeyOptions`/`ShredOldSlots`）、`sign_archive`（`SignOptions`/`SignSummary`） | 参数解析与选项冲突、`--confirm`/`--no-key` 安全闸、密码文件读取、同路径参数检查顺序、无信息回显的报错、不可逆/降级警告、stdout/退出码 |
+| `pakt keygen` / `pakt sign-keygen` | `keygen_identity` / `keygen_signing_key`（`IdentityKeySummary`/`SigningKeySummary`） | 参数解析、重复/缺值/未知选项、stdout 公钥或指纹、退出码映射 |
+| 密钥文件加载（`--identity`/`--sign-key`/`--old-identity` 等） | `read_identity_key` / `read_signing_key` | 参数解析与口令文件/`PAKT_PASSWORD` 规则、CLI 退出码 |
 
-- `pakt-cli` 现在只是薄壳：`crates/pakt-cli/src/lib.rs` 用 `pub use pakt_engine::{archive, codec, fec_writer, hexutil, layout, paktlz, pipeline, signature, source, stream};` 保留旧路径（供 `pakt-conformance` 的 `cli::run` 断言调用）；`cmd/pack.rs`、`cmd/extract.rs`、`cmd/sign.rs`、`cmd/repair.rs`、`cmd/rekey.rs` 只做参数解析、默认值/打印/退出码；`fsutil.rs` 只是 `pakt_engine::host` 的兼容外壳，CLI 不再有 `repair`/`rekey` 宿主实现。
+- `pakt-cli` 现在只是薄壳：`crates/pakt-cli/src/lib.rs` 用 `pub use pakt_engine::{archive, codec, fec_writer, hexutil, layout, paktlz, pipeline, signature, source, stream};` 保留旧路径（供 `pakt-conformance` 的 `cli::run` 断言调用）；`cmd/pack.rs`、`cmd/extract.rs`、`cmd/sign.rs`、`cmd/repair.rs`、`cmd/rekey.rs`、`cmd/keygen.rs`、`cmd/sign_keygen.rs` 只做参数解析、默认值/打印/退出码；`fsutil.rs` 只是 `pakt_engine::host` 的兼容外壳；`cmd/mod.rs` 只保留参数/口令解析与 `CliError` 映射，密钥格式加载已改调 `pakt_engine::read_identity_key`/`read_signing_key`。
+- **有意留在 CLI、不属于未 API 化**：`bench kdf`/`bench codec` 是开发诊断工具而非归档引擎能力；`verify --trust` 的信任锚比较、口令文件/`PAKT_PASSWORD` 解析、`--confirm` 安全闸、终端文案和退出码均由调用方负责。公开 push 式流写入器与 S4 进度/取消是尚未实现的新功能，不属于既有功能漏迁。
 - `pakt-conformance` 与 `pakt-fuzz` 已改为直接依赖 `pakt-engine`：`vectors_v8`/`vectors_v9` 与 `fuzz_rekey_history` 直接调用 `repair_*`/`write_rekey_archive`；`vectors_v9` 仅保留 `pakt_cli::cli::run` 用于 missing-confirmation CLI 断言；`pakt-fuzz` 已移除 `pakt-cli` 依赖。
 - 退出码映射在 `pakt-cli/src/error.rs`：`CliError::pakt` 对 `E_ARG` 映射 2、其余映射 `code()`；`CliError::io` 映射 2；`From<EngineError>` 对 `Pakt` 复用 `CliError::pakt`、对 `Io`/`Arg` 映射 2；`EngineError::from(PaktError)` 与 `CliError::pakt` 共享 `is_source_io_error` 映射（源 I/O 归 `Io` 退出 2 且无 `E_*`），`is_source_io_error` 已变为 engine 内部 `pub(crate)`。
 
@@ -518,7 +572,7 @@ Opakt 要开源而 `ashes68/pakt` 目前私有，**开源 Opakt 的 clean clone 
 3. **`InspectInfo` 的偏移/长度为 `usize`**：64 位限定下无碍；若将来 FFI 需要改 `u64`（破坏性，走 minor）。
 4. **`verify_archive_source_observed` 与 `VerifyPhase` 未进入 v0 承诺面**：目前只提供粗阶段（`Other/Read/Open/Decode/Filter/Aggregate`），不是百分比进度；S4 进度接口以新方法加入。
 5. **`ArchiveReader::open` 不做整档校验**、`stream_file` 只保证目标成员——调用方必须按 §4 四态展示，不能把 "open ok" 写为"完整校验通过"。
-6. **`Identity` / `Superblock` 等字段类型未全部 re-export**：需要显式命名时加同版本 `pakt-crypto` / `pakt-spec` 依赖（见 §2.2）。
+6. **`Superblock` 等格式字段类型仍未全部 re-export**：`Identity` 已在 API 化补遗中根导出，其余需要显式命名的 `pakt-spec` / `pakt-crypto` 类型（如 `Superblock`、`Argon2Params`）仍按 §2.2 加同版本依赖。
 7. **没有异步/取消/进度**：同步阻塞 API；Opakt 需在 `opakt-bridge` 的阻塞线程池/后台任务中调用，并自行承接取消语义（目前无法中途取消）。
 8. **写侧仅公开路径打包入口**：`pack_paths` 要求输入位于本地文件系统并可重复读取（dict auto 会多读一次训练语料）；公开的 push 流式 writer（从调用方 `Read`/网络流直接喂数据）未承诺，内部 `M1StreamingArchive` 保留为实现细节。
 9. **提取只有"不覆盖"语义**：`extract_archive` 不提供 overwrite 开关；目标存在一律 `E_PATH`。按成员提取不做整档校验；全量提取先 verify 再创建输出目录，但提取过程中若后续条目失败，之前已完成的条目保留（不做输出目录级回滚），`ExtractFailure.report` 记录已完成部分。
@@ -530,6 +584,7 @@ Opakt 要开源而 `ashes68/pakt` 目前私有，**开源 Opakt 的 clean clone 
     - CLI 边缘顺序（如实披露，详见 S3 记录 §7）：`pakt rekey` 的 shred 不可逆警告改为 `rekey_archive` 成功后打印（旧为 prepare 后、写入前），写入阶段失败不再提前打印；输出已存在/硬链接别名检查由引擎执行，晚于 CLI 读取凭据文件（单独触发时文案与退出码不变）。
     - 公开 push 式流写入器仍未提供（`pack_paths` 仅路径输入）；S4 的进度/取消接口仍未实现。
 12. **`host` 模块是公开的 S2/S3 基础件，但不是完整"事务存储层"**：只提供同目录单文件原子发布、create-if-absent 硬链接发布、临时文件守卫、时间/权限/CSPRNG 映射；不做目录级事务、跨文件回滚、符号链接安全策略或 Windows ACL 继承控制。
+13. **密钥文件 API（API 化补遗）的边界**：`keygen_identity`/`keygen_signing_key` 每次只生成一对文件，不做跨文件事务——并发读取方可能在可选侧文件出现前先看到私钥文件；若侧文件写出失败会删除本次私钥文件，但不会回滚调用方并发观察。POSIX 权限设为 `0600`/`0644`，不宣称 Windows ACL、加密磁盘或防内存窃取；不实现 KMS/硬件槽/口令派生。`read_identity_key`/`read_signing_key` 的 symlink 与非普通文件检查是检查时点判断（TOCTOU 边界由宿主文件系统权限负责），不替代受控目录权限。库不提供"只返回内存私钥、不落盘"的生成 API（避免扩大私钥暴露面；确有内存密钥需求时另行评审新增 API）。
 
 ---
 
@@ -544,6 +599,7 @@ Opakt 要开源而 `ashes68/pakt` 目前私有，**开源 Opakt 的 clean clone 
 | `archive.rs` | `Secret`、`InspectInfo`、legacy 内存构建/验证器、槽位/密钥材料辅助（`pub(crate)`） | 仅 `Secret` / `InspectInfo` 承诺 |
 | `error.rs` | `EngineError`（`Pakt`/`Io`/`Arg`）与操作层错误转换 | 承诺（S2/S3） |
 | `host.rs` | `AtomicFile`/`TempGuard`/原子写/无覆盖硬链接发布/CSPRNG/时间与权限映射 | 公开模块（S2/S3 基础件） |
+| `keys.rs` | 身份/签名密钥生成、`PAKTKEY1`/`PAKSIGN1` 独占写出与加载、`IdentityKeySummary`/`SigningKeySummary` | 承诺（API 化补遗） |
 | `pack.rs` | 输入遍历、dict auto 训练规划、FEC/签名选项、`pack_paths`/`PackOptions`/`PackSummary` | 承诺（S2） |
 | `extract.rs` | 全量/选成员提取、安全路径、Windows loose 碰撞、原子文件、元数据告警、`ExtractReport`/`extract_archive` | 承诺（S2） |
 | `sign.rs` | 签名写入：先整档 verify、复制并封新签名块、原子新建、`SignOptions`/`SignSummary`/`sign_archive` | 承诺（S3） |
@@ -556,7 +612,7 @@ Opakt 要开源而 `ashes68/pakt` 目前私有，**开源 Opakt 的 clean clone 
 | `signature.rs` | 签名块封装/验证、内部 `seal_superblock`/`verify_signed_superblock` | 内部 |
 | `hexutil.rs` / `rand.rs` | 十六进制/随机字节小工具 | 内部 |
 | `testutil.rs` | 测试用夹具构建器（feature `testutil`，`#[doc(hidden)]`） | 内部 |
-| `tests/v0_public_api.rs` / `tests/s2_public_api.rs` / `tests/s3_public_api.rs` | 只走 crate 根导出的 v0/S2/S3 公共面集成测试 | 门禁 |
+| `tests/v0_public_api.rs` / `tests/s2_public_api.rs` / `tests/s3_public_api.rs` / `tests/keys_public_api.rs` | 只走 crate 根导出的 v0/S2/S3/密钥文件公共面集成测试 | 门禁 |
 
 `pakt-cli` 已无宿主实现：`fsutil.rs` 只是 `pakt_engine::host` 外壳；`cmd/` 只做参数解析、输出、退出码；`paths.rs` 是 CLI 路径/口令辅助；`error.rs` 做退出码映射。`pakt-conformance`/`pakt-fuzz` 的 repair/rekey/sign 断言已直接依赖 `pakt-engine`。
 
@@ -604,6 +660,7 @@ S1 曾保留 7 组 `#[doc(hidden)] pub` 过渡缝供 `pakt-cli` 的 `rekey` / `r
 |---|---|---|
 | S2（已交付 2026-12-24） | 写侧路径打包、目录提取与本地发布、`host` 模块、`EngineError`（`Io`） | 已公开 `PackOptions`（默认 STORE）/`PackSummary`/`pack_paths`、`ExtractOptions`/`ExtractReport`/`ExtractFailure`/`extract_archive`、`pakt_engine::host`；`FileSource` 的 v0 读侧债务保留（见 §9） |
 | S3（已交付 2026-12-24） | 签名写入、`repair`、`rekey` 公开类型化接口，收回 §10.2 过渡缝 | 已公开 `SignOptions`/`SignSummary`/`sign_archive`、`RepairMode`/`RepairOutcome`/`repair_no_key`/`repair_keyed`、`ShredOldSlots`/`RekeyOptions`/`RekeySummary`/`rekey_archive`/`write_rekey_archive`；7 组过渡缝已收回 `pub(crate)`；CLI/conformance/fuzz 已切到 engine API；公开 push 式流写入器**未做**（留作后续） |
+| API 化补遗（已交付 2026-12-24） | 查缺补漏：密钥生成/加载与 CLI `keygen`/`sign-keygen`/凭据文件读取薄壳化 | 已公开 `Identity`/`IdentityKeySummary`/`keygen_identity`/`read_identity_key`/`SigningKeySummary`/`keygen_signing_key`/`read_signing_key`；CLI `keygen`/`sign-keygen` 与密钥文件读取改调 engine；`bench`、`--trust`、口令解析等有意留在 CLI |
 | S4 | 进度与协作式取消 | 以新方法/新选项加入 `ProgressObserver`/`CancelToken`，只在砖/条带/64 KiB 边界检查；不破坏既有签名 |
 | 不做 | C ABI / FFI、CLI `--json` / JSON-RPC、`pakt-core`/`pakt-host` 拆分 | 确需 FFI 时放 Opakt `opakt-bridge` 或独立 `pakt-capi` 薄层 |
 
@@ -623,7 +680,7 @@ cargo run --release --locked --offline -p pakt-conformance --bin pakt-vectors --
 .venv\Scripts\python.exe tools\verify_vectors_v1.py                                   # … v9 同 CI
 ```
 
-- WSL Ubuntu-26.04 副本 `~/pakt` 同样跑一遍（含 `cfg(unix)` 用例；S3 当前基线 Windows **353** 项、WSL **358** 项，差异来自平台条件编译用例）。
+- WSL Ubuntu-26.04 副本 `~/pakt` 同样跑一遍（含 `cfg(unix)` 用例；API 化补遗后当前基线 Windows **357** 项、WSL **363** 项：Windows 含 4 项密钥公共面集成测试，WSL 另含 1 项引擎密钥写入/符号链接 `cfg(unix)` 用例及既有 Unix 条件用例）。
 - 改了 `.github/workflows/ci.yml`：`actionlint .github/workflows/ci.yml`。
 - 本地 `git diff --check`。
 
@@ -635,11 +692,13 @@ cargo run --release --locked --offline -p pakt-conformance --bin pakt-vectors --
 pakt-engine-smoke ARCHIVE (--plaintext | --password PW) [--member PATH] [--out FILE] [--expect FILE]
 pakt-engine-smoke --roundtrip INPUT_DIR OUT_ARCHIVE OUT_DIR (--plaintext | --password PW) [--expect-member ARCHIVE_PATH --expect FILE]
 pakt-engine-smoke --s3-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)
+pakt-engine-smoke --key-ops INPUT_DIR WORK_DIR
 ```
 
 - 读侧模式成功依次打印 `inspect: ok …` / `verify: ok …` / `open: ok …` / `extract: ok …`（带 `--expect` 时 `match: ok`），退出 0；
 - `--roundtrip` 模式只用 `pakt-engine` 完成 `pack_paths` → `verify_archive_source_with_options(Some(merkle_root))` → `extract_archive`，依次打印 `pack: ok …` / `verify: ok …` / `extract: ok …`（带 `--expect-member/--expect` 时 `match: ok`）；
 - `--s3-ops` 模式只用 `pakt-engine` 完成 `pack_paths` → `sign_archive`（生成签名密钥）→ `rekey_archive`（重签、`ShredOldSlots::Keep`）→ verify，依次打印 `pack: ok …` / `sign: ok …` / `rekey: ok generation=2 …` / `s3-verify: ok …`（断言 generation=2 与签名指纹匹配）；
+- `--key-ops` 模式只用 `pakt-engine` 完成 `keygen_identity` → `read_identity_key` → `keygen_signing_key` → `read_signing_key` → `pack_paths`（收件人公钥加密）→ verify（身份解锁）→ `sign_archive`（加载的签名密钥）→ verify，依次打印 `keygen: ok …` / `pack: ok …` / `verify: ok …` / `sign: ok …` / `key-verify: ok …`（断言公钥/指纹文件与摘要一致、签名指纹匹配）；
 - `EngineError`：`Pakt` 打印 `error: E_… (0x..): …` 并按 `ErrorCode::code()` 退出；`Arg` 退出 2；`Io`/本地 I/O/用法错误退出 1。
 
 CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CLI smoke 后）复检：
@@ -648,7 +707,8 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 2. 翻转归档中点字节 → smoke 必须非零退出且 stderr 含 `E_BRICK_AUTH`；
 3. `$SMOKE --roundtrip ci-smoke/engine-input ci-smoke/engine-api.pakt ci-smoke/engine-api-out --plaintext --expect-member engine-input/hello.txt --expect ci-smoke/engine-input/hello.txt` → `pack: ok` / `verify: ok` / `extract: ok` / `match: ok`（证明不调 CLI 也能 pack/extract）；
 4. `$SMOKE --s3-ops ci-smoke/engine-input ci-smoke/s3-work --plaintext` → grep 断言 `pack: ok `、`sign: ok `、`rekey: ok generation=2 `、`s3-verify: ok `（证明不调 CLI 也能 sign/rekey/verify）；
-5. `cargo tree -p pakt-engine --edges normal --locked` 与 `-p pakt-engine-smoke` 均不含 `pakt-cli`。
+5. `$SMOKE --key-ops ci-smoke/engine-input ci-smoke/key-work` → grep 断言 `keygen: ok `、`pack: ok `、`verify: ok `、`sign: ok `、`key-verify: ok `（证明不调 CLI 也能生成/加载密钥并用其 pack/sign/verify）；
+6. `cargo tree -p pakt-engine --edges normal --locked`、`-p pakt-engine-smoke` 与 `-p pakt-fuzz` 均不含 `pakt-cli`。
 
 `E_HASH_MISMATCH` 负向当前只在 `stream::tests` / CLI 测试与本 crate 集成测试中覆盖，smoke 尚未单独构造该夹具（见 `docs/backlog.md` 记录）。
 
@@ -657,7 +717,7 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 - `cargo tree -p pakt-engine --edges normal --locked` 不含 `pakt-cli`。
 - `crates/pakt-engine/src/` 扫描：无 `CliError`、无 `println!`/`eprintln!`、无 `std::env::var`、无 `process::exit`（`fec_writer.rs` 的 `temp_dir`/`pid` 是临时 spool 命名，`host.rs` 的 `pid` 是临时兄弟文件名，`host.rs` 与 `source.rs` 的 `temp_dir`/`pid` 仅 `#[cfg(test)]` 测试内出现）。
 - `pakt-engine` `Cargo.toml` 只有 feature `testutil`（空 feature，仅打开 `#[doc(hidden)] pub mod testutil`）。
-- 集成测试 `tests/s2_public_api.rs` 与 `tests/s3_public_api.rs` 只 `use pakt_engine::{...}` 根导出调用 S2/S3 API（`s3_public_api.rs` 仅用 `pakt_spec` 类型解析既有 fixture；不依赖 `pakt-crypto`/`pakt-cli`）。
+- 集成测试 `tests/s2_public_api.rs`、`tests/s3_public_api.rs` 与 `tests/keys_public_api.rs` 只 `use pakt_engine::{...}` 根导出调用 S2/S3/密钥文件 API（`s3_public_api.rs` 仅用 `pakt_spec` 类型解析既有 fixture；不依赖 `pakt-crypto`/`pakt-cli`）。
 
 ---
 
@@ -668,3 +728,4 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 | v1 | 2026-12-24 | 首版：S1 读侧 v0 承诺面、安全四态、错误模型、并发/内存预算、CLI 对应、D-1 形态、已知债务、扩展 checklist 与门禁 |
 | v1.1 | 2026-12-24 | S2：新增 `EngineError`/`host`/`pack_paths`/`extract_archive` 公共面、默认值差异、落盘语义、错误矩阵、已知限制与 smoke/门禁同步 |
 | v1.2 | 2026-12-24 | S3：新增 `sign_archive`/`repair_keyed`/`repair_no_key`/`rekey_archive`/`write_rekey_archive` 与类型化选项/摘要，收回 7 组过渡缝，CLI/conformance/fuzz 切换，补 `--s3-ops` smoke 与 S3 限制/债务 |
+| v1.3 | 2026-12-24 | API 化补遗：新增 `keygen_identity`/`keygen_signing_key`/`read_identity_key`/`read_signing_key`、`IdentityKeySummary`/`SigningKeySummary` 与 `Identity` 根导出；CLI `keygen`/`sign-keygen`/密钥文件读取薄壳化；补 `--key-ops` smoke、`keys_public_api.rs`、错误/边界与测试基线 |
