@@ -24,7 +24,7 @@ Set-Content -Path hello.txt -Value 'Hello, Pakt' -Encoding UTF8
 
 ## 作为 Rust 库使用（`pakt-engine`）
 
-`pakt` CLI 与 Opakt 前端共用的归档引擎位于 [`crates/pakt-engine`](crates/pakt-engine)。S1 的读侧 v0 公共面覆盖免密钥 `inspect`、整档 `verify`、`ArchiveReader` 打开/列成员/按成员流式读取；S2 补齐写侧 `pack_paths`（`PackOptions`/`PackSummary`）、目录提取 `extract_archive`（`ExtractOptions`/`ExtractReport`/`ExtractWarning`/`ExtractFailure`）与 `host` 模块（原子写、临时文件、时间/权限映射、CSPRNG）。错误模型以 `EngineError::{Pakt, Io, Arg}` 区分归档错误、宿主 I/O 与参数错误，`Pakt` 仍透传 22 个冻结 `ErrorCode` 的 `PaktError`。库不依赖 `pakt-cli`，仅支持 64 位目标，Rust 最低 `1.92`。
+`pakt` CLI 与 Opakt 前端共用的归档引擎位于 [`crates/pakt-engine`](crates/pakt-engine)。S1 的读侧 v0 公共面覆盖免密钥 `inspect`、整档 `verify`、`ArchiveReader` 打开/列成员/按成员流式读取；S2 补齐写侧 `pack_paths`（`PackOptions`/`PackSummary`）、目录提取 `extract_archive`（`ExtractOptions`/`ExtractReport`/`ExtractWarning`/`ExtractFailure`）与 `host` 模块（原子写、临时文件、时间/权限映射、CSPRNG）；S3 补齐签名写入 `sign_archive`、原地 FEC 修复 `repair_keyed`/`repair_no_key`（类型化 `RepairOutcome`/`RepairMode`）与换钥 `rekey_archive`/`write_rekey_archive`（`RekeyOptions`/`RekeySummary`/`ShredOldSlots`），并收回 S1 的 7 组内部过渡缝。错误模型以 `EngineError::{Pakt, Io, Arg}` 区分归档错误、宿主 I/O 与参数错误，`Pakt` 仍透传 22 个冻结 `ErrorCode` 的 `PaktError`。库不依赖 `pakt-cli`，仅支持 64 位目标，Rust 最低 `1.92`。
 
 ```toml
 [dependencies]
@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## 文档
 
 - [PAKT-1 格式规范](docs/spec-pakt-1.md) · [M1](docs/Pakt-M1-勘误-v0.1.md) / [M2](docs/Pakt-M2-勘误-v0.2.md) / [M3](docs/Pakt-M3-勘误-v0.3.md) 勘误
-- [pakt-engine 开发指南](docs/pakt-engine-开发指南-v1.md) · [pakt-engine API 化参考方案](docs/pakt-engine-API化改造参考方案-v1.md) · [S2 实施与证据记录](docs/pakt-engine-S2实施与证据记录-v1.md)
+- [pakt-engine 开发指南](docs/pakt-engine-开发指南-v1.md) · [pakt-engine API 化参考方案](docs/pakt-engine-API化改造参考方案-v1.md) · [S2 实施与证据记录](docs/pakt-engine-S2实施与证据记录-v1.md) · [S3 实施与证据记录](docs/pakt-engine-S3实施与证据记录-v1.md)
 - [路线图与发布条件](docs/路线图与预览版退出条件-v1.md) · [工程质量标准](docs/工程质量标准-v1.md)
 - [变更日志](CHANGELOG.md) · [开发进度与历史记录](docs/开发进度.md)
 - [安全政策与私密漏洞报告](SECURITY.md)

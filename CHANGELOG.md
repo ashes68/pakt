@@ -2,6 +2,17 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 未发布 — pakt-engine S3 签名/修复/换钥与收回过渡缝（2026-12-24，本地完成；未推送）
+
+- 新增签名写入公共 API：**`sign_archive`** / `SignOptions { read }` / `SignSummary { archive_len, key_fingerprint }`。先按 `ReadOptions` 完整验证输入，再复制并写入新 `SignatureBlock` 与双超块；同路径 `E_ARG`、目标已存在 `E_PATH`、re-sign 不改变归档长度；指纹不是信任判决。
+- 新增原地 FEC 修复公共 API：**`repair_keyed`** / **`repair_no_key`** / `RepairOutcome { repaired, mode }` / `RepairMode { Keyed { verified }, NoKeyStructuralOnly }`。`repair` 从 `pakt-cli` 迁入 engine，`TempCopy` 复用 `host::TempGuard`/`create_temp_sibling`；保留 symlink 拒绝、Unix 权限保留、同目录临时副本、`sync_all`、原子 `rename`、失败原档不变与 keyed 修复后整档 verify。
+- 新增换钥公共 API：**`rekey_archive`**（路径版，同目录临时文件 + `sync_all` + `hard_link` create-if-absent 无覆盖发布）与 **`write_rekey_archive`**（通用 `BrickSource` + `Write`），配套 `ShredOldSlots { Keep, Shred }`、`RekeyOptions { new_secret, signing_key, drop_signature, shred_old_slots }`、`RekeySummary { superblock, archive_len }`；`rekey` 从 `pakt-cli` 迁入 engine，host 迁入 `create_temp_sibling`/`write_new_no_replace_stream` 与 2 个无覆盖发布单测。
+- 收回 S1 的 7 组 `#[doc(hidden)]` 过渡缝为 `pub(crate)`：`archive::{DEFAULT_ARGON2, secret_material, unlock_slots, SecretMaterial 字段}`、`signature::{seal_superblock, verify_signed_superblock}`、`stream::{RepairArchive, unlock_for_repair, verify_archive_source_with_options_unlocked}`、`source::is_source_io_error`；`EngineError::from(PaktError)` 改走 `from_source_pakt`，源 I/O 映射保持 CLI exit 2 无 `E_*`。`pakt-engine` 根导出新增 S3 全部选项/摘要类型与函数；`pakt-cli` 的 `sign`/`repair`/`rekey` 薄壳化，`fsutil.rs` 仅剩 `host` 兼容外壳，CLI 移除重复 `rekey`/`repair` 与 `testutil` re-export/dev-dependency。
+- conformance/fuzz：`vectors_v8`、`vectors_v9`、`fuzz_rekey_history` 直接调用 engine API（`vectors_v9` 仅保留 `pakt_cli::cli::run` 做 missing-confirmation CLI 断言）；`pakt-fuzz` 移除 `pakt-cli` 依赖（`Cargo.lock` 仅此 1 行变化，无第三方依赖版本变化）。
+- 测试与 CI：新增 `crates/pakt-engine/tests/s3_public_api.rs`（3 项只用根导出：签名/re-sign/错误、keyed+no-key 修复类型化结果、rekey/Shred/无覆盖与硬链接别名拒绝）与 `error.rs` 1 项 `From<PaktError>` 映射单测；`pakt-engine-smoke` 新增 `--s3-ops`（pack→sign→rekey→verify），CI "Engine consumer smoke" 增加运行与 `sign: ok `/`rekey: ok generation=2 `/`s3-verify: ok ` 断言。
+- 门禁与性能：Windows **353 passed, 0 failed**（WSL **358 passed, 0 failed**），fmt/clippy `-D warnings`/release、Rust 与独立 Python v0–v9、双端 `--s3-ops` release smoke、Windows `actionlint`、`cargo tree`（engine/smoke/fuzz 均无 `pakt-cli`）、源约束扫描、`git diff --check` 均通过。同批 release A/B（`tools/bench_engine_s1_ab.py --phase s3`，基线 `03dbbe6`，原始 JSON `docs/bench-results/pakt-engine/s3-ab-{windows,wsl}-20261224.json`）：Windows 中位差 `--version` −0.21%、verify t1 +0.59%、verify t2 −7.16%、extract +3.77%、pack +0.44%；WSL `--version` +0.76%、verify t1 −1.35%、verify t2 +1.15%、extract −2.48%、pack +0.36%；无场景达到越线阈值（耗时 +5%/吞吐 −5%/体积 +3%），归档均 5,674,287 B、提取 SHA-256 `e44395c1…67bb92`、双向 cross-verify rc=0。
+- 文档与边界：更新 [`pakt-engine 开发指南`](docs/pakt-engine-开发指南-v1.md) 至 v1.2（S3 API/语义/错误/过渡缝收回/债务/门禁）、[`参考方案`](docs/pakt-engine-API化改造参考方案-v1.md) 状态，新增 [`docs/pakt-engine-S3实施与证据记录-v1.md`](docs/pakt-engine-S3实施与证据记录-v1.md)，同步 README、进度、backlog、实施计划 §6；公开 push 式流写入器与 S4 进度/取消未实现；未推送、无远端 CI；D-1 仍待拍板。CLI 边缘顺序差异（rekey shred 警告时机、输出已存在检查晚于凭据读取）见 S3 记录 §7。
+
 ## 未发布 — pakt-engine S2 写侧/目录提取与 host（2026-12-24，本地完成；未推送）
 
 - 新增统一 **`EngineError::{Pakt, Io, Arg}`**：`Pakt` 透传 22 个冻结 `ErrorCode` 的 `PaktError`，`Io { context, source }` 区分宿主 I/O，`Arg(String)` 表示调用参数/前置条件错误；不新增或修改错误码。`pakt-cli::error` 增加 `From<EngineError> for CliError` 保持既有退出码映射。
