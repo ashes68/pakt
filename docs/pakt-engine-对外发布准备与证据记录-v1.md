@@ -93,7 +93,7 @@
 
 1. **已实际发布到 crates.io（2026-12-25）**：四个库 crate `0.0.0-preview.1` 均已 `Published`，crate 名与 token 权限已由实际发布验证；token 仅通过进程环境变量 `CARGO_REGISTRY_TOKEN` 传入发布命令，未写入仓库或文档。crates.io 发布不可撤回（只能 yank）；后续版本发布前仍需核对版本号、crate 名占用与 token。
 2. **完整打包/verify 已解除限制**：前序 crate 发布后，`pakt-crypto`/`pakt-filters`/`pakt-engine` 均由 Cargo 下载 crates.io 上已发布的内部依赖完成打包 verify 并发布成功。
-3. **远端 CI 已绿**：`50f2199`、`54b02dd` 已推送 `origin/main`，run `51786499301` 六作业全绿；发布状态文档同步为本地提交，尚未推送（推送前需用户确认）。
+3. **远端 CI 已绿**：`50f2199`、`54b02dd` 已推送 `origin/main`，run `51786499301` 六作业全绿；preview.1 的发布状态文档同步提交为 `5bc8728`（后续 `v0.0.0-preview.2` 提交 `51b5410` 已推送并 CI 全绿，见 §6）。
 4. **docs.rs 与 crates.io 页面**：四个 crate 的 docs.rs 构建页均成功，crates.io API 可见版本与描述；未做浏览器人工视觉巡检与 README 逐段渲染核对。
 5. **WSL 未装 `actionlint`**：工作流语法检查只在 Windows 通过；其余 fmt/clippy/test/发布预检在 WSL 实跑通过。
 6. **历史证据记录**仍保留“未推送/无远端 CI”字样，属历史快照，不回改。
@@ -127,3 +127,53 @@ cargo publish --locked --registry crates-io -p pakt-engine
 注：本机 `%USERPROFILE%\.cargo\config.toml` 将 `crates.io` source 替换为 `rsproxy-sparse`，因此发布命令显式加 `--registry crates-io`；前序 crate 发布后，后序 crate 的 verify 从 `rsproxy-sparse` 镜像下载已发布内部依赖并通过。
 
 发布后验收（已执行）：在独立空目录用 `pakt-engine = { version = "=0.0.0-preview.1" }` 建最小消费者验证 `cargo run`（输出 `consumer-ok`，exit 0，临时目录已清理）；crates.io API 查询四个版本与 checksum；docs.rs 四个 crate 构建页确认成功；README、CHANGELOG、开发指南 v1.9、参考方案、backlog、开发进度与实施计划已同步发布状态。
+
+## 6. `v0.0.0-preview.2` 升版发布与验收（2026-12-25）
+
+### 6.1 版本、提交与远端发布
+
+- **版本升级**：`[workspace.package] version` 由 `0.0.0-preview.1` 改为 `0.0.0-preview.2`；`pakt-crypto`/`pakt-filters`/`pakt-engine` 对内部库的精确依赖 pin 改为 `=0.0.0-preview.2`（保留 workspace `path` 双写）；`cargo metadata --offline` 后 `Cargo.lock` 仅 8 个内部包版本从 preview.1 同步为 preview.2，第三方锁定未变。
+- **发布提交**：`51b5410`（`release: publish v0.0.0-preview.2 with refreshed docs`）已推送 `origin/main`；Git 附注标签 `v0.0.0-preview.2` 已创建并推送。
+- **GitHub Release**：<https://github.com/ashes68/pakt/releases/tag/v0.0.0-preview.2>（pre-release，无构建资产；首页文案由 `main` 根 `README.md` 渲染）。
+- **文档同步**：`README.md` 主页文案（能力概览、快速上手、Rust API 示例、四 crate 职责表、文档索引）、`SECURITY.md` 报告范围、`docs/pakt-engine-开发指南-v1.md`（v1.10）、参考方案、backlog、开发进度、实施计划、预览版功能与风险报告、路线图与 `CHANGELOG.md` 均更新到 `0.0.0-preview.2`。
+
+### 6.2 发布前本地门禁（Windows）
+
+| 检查 | 结果 |
+|---|---|
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 通过，无警告 |
+| `cargo test --workspace --locked --offline` | 通过；`-- --list` 共 **395** 项测试（与 preview.1 基线一致） |
+| `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline` | 通过 |
+| `tools/check_publish_metadata.py`（提交后无脏工作区） | 通过；四库打包清单文件数仍为 spec 23 / crypto 19 / filters 9 / engine 45 |
+| `cargo build --release --workspace --locked --offline` + `pakt --version` | 通过；输出 `pakt 0.0.0-preview.2 (PAKT-1)` |
+| `actionlint .github/workflows/ci.yml` | 通过（exit 0；本机仍无 `shellcheck`） |
+| `git diff --check` | 通过 |
+
+### 6.3 crates.io 发布（按依赖顺序）
+
+四条 `cargo publish --locked --registry crates-io -p <crate>` 均完成打包 / verify / `Published`；crates.io API 查询结果如下：
+
+| crate | 版本 | 压缩包体量（打包输出） | checksum | created_at（API 原样） |
+|---|---|---|---|---|
+| `pakt-spec` | `0.0.0-preview.2` | 23 files / 238.6 KiB（52.1 KiB 压缩） | `bc15fb660573e37baab7be701b1a2a75c8bddce12811d816782db197ebdbc647` | `2026/12/25 13:15:01` |
+| `pakt-crypto` | `0.0.0-preview.2` | 19 files / 139.2 KiB（37.2 KiB 压缩） | `0799c4b649691bfcc2a7b310f263e4dabe3f30cb673af0ed2a6e497fae6c9a1c` | `2026/12/25 13:15:28` |
+| `pakt-filters` | `0.0.0-preview.2` | 9 files / 35.0 KiB（12.7 KiB 压缩） | `140760df32df0945489118bd98082b55cee0d4c8a4bf36cd13a8981ce3d0e67b` | `2026/12/25 13:15:46` |
+| `pakt-engine` | `0.0.0-preview.2` | 45 files（verify 通过） | `d5d7d403c792832fba74dca0c27ecdb28320bb2feb145e55ea887a353260e471` | `2026/12/25 13:16:15` |
+
+四个版本 API 返回 `yanked=False`。发布 token 仅通过进程环境变量 `CARGO_REGISTRY_TOKEN` 传入命令，未写入仓库或文档。
+
+### 6.4 发布后验收与远端 CI
+
+| 项目 | 结果 |
+|---|---|
+| crates.io API | 四个 crate 的 `0.0.0-preview.2` 均可查询，版本号与 checksum 见 §6.3 |
+| 独立空目录消费者 | 仓库外临时目录仅依赖 `pakt-engine = "=0.0.0-preview.2"`；断言 `Codec::parse_cli("paktlz-hc").is_none()` 与 `parse_cli("paktlz") == Some(Codec::PaktLz)`；`cargo run` 输出 `consumer-ok`，exit 0 |
+| docs.rs | 四个 crate 构建成功（构建日志均生成 `doc/<crate>/index.html`）：`pakt-spec` build #6183776 耗时约 3s、`pakt-crypto` #6183779 约 9s、`pakt-filters` #6183789 约 3s、`pakt-engine` #6183793 约 10s；未做浏览器人工视觉巡检 |
+| 远端 CI（`51b5410`） | run `51790736505` 六作业全绿：`gate` Ubuntu / Windows、`msrv` Ubuntu / Windows、`supply-chain`、`actionlint`；<https://github.com/ashes68/pakt/actions/runs/51790736505> |
+
+### 6.5 边界说明
+
+- 本次升版为版本号与文档 / 主页同步，未改动协议字节、编解码实现与依赖；未在 preview.2 标签上重跑 10 GiB 大语料、24h fuzz、deny/audit 等长期门禁，风险边界沿用 [`预览版功能与风险报告-v1.md`](预览版功能与风险报告-v1.md)。
+- `docs/预览版功能与风险报告-v1.md` 主体仍是 preview.1 固定候选 `214952d` 的历史证据，已在顶部注明 preview.2 仅升版重发。
+- crates.io 发布不可撤回（只能 yank）；若曾在本对话中暴露过 token，建议按 crates.io 控制台流程轮换，本文不记录任何凭据。

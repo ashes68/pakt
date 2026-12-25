@@ -7,7 +7,7 @@
 - **版本与发布**：workspace 与六个内部包版本升至 `0.0.0-preview.2`（`Cargo.lock` 仅内部包版本同步，第三方锁定不变）；GitHub 创建 `v0.0.0-preview.2` 源码预览 tag/Release；四个库 crate `pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine` 按顺序发布 `0.0.0-preview.2` 到 crates.io（同日早些时候已先行发布过 `0.0.0-preview.1`）。
 - **本版包含**：自 `v0.0.0-preview.1` 以来的 pakt-engine API 化（S1 读侧、S2 写侧/提取、S3 签名/修复/换钥、API 补遗、S4 进度/取消与 push 写入器、CLI 进度条与取消）、PaktLZ FAST v2 / 三路复测、PaktLZ-HC 实验性边界、发布元数据与 crates.io 方案 A；各小节保留当天详细记录。
 - **主页与安全文档**：README 主页文案按 `v0.0.0-preview.2` 与 crates.io 四库重写；SECURITY 报告范围更新为当前预览线 `v0.0.0-preview.2`。
-- **验证**：Windows 395 / WSL 401 tests，fmt/clippy/rustdoc/actionlint/发布预检，独立空目录消费者与 docs.rs 四 crate 构建通过；具体发布 checksum、CI run 与边界回填在[对外发布准备与证据记录](docs/pakt-engine-对外发布准备与证据记录-v1.md)。
+- **验证**：Windows 395 项测试（`-- --list`），fmt/clippy/rustdoc/release/actionlint/发布预检通过；独立空目录消费者输出 `consumer-ok`、docs.rs 四 crate 构建成功；发布提交 `51b5410` 已推送，远端 CI run `51790736505` 六作业全绿。四个 `0.0.0-preview.2` 的 checksum、发布时间与验收细节见[对外发布准备与证据记录](docs/pakt-engine-对外发布准备与证据记录-v1.md) §6。
 
 ### crates.io 首次发布（0.0.0-preview.1）与对外发布准备（2026-12-25）
 

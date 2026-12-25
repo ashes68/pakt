@@ -24,7 +24,7 @@
 >
 > 2026-12-25 pakt-engine 对外发布准备与发布更新：**D-1 拍板采用 crates.io 方案 A**（`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`）；四库发布元数据、精确版本依赖、许可证副本、`tools/check_publish_metadata.py` 与 CI 预检步骤已就绪，并已于 2026-12-25 按顺序将 `0.0.0-preview.1` 发布到 crates.io（四条 `cargo publish --locked --registry crates-io` 均 exit 0；独立空目录消费者构建输出 `consumer-ok`；docs.rs 四 crate 构建成功）。PaktLZ-HC 明确为实验性公开变体（CLI 隐藏、`Codec::parse_cli("paktlz-hc")` 返回 `None`），开发指南 v1.8 修复进度/取消过期表述与 `Codec` 表，v1.9 补记发布状态。Windows 395 / WSL 401 tests、fmt/clippy/rustdoc/actionlint/发布预检通过；`50f2199` + `54b02dd` 已推送 `origin/main`，CI run `51786499301` 六作业全绿。证据见 [`pakt-engine-对外发布准备与证据记录-v1.md`](pakt-engine-对外发布准备与证据记录-v1.md)。
 >
-> 2026-12-25 pakt-engine `v0.0.0-preview.2` 发布更新：workspace 与内部精确依赖升至 `0.0.0-preview.2`（`Cargo.lock` 仅内部包版本同步）；四个库 crate 再次按顺序发布 `0.0.0-preview.2` 到 crates.io；README/GitHub 主页文案、SECURITY 与发布文档同步；GitHub 创建 `v0.0.0-preview.2` 源码预览 tag/Release 并推送 `main`。证据见[对外发布准备与证据记录](pakt-engine-对外发布准备与证据记录-v1.md)。
+> 2026-12-25 pakt-engine `v0.0.0-preview.2` 发布更新：workspace 与内部精确依赖升至 `0.0.0-preview.2`（`Cargo.lock` 仅内部包版本同步）；四个库 crate 再次按顺序发布 `0.0.0-preview.2` 到 crates.io（checksum 与时间见证据记录 §6）；README/GitHub 主页文案、SECURITY 与发布文档同步；发布提交 `51b5410` 已推送 `origin/main`，附注标签 `v0.0.0-preview.2` 与 GitHub pre-release 已创建，远端 CI run `51790736505` 六作业全绿。证据见[对外发布准备与证据记录](pakt-engine-对外发布准备与证据记录-v1.md)。
 
 | 项 | 来源 / 决定 | 归属 | 备注 |
 |---|---|---|---|
