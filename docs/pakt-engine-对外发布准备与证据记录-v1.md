@@ -1,9 +1,9 @@
 # `pakt-engine` 对外发布准备与证据记录 v1
 
 > 日期：2026-12-25
-> 基线：`main@c7d7a2c`（Windows 本机 `C:\Users\ashes68\Desktop\pakt`，已与 `origin/main` 同步）；workspace `0.0.0-preview.1`
-> 提交状态：本地已提交（**未推送**）
-> 性质：D-1 决策落地与发布前证据；**尚未执行实际 `cargo publish`**
+> 基线：`main@54b02dd`（Windows 本机 `C:\Users\ashes68\Desktop\pakt`，已与 `origin/main` 同步）；workspace `0.0.0-preview.1`
+> 提交状态：`50f2199`、`54b02dd` 已推送 `origin/main`；发布状态文档同步为本地提交（推送前需用户确认）
+> 性质：D-1 决策落地、发布前证据与 2026-12-25 crates.io 实际发布记录（四个库 crate `0.0.0-preview.1` 已发布）
 > 依据：[`pakt-engine-API化改造参考方案-v1.md`](pakt-engine-API化改造参考方案-v1.md) §7、[`pakt-engine-开发指南-v1.md`](pakt-engine-开发指南-v1.md) §8、[`backlog.md`](backlog.md)
 
 ## 1. 决策：D-1 采用方案 A（crates.io）
@@ -64,7 +64,7 @@
   - 开发指南 §6.4 原句“**不提供**进度回调与取消 token（S4 待……）”已改为指向 §6.10 的 `OperationControl` / `*_with_control` 说明；
   - 开发指南标题状态/日期/参考文档、§2.2 crates.io 依赖示例、§8 D-1 章节、§11.1 门禁列表、§12 修订记录更新到 v1.8；
   - 参考方案标题日期、实施状态、§7、§11 D-1 行更新为已拍板方案 A；
-  - README 库使用章节与文档索引更新（明确尚未实际发布，发布前仍用 path）。
+  - README 库使用章节与文档索引更新（发布准备阶段曾标注“尚未实际发布”；2026-12-25 实际发布后已同步改为已发布，见本记录 §3/§4）。
 - 历史证据记录（S1–S4/补遗/CLI 进度）中“未推送/无远端 CI”保留为当时快照，不改写历史；当前状态由本记录、开发指南与 README 覆盖。
 
 ## 3. 验证与证据（2026-12-25，Windows + WSL2 Ubuntu-26.04）
@@ -79,15 +79,22 @@
 | `tools/check_publish_metadata.py --allow-dirty`（Windows 与 WSL） | 通过；打包文件清单：`pakt-spec` 23、`pakt-crypto` 19、`pakt-filters` 9、`pakt-engine` 45 个文件；均含 README/LICENSE/NOTICE，无 `vectors/`/`target/` |
 | `cargo package -p pakt-spec --offline --locked --allow-dirty --registry crates-io`（完整 verify） | 通过：`Packaged 23 files, 238.0KiB (51.9KiB compressed)`，并在 `target/package/pakt-spec-0.0.0-preview.1` 中编译验证通过 |
 | `cargo package -p pakt-crypto --no-verify ...`（发布前） | 预期失败：crates.io 索引中尚无 `pakt-spec 0.0.0-preview.1`（依赖未发布前无法完整打包后序 crate） |
-| `actionlint .github/workflows/ci.yml`（Windows） | 本地通过，但本机无 `shellcheck`，未覆盖 ShellCheck 规则。**远端 CI run `51782208010`（提交 `c7d7a2c`）仅 `actionlint` 作业失败**：`Engine consumer smoke` 的 `printf "\\$(printf '%03o' "$new")"` 触发 SC2059；已改为 `octal=$(printf '%03o' "$new"); printf '%b' "\\0$octal"`（字节翻转语义不变），待推送后新 CI 验证 |
+| `actionlint .github/workflows/ci.yml`（Windows） | 本地通过，但本机无 `shellcheck`，未覆盖 ShellCheck 规则。**远端 CI 复盘**：run `51782208010`（提交 `c7d7a2c`）仅 `actionlint` 作业失败：`Engine consumer smoke` 的 `printf "\\$(printf '%03o' "$new")"` 触发 SC2059；已改为 `octal=$(printf '%03o' "$new"); printf '%b' "\\0$octal"`（字节翻转语义不变）。修复提交 `54b02dd` 推送后，CI run `51786499301` 六作业全绿（`gate` Ubuntu/Windows、`msrv` Ubuntu/Windows、`supply-chain`、`actionlint`） |
 | `git diff --check` | 通过（提交前）；提交后工作区干净 |
+| **crates.io 发布**：`cargo publish --locked --registry crates-io -p pakt-spec` | 成功：Packaged 23 files / 238.0 KiB（压缩 51.9 KiB）→ verify → `Published pakt-spec v0.0.0-preview.1`；crates.io API 可见，checksum `cfdb80ddf44f2afbbf22e4b9fa7b981dfa4b2993264ff4075a35dcb3f063834a` |
+| **crates.io 发布**：`cargo publish --locked --registry crates-io -p pakt-crypto` | 成功：Packaged 19 files / 138.6 KiB（压缩 37.0 KiB）→ 从镜像下载已发布 `pakt-spec` 完成 verify → `Published`；checksum `3e48e7a76949b3f5d472ce904b6240078f0f8062cdf0452580ec315d44ccb029` |
+| **crates.io 发布**：`cargo publish --locked --registry crates-io -p pakt-filters` | 成功：Packaged 9 files / 34.3 KiB（压缩 12.6 KiB）→ verify → `Published`；checksum `a05643e27758e492521c3dbdedfcb960e3217600c703178c4cd72c095bf20305` |
+| **crates.io 发布**：`cargo publish --locked --registry crates-io -p pakt-engine` | 成功：Packaged 45 files / 912.7 KiB（压缩 199.3 KiB）→ 从镜像下载已发布 `pakt-crypto`/`pakt-filters` 完成 verify → `Published`；checksum `09c2379b28ca01c57aa41d9716b2ae5a4527681ff437e178a48237f448ab180e` |
+| crates.io API 核对（四个 crate） | 四个 `0.0.0-preview.1` 均可查询；`created_at` 依次为 `2026-12-25 12:51:50`、`12:52:14`、`12:52:28`、`12:52:52` |
+| 独立空目录消费者验证 | 在仓库外临时目录新建最小二进制项目，仅依赖 `pakt-engine = "=0.0.0-preview.1"`，断言 `Codec::parse_cli("paktlz-hc").is_none()` 与 `parse_cli("paktlz") == Some(Codec::PaktLz)`；`cargo run` 输出 `consumer-ok`，exit 0；临时目录已清理 |
+| docs.rs 构建页 | 四个 crate 的 `0.0.0-preview.1` 构建页均显示成功标记（构建耗时约 spec 3s / crypto 8s / filters 3s / engine 9s）；未做浏览器人工视觉巡检 |
 
-## 4. 尚未完成 / 边界（不得表述为已完成）
+## 4. 发布后状态与边界
 
-1. **未实际发布到 crates.io**：没有执行 `cargo publish`，没有使用或验证 crates.io token 权限；crate 名在线可用性尚未核对（`pakt-spec`/`pakt-crypto`/`pakt-filters`/`pakt-engine` 是否已被占用需发布前确认）。实际发布须用户明确确认后按 §1 顺序执行。
-2. **离线完整打包/验证的固有限制**：离线环境下 `pakt-spec` 已完成完整 `cargo package`（含 verify）；`pakt-crypto`/`pakt-filters`/`pakt-engine` 的完整 `cargo package` 与 `cargo publish --dry-run` 必须在前序 crate 实际发布后按顺序验证（当前尝试 `pakt-crypto --no-verify` 报找不到 crates.io 上的 `pakt-spec 0.0.0-preview.1`）。当前 CI 预检覆盖 manifest 与 `cargo package --list` 文件清单，不替代已发布依赖上的 dry-run。
-3. **CI 远端结果未出**：本次改动已本地提交，尚未推送；推送后触发的 GitHub Actions（含新预检步骤）由用户观察，本记录不声称远端 CI 已绿。
-4. **docs.rs 页面与 crates.io README 渲染未验证**：要等实际发布后生成。
+1. **已实际发布到 crates.io（2026-12-25）**：四个库 crate `0.0.0-preview.1` 均已 `Published`，crate 名与 token 权限已由实际发布验证；token 仅通过进程环境变量 `CARGO_REGISTRY_TOKEN` 传入发布命令，未写入仓库或文档。crates.io 发布不可撤回（只能 yank）；后续版本发布前仍需核对版本号、crate 名占用与 token。
+2. **完整打包/verify 已解除限制**：前序 crate 发布后，`pakt-crypto`/`pakt-filters`/`pakt-engine` 均由 Cargo 下载 crates.io 上已发布的内部依赖完成打包 verify 并发布成功。
+3. **远端 CI 已绿**：`50f2199`、`54b02dd` 已推送 `origin/main`，run `51786499301` 六作业全绿；发布状态文档同步为本地提交，尚未推送（推送前需用户确认）。
+4. **docs.rs 与 crates.io 页面**：四个 crate 的 docs.rs 构建页均成功，crates.io API 可见版本与描述；未做浏览器人工视觉巡检与 README 逐段渲染核对。
 5. **WSL 未装 `actionlint`**：工作流语法检查只在 Windows 通过；其余 fmt/clippy/test/发布预检在 WSL 实跑通过。
 6. **历史证据记录**仍保留“未推送/无远端 CI”字样，属历史快照，不回改。
 
@@ -107,13 +114,16 @@ rsync -a --delete --exclude target/ --exclude .venv/ --exclude .worktrees/ /mnt/
 wsl.exe -d Ubuntu-26.04 -- bash -lc "cd ~/pakt && cargo fmt --all -- --check && cargo clippy --workspace --all-targets --locked --offline -- -D warnings && python3 tools/check_publish_metadata.py --allow-dirty && cargo test --workspace --locked --offline"
 ```
 
-实际发布（**需用户确认 + crates.io token**；逐条执行并在每条成功后确认 crates.io 可见）：
+实际发布（**2026-12-25 已按序执行成功**；token 通过进程环境变量传入，不写入仓库）：
 
 ```powershell
-cargo publish --locked -p pakt-spec
-cargo publish --locked -p pakt-crypto
-cargo publish --locked -p pakt-filters
-cargo publish --locked -p pakt-engine
+$env:CARGO_REGISTRY_TOKEN = '<crates.io token>'
+cargo publish --locked --registry crates-io -p pakt-spec
+cargo publish --locked --registry crates-io -p pakt-crypto
+cargo publish --locked --registry crates-io -p pakt-filters
+cargo publish --locked --registry crates-io -p pakt-engine
 ```
 
-发布后：在独立空目录用 `pakt-engine = { version = "=0.0.0-preview.1" }` 建一个最小消费者验证 `cargo build --locked`；确认 docs.rs 四 crate 构建成功；把 README 的“尚未实际发布”改为已发布并记录 crates.io 版本/日期；更新 CHANGELOG。
+注：本机 `%USERPROFILE%\.cargo\config.toml` 将 `crates.io` source 替换为 `rsproxy-sparse`，因此发布命令显式加 `--registry crates-io`；前序 crate 发布后，后序 crate 的 verify 从 `rsproxy-sparse` 镜像下载已发布内部依赖并通过。
+
+发布后验收（已执行）：在独立空目录用 `pakt-engine = { version = "=0.0.0-preview.1" }` 建最小消费者验证 `cargo run`（输出 `consumer-ok`，exit 0，临时目录已清理）；crates.io API 查询四个版本与 checksum；docs.rs 四个 crate 构建页确认成功；README、CHANGELOG、开发指南 v1.9、参考方案、backlog、开发进度与实施计划已同步发布状态。

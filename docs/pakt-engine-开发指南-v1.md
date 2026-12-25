@@ -1,6 +1,6 @@
 # `pakt-engine` 开发指南 v1
 
-> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）+ S4 进度/协作式取消 + 公开 push 式流写入器 + CLI 进度条与 Ctrl+C 取消接入 + PaktLZ FAST v2 及后续编解码热路径优化（位流未变）已落地；D-1 已定为 crates.io 方案 A，四个库 crate 的发布元数据与打包预检已就绪（尚未实际发布）**，随 workspace `0.0.0-preview.1` 预览版线维护
+> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）+ S4 进度/协作式取消 + 公开 push 式流写入器 + CLI 进度条与 Ctrl+C 取消接入 + PaktLZ FAST v2 及后续编解码热路径优化（位流未变）已落地；D-1 已定为 crates.io 方案 A，四个库 crate 已于 2026-12-25 发布 `0.0.0-preview.1`（`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`）**，随 workspace `0.0.0-preview.1` 预览版线维护
 > 日期：2026-12-25
 > 适用对象：`pakt-engine` 内部维护者、`pakt-cli` 维护者、Opakt（`opakt-bridge`）及其他外部 Rust 消费者
 > 参考：`docs/pakt-engine-API化改造参考方案-v1.md`、`docs/spec-pakt-1.md`、`docs/工程质量标准-v1.md`、`docs/backlog.md`、`docs/pakt-engine-S2实施与证据记录-v1.md`、`docs/pakt-engine-S3实施与证据记录-v1.md`、`docs/pakt-engine-API补遗实施与证据记录-v1.md`、`docs/pakt-engine-S4与公开push写入器实施与证据记录-v1.md`、`docs/CLI进度条与取消接入实施与证据记录-v1.md`、`docs/pakt-engine-对外发布准备与证据记录-v1.md`
@@ -10,7 +10,7 @@
 1. **对外开发者文档**：告诉调用方公开 API 承诺了哪些能力、保证什么、不保证什么、怎么接。
 2. **维护者扩展手册**：说明 crate 的结构、兼容规则、测试门禁和"加一个新功能"的固定动作，保证后续增量功能（repair/rekey/签名写入、进度/取消等）能小步、可回归地加进来。
 
-> 当前仓库仍为私有。D-1 已采用 **crates.io 方案 A**：四个库 crate 的发布元数据、许可证文件副本与打包预检已就绪，但尚未实际发布到 crates.io。发布前调用方继续使用 workspace 内 path 依赖（见 §2.2）；实际发布后改用 `version` 依赖。
+> 当前仓库仍为私有。D-1 已采用 **crates.io 方案 A**：四个库 crate（`pakt-spec`、`pakt-crypto`、`pakt-filters`、`pakt-engine`）已于 2026-12-25 发布 `0.0.0-preview.1` 到 crates.io。外部调用方使用 `version` 依赖（见 §2.2）；workspace 内联调仍可使用 path 依赖。
 
 ---
 
@@ -50,14 +50,14 @@
 
 ### 2.2 Cargo 依赖
 
-发布到 crates.io 后（D-1 方案 A，当前**尚未实际发布**）：
+已发布到 crates.io（D-1 方案 A，2026-12-25；四个库 crate 均为 `0.0.0-preview.1`）：
 
 ```toml
 [dependencies]
 pakt-engine = { version = "=0.0.0-preview.1" }
 ```
 
-发布前（原型期，本地 path，被依赖 commit 需在 Opakt 侧记录）：
+workspace 内联调或原型期（本地 path，被依赖 commit 需在 Opakt 侧记录）：
 
 ```toml
 [dependencies]
@@ -593,18 +593,20 @@ pub struct PaktError {
 
 ---
 
-## 8. 外部发布形态（D-1 已拍板：方案 A，crates.io）
+## 8. 外部发布形态（D-1 已落地：方案 A，crates.io）
 
 **决定（2026-12-25）**：Opakt 开源与第三方 Rust 消费采用 **方案 A：crates.io 公开四个库 crate**。Pakt 仓库可继续保持私有；Opakt 的对外构建不再依赖本地 path。
 
+**发布状态（2026-12-25）**：四个 crate 已按下方顺序实际发布到 crates.io，版本均为 `0.0.0-preview.1`，四条发布命令均完成打包 verify 并 `Published`；crates.io API 可见四个版本，独立空目录消费者只依赖 `pakt-engine = "=0.0.0-preview.1"` 构建运行输出 `consumer-ok`，docs.rs 四个 crate 构建页均显示成功。证据与剩余边界见 [`pakt-engine-对外发布准备与证据记录-v1.md`](pakt-engine-对外发布准备与证据记录-v1.md)。
+
 **发布集合与顺序**（必须自底向上，前一个发布成功后才能发布下一个）：
 
-| 顺序 | crate | 版本 | 说明 |
-|---|---|---|---|
-| 1 | `pakt-spec` | `0.0.0-preview.1` | 格式基础类型、常量、错误、布局校验；无内部依赖 |
-| 2 | `pakt-crypto` | `0.0.0-preview.1` | 密钥槽、AEAD、签名、FEC MAC；精确依赖 `pakt-spec` |
-| 3 | `pakt-filters` | `0.0.0-preview.1` | 强制预压缩过滤器；精确依赖 `pakt-spec` |
-| 4 | `pakt-engine` | `0.0.0-preview.1` | 归档引擎；精确依赖 `pakt-spec` / `pakt-crypto` / `pakt-filters` |
+| 顺序 | crate | 版本 | 状态 | 说明 |
+|---|---|---|---|---|
+| 1 | `pakt-spec` | `0.0.0-preview.1` | 2026-12-25 已发布 | 格式基础类型、常量、错误、布局校验；无内部依赖 |
+| 2 | `pakt-crypto` | `0.0.0-preview.1` | 2026-12-25 已发布 | 密钥槽、AEAD、签名、FEC MAC；精确依赖 `pakt-spec` |
+| 3 | `pakt-filters` | `0.0.0-preview.1` | 2026-12-25 已发布 | 强制预压缩过滤器；精确依赖 `pakt-spec` |
+| 4 | `pakt-engine` | `0.0.0-preview.1` | 2026-12-25 已发布 | 归档引擎；精确依赖 `pakt-spec` / `pakt-crypto` / `pakt-filters` |
 
 - **不发布到 crates.io** 的工作区 crate 已显式 `publish = false`：`pakt-cli`、`pakt-conformance`、`pakt-fuzz`、`pakt-engine-smoke`。`pakt` CLI 将来如要发布，另行评审并去掉其 `publish = false`。
 - **已补齐的发布元数据**：
@@ -617,15 +619,16 @@ pub struct PaktError {
   .venv\Scripts\python.exe tools\check_publish_metadata.py --allow-dirty
   ```
   脚本校验 manifest 字段、关键词长度、精确版本依赖、许可证副本一致性，并对每个库 crate 执行 `cargo package --list --locked --offline --registry crates-io`，断言包含 `Cargo.toml`/`README.md`/`LICENSE-MIT`/`LICENSE-APACHE`/`NOTICE`/`src/lib.rs` 且不含 `vectors/`、`target/` 等目录。CI 已增加 "Publish metadata preflight (library crates)" 步骤（不带 `--allow-dirty`）。
-- **实际发布顺序（需要 crates.io token，发布前仍需用户确认）**：
+- **发布命令（2026-12-25 已执行成功）**：
   ```powershell
-  cargo publish --locked -p pakt-spec
-  cargo publish --locked -p pakt-crypto
-  cargo publish --locked -p pakt-filters
-  cargo publish --locked -p pakt-engine
+  $env:CARGO_REGISTRY_TOKEN = '<crates.io token>'   # 仅进程环境变量，不写入仓库或文档
+  cargo publish --locked --registry crates-io -p pakt-spec
+  cargo publish --locked --registry crates-io -p pakt-crypto
+  cargo publish --locked --registry crates-io -p pakt-filters
+  cargo publish --locked --registry crates-io -p pakt-engine
   ```
-  由于依赖 crate 在发布前不在 crates.io 索引中，离线环境下只有 `pakt-spec` 能通过完整的 `cargo package --no-verify`；`pakt-crypto` / `pakt-filters` / `pakt-engine` 的完整打包与 `cargo publish --dry-run` 必须在前序 crate 实际发布后按顺序验证。**发布到 crates.io 不可撤回（只能 yank）**，执行前需再次核对版本号、crate 名占用与 token 权限。
-- **发布前/后调用方式**：发布前继续用本地 path（见 §2.2）；四个 crate 都发布后，Opakt 与外部调用方改用 `pakt-engine = { version = "=0.0.0-preview.1" }` 并提交 `Cargo.lock`。
+  显式 `--registry crates-io` 用于绕过本机 `source.crates-io` 替换为 `rsproxy-sparse` 的配置；四条命令均自动下载前序已发布的内部依赖完成 verify。**发布到 crates.io 不可撤回（只能 yank）**，后续版本仍需按发布顺序、核对版本号与 crate 名占用。
+- **发布后调用方式**：Opakt 与外部调用方使用 `pakt-engine = { version = "=0.0.0-preview.1" }` 并提交 `Cargo.lock`；workspace 内联调仍可用 path（见 §2.2）。
 - **为什么不选 B / C**：B（仓库公开 + git tag）会触发路线图的公开仓库门禁重评；C（path/vendored）无法让开源 Opakt 的 clean clone 自洽。方案 A 与 Pakt 仓库是否公开解耦，预览版阶段最稳妥。
 - 证据与检查明细见 [`pakt-engine-对外发布准备与证据记录-v1.md`](pakt-engine-对外发布准备与证据记录-v1.md)。
 
@@ -751,7 +754,7 @@ cargo run --release --locked --offline -p pakt-conformance --bin pakt-vectors --
 .venv\Scripts\python.exe tools\check_publish_metadata.py --allow-dirty                # 发布元数据/文件清单预检
 ```
 
-- WSL Ubuntu-26.04 副本 `~/pakt` 同样跑一遍（含 `cfg(unix)` 用例；CLI 进度/取消接入后当前基线 Windows **378** 项、WSL **384** 项：在 S4 的 365/371 基础上加 `progress.rs` 5 项单测、`error.rs` 1 项取消映射单测、bin `signal_handler.rs` 2 项单测与 `tests/progress_cancel.rs` 5 项集成测试——Windows 的 5 项里第 5 项为 `cfg(windows)` Ctrl+Break 子进程测试，WSL 为对应的 `cfg(unix)` SIGINT 子进程测试；两平台另有 6 项既有 `cfg(unix)` 用例差异，故差 7 项））。
+- WSL Ubuntu-26.04 副本 `~/pakt` 同样跑一遍（含 `cfg(unix)` 用例；当前基线 Windows **395** 项、WSL **401** 项，以 `cargo test --workspace --locked --offline -- --list` 计；两平台差 6 项来自既有 `cfg(unix)` 用例）。
 - 改了 `.github/workflows/ci.yml`：`actionlint .github/workflows/ci.yml`。
 - 本地 `git diff --check`。
 - 改动发布相关 manifest/README/许可证时跑 `tools/check_publish_metadata.py`（CI 的 "Publish metadata preflight (library crates)" 步骤自动执行；该步骤依赖前面 Clippy 已拉取的锁文件依赖，不访问 crates.io 索引）。
@@ -816,4 +819,5 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 | v1.5 | 2026-12-24 | CLI 进度条与取消接入：7 个命令 `--progress`/`--no-progress`、TTY stderr 自动进度条、`run_with_cancel`/`cli::run_with_cancel`、bin 目标 `signal_handler.rs`（SIGINT + Windows SIGBREAK、第二次强退 `_exit(130)`）；`pakt` CLI `Cancelled` 映射由暂定 2 调整为 **130**，smoke 仍为 2；测试基线升至 378/384，补双端 A/B 与证据记录 |
 | v1.6 | 2026-12-24 | PaktLZ FAST v2 编码器结构优化：自适应链早停（16/16）、rep 优先偏置 1B、最小匹配 5B、匹配前缀索引 24B、lazy 阈值 48、跳过步长上限 256、rANS 精确倒数除法、移除预取与运行时实验配置；位流/解码器/向量不变，旧解码器可解；oracle 摘要更新为 `3fdf1938…00abd6`，证据见 [PaktLZ-FAST-v2优化实施与证据记录-v1.md](PaktLZ-FAST-v2优化实施与证据记录-v1.md)（未做 WSL 复核与正式 5 次 ABBA，见记录边界） |
 | v1.7 | 2026-12-24 | 以 `48e259e` 为基线优化 PaktLZ FAST 编码及共享 PZL1 解码，提前停止注定回退的 XZ 8 MiB 字典尝试；Zstd 保持原实现。新增可复跑的三路帧/CLI 配对对比、原始样本及双向交叉读，见 [PaktLZ v2 基线三种 codec 复测](PaktLZ-v2基线三种Codec性能与兼容性复测-v1.md)。 |
-| v1.8 | 2026-12-25 | D-1 拍板采用 crates.io 方案 A：四库 crate 补齐 `description`/`documentation`/`keywords`/`categories`/`repository`/`homepage`/`readme`、内部依赖 `version + path` 双写、每 crate 许可证/NOTICE 副本与非发布 crate `publish = false`；新增 `tools/check_publish_metadata.py` 与 CI 预检步骤。收敛文档漂移：§6.4 过期“不提供进度/取消”句、§6.6 `Codec` 变体表；明确 `Codec::PaktLzHc` 为实验性变体且 `parse_cli("paktlz-hc")` 现返回 `None`（CLI 原本已隐藏），§9 增 #14。证据见 [pakt-engine-对外发布准备与证据记录-v1.md](pakt-engine-对外发布准备与证据记录-v1.md)。 |
+| v1.8 | 2026-12-25 | D-1 拍板采用 crates.io 方案 A：四库 crate 补齐 `description`/`documentation`/`keywords`/`categories`/`repository`/`readme`、内部依赖 `version + path` 双写、每 crate 许可证/NOTICE 副本与非发布 crate `publish = false`；新增 `tools/check_publish_metadata.py` 与 CI 预检步骤。收敛文档漂移：§6.4 过期“不提供进度/取消”句、§6.6 `Codec` 变体表；明确 `Codec::PaktLzHc` 为实验性变体且 `parse_cli("paktlz-hc")` 现返回 `None`（CLI 原本已隐藏），§9 增 #14。证据见 [pakt-engine-对外发布准备与证据记录-v1.md](pakt-engine-对外发布准备与证据记录-v1.md)。 |
+| v1.9 | 2026-12-25 | 记录 crates.io 实际发布：四个库 crate `0.0.0-preview.1` 按 `pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine` 顺序发布（`cargo publish --locked --registry crates-io` 全部成功）；更新标题状态、§2.2 依赖示例、§8 发布记录与命令（含 `--registry crates-io` 说明）及 §11.1 测试基线为 Windows 395 / WSL 401；独立消费者与 docs.rs 构建通过，证据与边界见 [pakt-engine-对外发布准备与证据记录-v1.md](pakt-engine-对外发布准备与证据记录-v1.md)。 |

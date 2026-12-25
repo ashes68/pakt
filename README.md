@@ -4,7 +4,7 @@
 
 Pakt 是一个离线归档格式和命令行工具。它把文件和目录打成 `.pakt` 归档，支持压缩、口令或收件人加密、按成员提取，以及可选的归档签名和损坏修复。
 
-**首个预览版 `v0.0.0-preview.1` 已发布为私有仓库仅源码预发行版。** [查看 GitHub Release](https://github.com/ashes68/pakt/releases/tag/v0.0.0-preview.1)；仓库保持私有，不附二进制。预览版不是稳定版；请用可丢弃数据试用，保留独立备份。
+**首个预览版 `v0.0.0-preview.1` 已发布为私有仓库仅源码预发行版；四个 Rust 库 crate（`pakt-spec` / `pakt-crypto` / `pakt-filters` / `pakt-engine`）的 `0.0.0-preview.1` 已发布到 crates.io。** [查看 GitHub Release](https://github.com/ashes68/pakt/releases/tag/v0.0.0-preview.1)；仓库保持私有，不附二进制。预览版不是稳定版；请用可丢弃数据试用，保留独立备份。
 
 **[查看预览版报告：功能、风险与验证状态](docs/预览版功能与风险报告-v1.md)**
 
@@ -28,14 +28,14 @@ Set-Content -Path hello.txt -Value 'Hello, Pakt' -Encoding UTF8
 
 `pakt` CLI 与 Opakt 前端共用的归档引擎位于 [`crates/pakt-engine`](crates/pakt-engine)。S1 的读侧 v0 公共面覆盖免密钥 `inspect`、整档 `verify`、`ArchiveReader` 打开/列成员/按成员流式读取；S2 补齐写侧 `pack_paths`（`PackOptions`/`PackSummary`）、目录提取 `extract_archive`（`ExtractOptions`/`ExtractReport`/`ExtractWarning`/`ExtractFailure`）与 `host` 模块（原子写、临时文件、时间/权限映射、CSPRNG）；S3 补齐签名写入 `sign_archive`、原地 FEC 修复 `repair_keyed`/`repair_no_key`（类型化 `RepairOutcome`/`RepairMode`）与换钥 `rekey_archive`/`write_rekey_archive`（`RekeyOptions`/`RekeySummary`/`ShredOldSlots`），并收回 S1 的 7 组内部过渡缝。查缺补漏补齐密钥生成/加载 API：`keygen_identity`/`keygen_signing_key`、`read_identity_key`/`read_signing_key`、`IdentityKeySummary`/`SigningKeySummary`，并在根导出 `Identity`；CLI `keygen`/`sign-keygen` 与密钥文件读取已薄壳化。S4 补齐可选进度/协作式取消（`ProgressObserver`/`CancelToken`/`OperationControl` 与各 `*_with_control` 入口，取消返回 `EngineError::Cancelled`）及公开 push 流写入器（`PackEntry`/`PushArchiveWriter`）。`pakt` CLI 已把受控入口接为 `--progress`/`--no-progress` 进度条与 Ctrl+C/Ctrl+Break 协作取消（`pakt` CLI 取消退出码 130；`pakt-engine-smoke` 取消退出码仍为 2）。错误模型以 `EngineError::{Pakt, Io, Arg, Cancelled}` 区分归档错误、宿主 I/O、参数错误与协作式取消，`Pakt` 仍透传 22 个冻结 `ErrorCode` 的 `PaktError`。库不依赖 `pakt-cli`，仅支持 64 位目标，Rust 最低 `1.92`。`Codec::PaktLzHc`（`0x02`）是实验性变体：CLI 不暴露、`Codec::parse_cli("paktlz-hc")` 返回 `None`、不推荐新归档使用，仅保留 `0x02` 解码与内部实验。
 
-发布到 crates.io 后（D-1 已定为方案 A，四个库 crate 的元数据与打包预检已就绪，但**尚未实际发布**）：
+已发布到 crates.io（D-1 方案 A，2026-12-25；按 `pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine` 顺序，版本均为 `0.0.0-preview.1`）：
 
 ```toml
 [dependencies]
 pakt-engine = { version = "=0.0.0-preview.1" }
 ```
 
-发布前（原型期，本地 path）：
+workspace 内联调或原型期仍可使用本地 path 依赖：
 
 ```toml
 [dependencies]
@@ -60,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-完整 API 契约、安全四态、错误码与"新增功能"维护规则见 **[pakt-engine 开发指南](docs/pakt-engine-开发指南-v1.md)**；只依赖 `pakt-engine` 的独立消费端示例见 [`crates/pakt-engine-smoke`](crates/pakt-engine-smoke)。D-1 外部发布形态已定为 **crates.io 方案 A**：`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine` 四个库 crate 已补齐发布元数据、许可证副本与打包预检，当前尚未实际发布到 crates.io；检查明细见 [`pakt-engine-对外发布准备与证据记录-v1.md`](docs/pakt-engine-对外发布准备与证据记录-v1.md)。
+完整 API 契约、安全四态、错误码与"新增功能"维护规则见 **[pakt-engine 开发指南](docs/pakt-engine-开发指南-v1.md)**；只依赖 `pakt-engine` 的独立消费端示例见 [`crates/pakt-engine-smoke`](crates/pakt-engine-smoke)。D-1 外部发布形态已定为 **crates.io 方案 A**：`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine` 四个库 crate 已于 2026-12-25 发布 `0.0.0-preview.1`；独立空目录消费者构建与 docs.rs 四 crate 构建已验证，检查明细与边界见 [`pakt-engine-对外发布准备与证据记录-v1.md`](docs/pakt-engine-对外发布准备与证据记录-v1.md)。
 
 ## 文档
 
