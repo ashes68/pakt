@@ -476,7 +476,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "pakt-cli"
-version = "0.0.0-preview.1"
+version = "0.0.0-preview.2"
 dependencies = [
  "getrandom",
  "pakt-crypto",
@@ -487,7 +487,7 @@ dependencies = [
 
 [[package]]
 name = "pakt-conformance"
-version = "0.0.0-preview.1"
+version = "0.0.0-preview.2"
 dependencies = [
  "pakt-cli",
  "pakt-crypto",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "pakt-crypto"
-version = "0.0.0-preview.1"
+version = "0.0.0-preview.2"
 dependencies = [
  "argon2",
  "bech32",
@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "pakt-engine"
-version = "0.0.0-preview.1"
+version = "0.0.0-preview.2"
 dependencies = [
  "getrandom",
  "lzma-rust2",
@@ -535,21 +535,21 @@ dependencies = [
 
 [[package]]
 name = "pakt-engine-smoke"
-version = "0.0.0-preview.1"
+version = "0.0.0-preview.2"
 dependencies = [
  "pakt-engine",
 ]
 
 [[package]]
 name = "pakt-filters"
-version = "0.0.0-preview.1"
+version = "0.0.0-preview.2"
 dependencies = [
  "pakt-spec",
 ]
 
 [[package]]
 name = "pakt-fuzz"
-version = "0.0.0-preview.1"
+version = "0.0.0-preview.2"
 dependencies = [
  "pakt-crypto",
  "pakt-engine",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "pakt-spec"
-version = "0.0.0-preview.1"
+version = "0.0.0-preview.2"
 dependencies = [
  "caseless",
  "unicode-normalization",

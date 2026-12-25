@@ -1,9 +1,9 @@
 # `pakt-engine` 对外发布准备与证据记录 v1
 
 > 日期：2026-12-25
-> 基线：`main@54b02dd`（Windows 本机 `C:\Users\ashes68\Desktop\pakt`，已与 `origin/main` 同步）；workspace `0.0.0-preview.1`
-> 提交状态：`50f2199`、`54b02dd` 已推送 `origin/main`；发布状态文档同步为本地提交（推送前需用户确认）
-> 性质：D-1 决策落地、发布前证据与 2026-12-25 crates.io 实际发布记录（四个库 crate `0.0.0-preview.1` 已发布）
+> 基线：`main@5bc8728`（Windows 本机 `C:\Users\ashes68\Desktop\pakt`）；workspace `0.0.0-preview.2`（2026-12-25 由 preview.1 升版）
+> 提交状态：`50f2199`、`54b02dd`、`5bc8728` 已推送 `origin/main`；`v0.0.0-preview.2` 升版发布提交与 tag 随后推送，发布后验收结果在 §6 回填
+> 性质：D-1 决策落地、发布前证据、`v0.0.0-preview.1` 先行发布与 `v0.0.0-preview.2` 实际发布记录
 > 依据：[`pakt-engine-API化改造参考方案-v1.md`](pakt-engine-API化改造参考方案-v1.md) §7、[`pakt-engine-开发指南-v1.md`](pakt-engine-开发指南-v1.md) §8、[`backlog.md`](backlog.md)
 
 ## 1. 决策：D-1 采用方案 A（crates.io）
