@@ -237,7 +237,7 @@ u8 kind(1 文件 / 2 目录) ‖ varint path_len ‖ path[path_len]（UTF-8，�
 | 0x15 | `E_LOCAL_BUDGET` | 本地资源预算不足（非归档格式错误） |
 | 0x16 | `E_SIGNATURE` | 签名块验签失败（M0 仅登记，不产生签名） |
 
-CLI 退出码：成功 0；`E_ARG` = 2；其余错误直接以码值为退出码（1–22）。库层返回 `Error { code, context: &'static str }`。覆盖映射见 `docs/错误码负向覆盖表-v1.md`。
+CLI 退出码：成功 0；`E_ARG` = 2；其余错误直接以码值为退出码（1–22）。库层返回 `Error { code, context: &'static str }`。覆盖映射见 `docs/错误码负向覆盖表-v2.md`。
 
 ## 3. 黄金向量附录（vector_set = v0）
 

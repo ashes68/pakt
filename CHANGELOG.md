@@ -76,7 +76,7 @@
 
 ## v0.0.0-preview.1（2026-12-24，私有源码预发行版）
 
-- 现行发布阶段统一称为「预览版」；更新[路线图与退出条件](docs/路线图与预览版退出条件-v1.md)及[发布说明与检查表](docs/预览版发布说明-v1.md)。本次更名不改变 PAKT-1 格式或兼容承诺。
+- 现行发布阶段统一称为「预览版」；更新[路线图与退出条件](docs/路线图与预览版退出条件-v1.md)及[发布说明与检查表](docs/预览版功能与风险报告-v1.md)。本次更名不改变 PAKT-1 格式或兼容承诺。
 - 首发范围为现有私有仓库的源码预发行版。workspace 与锁文件中的六个内部包版本同步为 `0.0.0-preview.1`；第三方依赖锁定不变，不附平台二进制。
 - workspace 构建下限由 `1.89` 对齐到 `1.92`，不变更锁定依赖；开发和完整 CI 仍使用 `1.100.1`。Windows x64 MSVC 与 WSL Linux x86_64 GNU 已在 `1.92.0` 上完成本地锁定构建及冒烟；`214952d` 的 CI run `51512045275` 六作业全绿（含 Windows/Ubuntu MSRV）。
 - 固定候选 `214952d`：GitHub 源码 ZIP 共 350 个文件、2,067,730 字节，逐文件与候选 Git 树一致，SHA-256 `82783005b552bd856df840c551097c4ea135dc05d6defd425a3e48053214686b`；WSL Rust `1.92.0` 锁定构建整个 workspace 与四 codec 小样本往返通过。它不是 Release 资产。
@@ -171,7 +171,7 @@
 ### 推送与后续开发节奏规划（2026-12-23）
 
 - 已推送 `c905d5b`（规划—实现差异核查收口）至 `origin/main`；CI run `51242018610`（创建 03:54:56Z、完成 04:00:06Z）的 `gate (windows-latest)`、`gate (ubuntu-latest)`、`supply-chain` 三作业全部 `success`。
-- 新增 `docs/开发节奏与实施计划-v2.md`：按 M3 范围冻结与规格 v0.7 将后续拆为 M3-S2（S2a 冻结 E-M3-04 → S2b 纯数学/格式 → S2c `pack --fec` → S2d 读校验 → S2e `repair` → S2f v8/Python/fuzz）、M3-S3（S3a 冻结 E-M3-05 → S3b 世代核心 → S3c 凭据/签名/FEC 组合 → S3d shred → S3e v9/Python/fuzz）、M3-S4（全量回归与签核交接）；M3 签核后再按规格路线图重新冻结下一里程碑，不自动堆叠暂缓项。`docs/开发节奏与实施计划-v1.md` 标注为历史 M0 计划。
+- 新增 `docs/开发节奏与实施计划-v2.md`：按 M3 范围冻结与规格 v0.7 将后续拆为 M3-S2（S2a 冻结 E-M3-04 → S2b 纯数学/格式 → S2c `pack --fec` → S2d 读校验 → S2e `repair` → S2f v8/Python/fuzz）、M3-S3（S3a 冻结 E-M3-05 → S3b 世代核心 → S3c 凭据/签名/FEC 组合 → S3d shred → S3e v9/Python/fuzz）、M3-S4（全量回归与签核交接）；M3 签核后再按规格路线图重新冻结下一里程碑，不自动堆叠暂缓项。M0 历史计划要点已并入 `docs/开发节奏与实施计划-v2.md` 的附录 A。
 
 ### 规划—实现差异核查与收口（2026-12-23，已推送 `c905d5b`）
 
@@ -405,7 +405,7 @@
 - 最小 CLI：`pakt pack/extract/verify/inspect`（单文件；明文、口令、口令+密钥文件槽；两阶段落盘；统一错误码退出）。
 - 双 Superblock 副本（末尾 1024 B 主份 + 镜像）及单份损坏自愈选择；`E_LOCAL_BUDGET` 解码内存预检。
 - 可复现证据：
-  - `docs/错误码负向覆盖表-v1.md`：22 个错误码覆盖（21 运行时 + `0x16` 登记）。
+  - `docs/错误码负向覆盖表-v2.md`：22 个错误码覆盖（21 运行时 + `0x16` 登记）。
   - `tools/audit_tamper.py`：V0.10a/10b 逐字节篡改审计（9910 次 `pakt verify`，`ALL TAMPER AUDITS OK`）。
   - `crates/pakt-fuzz`：4 入口 × 1,000,000 次确定性变异，0 panic（`docs/fuzz记录-m0.md`）。
   - `tools/bench_m0.py`：8 MiB 明文 verify 峰值 RSS 22,616 KiB（门禁 24,576 KiB）；`docs/m0-bench.md`。

@@ -6,7 +6,7 @@
 
 ## 1. 工具与口径说明
 
-本机仅有 stable `x86_64-pc-windows-gnu` 工具链，未安装 `cargo-fuzz`（它依赖 nightly/libFuzzer，Windows GNU 下还需额外构建 libFuzzer runtime）。按 `docs/开发节奏与实施计划-v1.md` M0-S9b 的约定，采用**等价的确定性语料变异驱动**作为 M0 fuzz 证据：
+本机仅有 stable `x86_64-pc-windows-gnu` 工具链，未安装 `cargo-fuzz`（它依赖 nightly/libFuzzer，Windows GNU 下还需额外构建 libFuzzer runtime）。按 `docs/开发节奏与实施计划-v2.md` M0-S9b 的约定，采用**等价的确定性语料变异驱动**作为 M0 fuzz 证据：
 
 - 新增 workspace crate `crates/pakt-fuzz`（`publish = false`，不引入外部依赖，`#![forbid(unsafe_code)]`）。
 - 4 个独立可执行文件分别对应 4 个解析入口；每个进程内循环 N 次，进程级失败即 panic（通过 `catch_unwind` 捕获后保存触发输入到 `fuzz-artifacts/` 并以退出码 101 终止）。
