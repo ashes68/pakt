@@ -1,12 +1,12 @@
 # Pakt API 化（pakt-engine 库化）改造参考方案 v1
 
 > 性质：**已采纳并完成 S1、S2、S3、API 化补遗与 S4（S1 = 读侧 `pakt-engine` 库 + v0 承诺面 + 独立消费端 `pakt-engine-smoke`；S2 = 写侧 `pack_paths`、目录提取 `extract_archive`、`pakt-engine::host` 与统一 `EngineError`；S3 = `sign_archive`、`repair_keyed`/`repair_no_key` 类型化结果、`rekey_archive` 与收回 7 组过渡缝；API 化补遗 = 密钥生成与密钥文件加载 API；S4 = 进度/协作式取消与公开 push 式流写入器）**
-> 日期：2026-12-24
+> 日期：2026-12-25
 > 基线：`main@6a2d0de`（相对预览候选 `214952d` 只多 7 个文档文件改动），workspace `0.0.0-preview.1`；M3 已签核，首个私有源码预发行版已发布
 > 依据：`docs/开发节奏与实施计划-v2.md` §6、`docs/backlog.md`、`docs/路线图与预览版退出条件-v1.md`、`docs/工程质量标准-v1.md`、`../Opakt/docs/Opakt技术方案与实施路线-v1.md`
 > 读者：Pakt 维护者、Opakt P1 设计者
 
-> **实施状态（2026-12-24）**：用户决定**现在启动 S1**，并明确 Pakt 后续开源、API 将对外开放，开发者文档与实现同步维护。S1 已落地：`crates/pakt-engine`（v0 读侧承诺面）、`pakt-cli` 薄壳化并保留 `pakt_cli::*` 旧路径 re-export、`crates/pakt-engine-smoke` 独立消费端、`crates/pakt-engine/tests/v0_public_api.rs`、CI "Engine consumer smoke" 步骤；开发者文档见 [`pakt-engine-开发指南-v1.md`](pakt-engine-开发指南-v1.md)，实施与证据见 [`pakt-engine-S1实施与证据记录-v1.md`](pakt-engine-S1实施与证据记录-v1.md)。S1 范围按 §6 收紧（不做 C ABI/FFI、不做进度取消、不顺手优化）。随后按计划完成 **S2**：`pack_paths`/`PackOptions`/`PackSummary`、`extract_archive`/`ExtractOptions`/`ExtractReport`/`ExtractWarning`/`ExtractFailure`、`pakt-engine::host`、统一 `EngineError`、CLI `pack`/`extract` 薄壳化、`s2_public_api.rs`（6 项）与 `pakt-engine-smoke --roundtrip` + CI 断言；实施与证据见 [`pakt-engine-S2实施与证据记录-v1.md`](pakt-engine-S2实施与证据记录-v1.md)。D-1（crates.io / git tag / path）**仍未拍板**，当前为方案 C 本地 path 原型形态。随后按计划完成 **S3**：`sign_archive`/`SignOptions`/`SignSummary`、`repair_keyed`/`repair_no_key`/`RepairOutcome`/`RepairMode`、`rekey_archive`/`write_rekey_archive`/`RekeyOptions`/`RekeySummary`/`ShredOldSlots`，7 组 `#[doc(hidden)]` 过渡缝收回为 `pub(crate)`，CLI `sign`/`repair`/`rekey` 薄壳化、conformance/fuzz 切到 engine、`s3_public_api.rs`（3 项）与 `pakt-engine-smoke --s3-ops` + CI 断言；实施与证据见 [`pakt-engine-S3实施与证据记录-v1.md`](pakt-engine-S3实施与证据记录-v1.md)。随后按用户要求完成**查缺补漏（API 化补遗）**：新增 `keygen_identity`/`keygen_signing_key`/`read_identity_key`/`read_signing_key`、`IdentityKeySummary`/`SigningKeySummary` 与 `Identity` 根导出，CLI `keygen`/`sign-keygen` 和身份/签名密钥文件读取薄壳化，新增 `keys_public_api.rs`（4 项；WSL 含 `cfg(unix)` 符号链接用例共 5 项）与 `pakt-engine-smoke --key-ops` + CI 断言；实施与证据见 [`pakt-engine-API补遗实施与证据记录-v1.md`](pakt-engine-API补遗实施与证据记录-v1.md)。查缺补漏确认其余 CLI 侧代码为参数/输出/退出码、`--trust` 信任锚、口令文件与 `PAKT_PASSWORD`、安全确认闸及 `bench` 诊断，不属于归档引擎漏迁。随后用户要求实现 **S4 进度/协作式取消与公开 push 式流写入器**，已落地 `ProgressPhase`/`ProgressEvent`/`ProgressObserver`/`CancelToken`/`OperationControl`、`EngineError::Cancelled`、全部 `*_with_control` 入口、`PackEntry`/`PushArchiveWriter`、`s4_public_api.rs`（6 项）与 `pakt-engine-smoke --s4-ops` + CI 断言；实施与证据见 [`pakt-engine-S4与公开push写入器实施与证据记录-v1.md`](pakt-engine-S4与公开push写入器实施与证据记录-v1.md)。D-1 仍未拍板。
+> **实施状态（2026-12-24）**：用户决定**现在启动 S1**，并明确 Pakt 后续开源、API 将对外开放，开发者文档与实现同步维护。S1 已落地：`crates/pakt-engine`（v0 读侧承诺面）、`pakt-cli` 薄壳化并保留 `pakt_cli::*` 旧路径 re-export、`crates/pakt-engine-smoke` 独立消费端、`crates/pakt-engine/tests/v0_public_api.rs`、CI "Engine consumer smoke" 步骤；开发者文档见 [`pakt-engine-开发指南-v1.md`](pakt-engine-开发指南-v1.md)，实施与证据见 [`pakt-engine-S1实施与证据记录-v1.md`](pakt-engine-S1实施与证据记录-v1.md)。S1 范围按 §6 收紧（不做 C ABI/FFI、不做进度取消、不顺手优化）。随后按计划完成 **S2**：`pack_paths`/`PackOptions`/`PackSummary`、`extract_archive`/`ExtractOptions`/`ExtractReport`/`ExtractWarning`/`ExtractFailure`、`pakt-engine::host`、统一 `EngineError`、CLI `pack`/`extract` 薄壳化、`s2_public_api.rs`（6 项）与 `pakt-engine-smoke --roundtrip` + CI 断言；实施与证据见 [`pakt-engine-S2实施与证据记录-v1.md`](pakt-engine-S2实施与证据记录-v1.md)。D-1（crates.io / git tag / path）**仍未拍板**，当前为方案 C 本地 path 原型形态。随后按计划完成 **S3**：`sign_archive`/`SignOptions`/`SignSummary`、`repair_keyed`/`repair_no_key`/`RepairOutcome`/`RepairMode`、`rekey_archive`/`write_rekey_archive`/`RekeyOptions`/`RekeySummary`/`ShredOldSlots`，7 组 `#[doc(hidden)]` 过渡缝收回为 `pub(crate)`，CLI `sign`/`repair`/`rekey` 薄壳化、conformance/fuzz 切到 engine、`s3_public_api.rs`（3 项）与 `pakt-engine-smoke --s3-ops` + CI 断言；实施与证据见 [`pakt-engine-S3实施与证据记录-v1.md`](pakt-engine-S3实施与证据记录-v1.md)。随后按用户要求完成**查缺补漏（API 化补遗）**：新增 `keygen_identity`/`keygen_signing_key`/`read_identity_key`/`read_signing_key`、`IdentityKeySummary`/`SigningKeySummary` 与 `Identity` 根导出，CLI `keygen`/`sign-keygen` 和身份/签名密钥文件读取薄壳化，新增 `keys_public_api.rs`（4 项；WSL 含 `cfg(unix)` 符号链接用例共 5 项）与 `pakt-engine-smoke --key-ops` + CI 断言；实施与证据见 [`pakt-engine-API补遗实施与证据记录-v1.md`](pakt-engine-API补遗实施与证据记录-v1.md)。查缺补漏确认其余 CLI 侧代码为参数/输出/退出码、`--trust` 信任锚、口令文件与 `PAKT_PASSWORD`、安全确认闸及 `bench` 诊断，不属于归档引擎漏迁。随后用户要求实现 **S4 进度/协作式取消与公开 push 式流写入器**，已落地 `ProgressPhase`/`ProgressEvent`/`ProgressObserver`/`CancelToken`/`OperationControl`、`EngineError::Cancelled`、全部 `*_with_control` 入口、`PackEntry`/`PushArchiveWriter`、`s4_public_api.rs`（6 项）与 `pakt-engine-smoke --s4-ops` + CI 断言；实施与证据见 [`pakt-engine-S4与公开push写入器实施与证据记录-v1.md`](pakt-engine-S4与公开push写入器实施与证据记录-v1.md)。**2026-12-25 更新：D-1 已拍板采用方案 A（crates.io）**；四个库 crate 已补齐发布元数据、精确版本依赖、许可证副本与 `tools/check_publish_metadata.py` / CI 打包预检，尚未实际发布。证据见 [`pakt-engine-对外发布准备与证据记录-v1.md`](pakt-engine-对外发布准备与证据记录-v1.md)。
 
 ## 0. 结论摘要
 
@@ -290,20 +290,15 @@ pub use stream::{
 - 交付事实：`ProgressPhase`/`ProgressEvent`/`ProgressObserver`/`CancelToken`/`OperationControl`、`EngineError::Cancelled`、`verify_archive_source_with_control`、`stream_file_with_control`、`extract_archive_with_control`、`pack_paths_with_control`、`sign_archive_with_control`、`rekey_archive_with_control`/`write_rekey_archive_with_control`、`repair_*_with_control`、`PackEntry`/`PushArchiveWriter`；集成测试 `s4_public_api.rs` 6 项、`--s4-ops` smoke 与 CI 断言。
 - CLI 后续接入（2026-12-24 已完成本地验收）：7 个命令 `--progress`/`--no-progress`、默认 TTY stderr 进度条、`cli::run_with_cancel`、SIGINT/Windows SIGBREAK 信号适配（首次协作取消、第二次 `_exit(130)`），`pakt` CLI `Cancelled` 退出码调整为 **130**；详见 [`CLI进度条与取消接入实施与证据记录-v1.md`](CLI进度条与取消接入实施与证据记录-v1.md)。
 
-## 7. 外部可消费形态与版本（D-1，请在 S1 开工前拍板）
+## 7. 外部可消费形态与版本（D-1 已拍板：方案 A，crates.io）
 
-**冲突**：Opakt 要开源，而 `ashes68/pakt` 目前私有、`v0.0.0-preview.1` 只发了 GitHub 源码归档、未发 crates.io、未附二进制。开源 Opakt 的用户/CI 在 clean clone 上不能 `path = "../../pakt/..."`。
+**决定（2026-12-25）**：采用 **方案 A**，按 `pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine` 顺序发布到 crates.io；Pakt 仓库保持私有也可让 Opakt 的 clean clone 自洽。
 
-| 方案 | 做法 | 优点 | 代价 | 适用 |
-|---|---|---|---|---|
-| **A. crates.io 发布** | 按依赖顺序发 `pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`（版本随 workspace，如 `0.0.0-preview.2` 或直接 `0.1.0`） | 标准依赖、`docs.rs`、Opakt 开源构建自洽；与 Pakt 仓库是否公开解耦 | 一经发布不可撤回（可 yank）；API 成为公开契约；需补 `description`/`license`/`repository`/`readme` 元数据、`cargo package --list` 检查（别把 vectors 打进去）、`cargo publish --dry-run`；crate 名可用性需先确认 | **推荐（Opakt 开源前）** |
-| B. 仓库公开 + git 依赖 | Pakt 转公开（或单开公开镜像仓），Opakt 用 `pakt-engine = { git = "…", tag = "v0.0.0-preview.N" }`，`Cargo.lock` 锁 commit | 无发布流程 | 触发路线图"转为公开仓库/公开预览时重新评估门禁"（外审、fuzz、发布工程要求更高）；暴露全部历史 | 如果 Pakt 本身准备公开 |
-| C. path / vendored | 本地 path 或复制子树 | 原型最快 | 不可复现、会漂移；**禁止用于 CI 与发行** | 只限 S1/S2 原型期 |
-
-- **原型期**（S1/S2）：用方案 C 的本地 path，记录被依赖 commit；Opakt 的向量回归与 CI 一旦对外，必须已切到 A 或 B。
-- **版本策略**：workspace 版本统一 `0.x` preview；`pakt-engine` 承诺"冻结格式与错误码不变；Rust API 在 0.x 阶段 minor 可破坏，但必须在 CHANGELOG 列出并同步 Opakt 的 pin；patch 只增不改"。首个 crates 发布前，把 `pakt-engine` 对 `pakt-spec` 等的依赖写成 `version = "...", path = "..."` 双写（workspace 内走 path，发布后按版本）。
-- **发布检查**：`cargo publish --dry-run`（顺序）；`cargo package --list` 确认不含 `vectors/`、`target/`；`cargo-deny` / `cargo-audit` 已有 CI 覆盖。
-- 许可证：实现 MIT OR Apache-2.0，规范文档 CC BY 4.0（已有根目录 `LICENSE-*` / `NOTICE`）；Opakt 遵守 NOTICE 即可。
+- **已落地（2026-12-25）**：workspace `repository`/`readme` 继承；四库 `description`/`documentation`/`keywords`/`categories`；`pakt-crypto` 补 `description`，`pakt-engine` 去掉 `(in progress)`；内部依赖 `version = "=0.0.0-preview.1", path = "..."` 双写；每库附带 `LICENSE-MIT`/`LICENSE-APACHE`/`NOTICE` 副本；`pakt-cli`/`pakt-conformance`/`pakt-fuzz`/`pakt-engine-smoke` 设 `publish = false`；`tools/check_publish_metadata.py` 与 CI "Publish metadata preflight (library crates)" 校验 manifest 与 `cargo package --list` 文件清单（含 README、许可证，不含 `vectors/`/`target/`）。详见 [`pakt-engine-对外发布准备与证据记录-v1.md`](pakt-engine-对外发布准备与证据记录-v1.md)。
+- **尚未执行**：实际 `cargo publish`（需 crates.io token 与用户确认）；因依赖 crate 未进入 crates.io 索引，`pakt-crypto`/`pakt-filters`/`pakt-engine` 的完整 `cargo package` 与 `cargo publish --dry-run` 只能按发布顺序在前序 crate 发布后验证；crate 名在线可用性与 token 权限未核对。
+- **版本策略**：workspace 版本统一 `0.x` preview；`pakt-engine` 承诺"冻结格式与错误码不变；Rust API 在 0.x 阶段 minor 可破坏，但必须在 CHANGELOG 列出并同步 Opakt 的 pin；patch 只增不改"。四库内部依赖精确 pin `=0.0.0-preview.1`，后续版本需同步升 workspace 版本并更新精确 pin。
+- **许可证**：实现 MIT OR Apache-2.0，规范文档 CC BY 4.0（根目录 `LICENSE-*` / `NOTICE`，四库目录有字节一致副本）；Opakt 遵守 NOTICE 即可。
+- 历史备选（未采用）：B 仓库公开 + git tag 会触发公开仓库门禁重评；C path/vendored 仅原型期使用，不用于对外 CI/发行。
 
 ## 8. 验收与门禁（S1 完成定义）
 
@@ -371,7 +366,7 @@ Windows 本地与 WSL Ubuntu-26.04 两端都要跑（`~/pakt` 副本）；改了
 
 | 编号 | 问题 | 建议默认 |
 |---|---|---|
-| D-1 | Pakt 库 crate 的外部可消费形态：crates.io 发布 / 仓库公开 + git tag / 仅原型 path | 原型 path；Opakt 开源前发布 `pakt-spec`、`pakt-crypto`、`pakt-filters`、`pakt-engine` 到 crates.io（方案 A） |
+| D-1 | Pakt 库 crate 的外部可消费形态：crates.io 发布 / 仓库公开 + git tag / 仅原型 path | **已拍板（2026-12-25）：方案 A，crates.io**；`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`；元数据/打包预检已就绪，实际发布待执行 |
 | D-2 | S1 何时启动 | Opakt P1 前完成 S1；不晚于 Opakt 第一次接真归档；不自动开工 |
 | D-3 | 独立消费端形态 | workspace 内 `crates/pakt-engine-smoke`（`publish = false`，只依赖 `pakt-engine`） |
 | D-4 | API 命名 | 沿用现有符号名（不改名），只在 crate 根 re-export；改名留到 v1 评审 |

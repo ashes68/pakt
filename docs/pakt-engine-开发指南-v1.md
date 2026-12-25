@@ -1,16 +1,16 @@
 # `pakt-engine` 开发指南 v1
 
-> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）+ S4 进度/协作式取消 + 公开 push 式流写入器 + CLI 进度条与 Ctrl+C 取消接入 + PaktLZ FAST v2 及后续编解码热路径优化（位流未变）已落地**，随 workspace `0.0.0-preview.1` 预览版线维护
-> 日期：2026-12-24
+> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）+ S4 进度/协作式取消 + 公开 push 式流写入器 + CLI 进度条与 Ctrl+C 取消接入 + PaktLZ FAST v2 及后续编解码热路径优化（位流未变）已落地；D-1 已定为 crates.io 方案 A，四个库 crate 的发布元数据与打包预检已就绪（尚未实际发布）**，随 workspace `0.0.0-preview.1` 预览版线维护
+> 日期：2026-12-25
 > 适用对象：`pakt-engine` 内部维护者、`pakt-cli` 维护者、Opakt（`opakt-bridge`）及其他外部 Rust 消费者
-> 参考：`docs/pakt-engine-API化改造参考方案-v1.md`、`docs/spec-pakt-1.md`、`docs/工程质量标准-v1.md`、`docs/backlog.md`、`docs/pakt-engine-S2实施与证据记录-v1.md`、`docs/pakt-engine-S3实施与证据记录-v1.md`、`docs/pakt-engine-API补遗实施与证据记录-v1.md`、`docs/pakt-engine-S4与公开push写入器实施与证据记录-v1.md`、`docs/CLI进度条与取消接入实施与证据记录-v1.md`
+> 参考：`docs/pakt-engine-API化改造参考方案-v1.md`、`docs/spec-pakt-1.md`、`docs/工程质量标准-v1.md`、`docs/backlog.md`、`docs/pakt-engine-S2实施与证据记录-v1.md`、`docs/pakt-engine-S3实施与证据记录-v1.md`、`docs/pakt-engine-API补遗实施与证据记录-v1.md`、`docs/pakt-engine-S4与公开push写入器实施与证据记录-v1.md`、`docs/CLI进度条与取消接入实施与证据记录-v1.md`、`docs/pakt-engine-对外发布准备与证据记录-v1.md`
 
 本指南同时承担两份职责：
 
 1. **对外开发者文档**：告诉调用方公开 API 承诺了哪些能力、保证什么、不保证什么、怎么接。
 2. **维护者扩展手册**：说明 crate 的结构、兼容规则、测试门禁和"加一个新功能"的固定动作，保证后续增量功能（repair/rekey/签名写入、进度/取消等）能小步、可回归地加进来。
 
-> 当前仓库仍为私有，`pakt-engine` 尚未发布到 crates.io（外部可消费形态 D-1 待拍板，见 §8）。本指南里的接入示例在原型期使用 workspace 内 path 依赖。
+> 当前仓库仍为私有。D-1 已采用 **crates.io 方案 A**：四个库 crate 的发布元数据、许可证文件副本与打包预检已就绪，但尚未实际发布到 crates.io。发布前调用方继续使用 workspace 内 path 依赖（见 §2.2）；实际发布后改用 `version` 依赖。
 
 ---
 
@@ -50,7 +50,14 @@
 
 ### 2.2 Cargo 依赖
 
-原型期（本地 path，被依赖 commit 需在 Opakt 侧记录）：
+发布到 crates.io 后（D-1 方案 A，当前**尚未实际发布**）：
+
+```toml
+[dependencies]
+pakt-engine = { version = "=0.0.0-preview.1" }
+```
+
+发布前（原型期，本地 path，被依赖 commit 需在 Opakt 侧记录）：
 
 ```toml
 [dependencies]
@@ -428,7 +435,7 @@ pub struct PaktError {
 - `ReadOptions::new(threads, max_inflight_mem_kib)`：自定义预算，供低内存宿主（未来 Android）使用。
 - `effective_slots(total_bricks, single_brick_reserve_kib)`：`threads` 只是上限，实际并发受砖数、`MAX_READ_SLOTS = 64` 与预算约束，结果至少为 1（只要 `threads > 0` 且砖数 > 0）；`threads == 0` 在 `validate()` 报 `E_ARG`。
 - 单砖预算来自归档超块 `max_decoder_mem_kib` 与编解码器上限（`pipeline::single_brick_limit_kib` 可查，属非承诺内部项）；调度器保证输出仍按清单 extent 顺序写到调用方 `out`。
-- **不提供**进度回调与取消 token（S4 待 Opakt 事件模型冻结后以新方法加入）。
+- `ReadOptions` 只承载并发上限与在途内存预算；进度回调与协作式取消通过独立的 `OperationControl`（`ProgressObserver` + `CancelToken`）传入各 `*_with_control` 入口（见 §6.10），`verify_archive_source_with_options` / `stream_file_with_options` 本身不接收控制参数。
 
 ### 6.5 函数与 `ArchiveReader` 细节
 
@@ -454,7 +461,7 @@ pub struct PaktError {
 | 符号 | 签名 / 形态 | 说明 |
 |---|---|---|
 | `EngineError` | `Pakt(PaktError)` / `Io { context: &'static str, source: std::io::Error }` / `Arg(String)` | S2 操作错误；方法 `arg(msg)`、`io(context, source)`、`code() -> Option<ErrorCode>`、`is_io() -> bool`；`From<PaktError>`、`From<StreamError>`、`From<std::io::Error>` |
-| `Codec` | `pakt_engine::Codec`（即 `M1Codec`） | 变体 `Store` / `PaktLz` / `Zstd` / `Xz`；`parse_cli(&str)` 保留 CLI 解析语义 |
+| `Codec` | `pakt_engine::Codec`（即 `M1Codec`） | 公开变体 `Store` / `PaktLz` / `Zstd` / `Xz`；`PaktLzHc`（`0x02`）为实验性变体，CLI 不暴露、不默认、不推荐新归档使用，仅保留 `0x02` 解码与内部实验（见 §9 #14）；`parse_cli(&str)` 只解析 `store` / `paktlz` / `zstd` / `xz`，`paktlz-hc` 返回 `None`；`from_codec_id(0x02)` 仍返回 `PaktLzHc` 以读取既有 `0x02` 帧 |
 | `FecParams` | 字段 `data_count: u16`、`parity_count: u16`；`FecParams::new(k, r) -> Result<Self, PaktError>`、`validate()` | k∈4..=64，r∈1..=8，k+r<=255 |
 | `FEC_DEFAULT_K` / `FEC_DEFAULT_R` | `16` / `2` | CLI 裸 `--fec` 与库默认推荐值 |
 | `FilterSpec` | re-export 自 `pakt-spec::frame::FilterSpec { id: u8, param: u8 }` | 过滤器链元素；常量在 `pakt-spec::consts::FILTER_ID_*` |
@@ -586,17 +593,41 @@ pub struct PaktError {
 
 ---
 
-## 8. 外部发布形态（D-1，待拍板）
+## 8. 外部发布形态（D-1 已拍板：方案 A，crates.io）
 
-Opakt 要开源而 `ashes68/pakt` 目前私有，**开源 Opakt 的 clean clone 不能用 path 依赖私有目录**。三个选项：
+**决定（2026-12-25）**：Opakt 开源与第三方 Rust 消费采用 **方案 A：crates.io 公开四个库 crate**。Pakt 仓库可继续保持私有；Opakt 的对外构建不再依赖本地 path。
 
-| 方案 | 做法 | 状态 |
-|---|---|---|
-| A. crates.io | 按依赖顺序发布 `pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine` | 推荐；需补 `description`/`license`/`repository`/`readme`、`version + path` 双写依赖、`cargo package --list` / `publish --dry-run` |
-| B. 仓库公开 + git tag | 公开 Pakt 后 `git = "...", tag = "v0.0.0-preview.N"` | 需按路线图重新评估公开门禁 |
-| C. 仅 path / vendored | 原型期本地 path | **当前状态**；S1–S3 原型期，禁止用于 Opakt 对外 CI/发行 |
+**发布集合与顺序**（必须自底向上，前一个发布成功后才能发布下一个）：
 
-决定前：Opakt 需在自身文档/锁文件记录所依赖的 Pakt commit；`pakt-engine` 的 Cargo 元数据保持最小（`publish` 未禁用，供方案 A 直接使用）。
+| 顺序 | crate | 版本 | 说明 |
+|---|---|---|---|
+| 1 | `pakt-spec` | `0.0.0-preview.1` | 格式基础类型、常量、错误、布局校验；无内部依赖 |
+| 2 | `pakt-crypto` | `0.0.0-preview.1` | 密钥槽、AEAD、签名、FEC MAC；精确依赖 `pakt-spec` |
+| 3 | `pakt-filters` | `0.0.0-preview.1` | 强制预压缩过滤器；精确依赖 `pakt-spec` |
+| 4 | `pakt-engine` | `0.0.0-preview.1` | 归档引擎；精确依赖 `pakt-spec` / `pakt-crypto` / `pakt-filters` |
+
+- **不发布到 crates.io** 的工作区 crate 已显式 `publish = false`：`pakt-cli`、`pakt-conformance`、`pakt-fuzz`、`pakt-engine-smoke`。`pakt` CLI 将来如要发布，另行评审并去掉其 `publish = false`。
+- **已补齐的发布元数据**：
+  - workspace 继承 `repository`（`https://github.com/ashes68/pakt`）与 `readme`（根 `README.md`，打包时复制到各 crate 根）；
+  - 四个库 crate 均有 `description`、`documentation = "https://docs.rs/<crate>"`、`keywords`、`categories`，`pakt-engine` 描述已去掉 `(in progress)`；
+  - 内部依赖同时写 `version = "=0.0.0-preview.1"` 与 `path = "../..."`：workspace 内走 path，打包/发布时 Cargo 去掉 path、按锁定版本解析；
+  - 每个库 crate 根目录附带与仓库根字节一致的 `LICENSE-MIT`、`LICENSE-APACHE`、`NOTICE`，确保 `.crate` 包内含许可证文本。
+- **本地/CI 发布预检**：
+  ```powershell
+  .venv\Scripts\python.exe tools\check_publish_metadata.py --allow-dirty
+  ```
+  脚本校验 manifest 字段、关键词长度、精确版本依赖、许可证副本一致性，并对每个库 crate 执行 `cargo package --list --locked --offline --registry crates-io`，断言包含 `Cargo.toml`/`README.md`/`LICENSE-MIT`/`LICENSE-APACHE`/`NOTICE`/`src/lib.rs` 且不含 `vectors/`、`target/` 等目录。CI 已增加 "Publish metadata preflight (library crates)" 步骤（不带 `--allow-dirty`）。
+- **实际发布顺序（需要 crates.io token，发布前仍需用户确认）**：
+  ```powershell
+  cargo publish --locked -p pakt-spec
+  cargo publish --locked -p pakt-crypto
+  cargo publish --locked -p pakt-filters
+  cargo publish --locked -p pakt-engine
+  ```
+  由于依赖 crate 在发布前不在 crates.io 索引中，离线环境下只有 `pakt-spec` 能通过完整的 `cargo package --no-verify`；`pakt-crypto` / `pakt-filters` / `pakt-engine` 的完整打包与 `cargo publish --dry-run` 必须在前序 crate 实际发布后按顺序验证。**发布到 crates.io 不可撤回（只能 yank）**，执行前需再次核对版本号、crate 名占用与 token 权限。
+- **发布前/后调用方式**：发布前继续用本地 path（见 §2.2）；四个 crate 都发布后，Opakt 与外部调用方改用 `pakt-engine = { version = "=0.0.0-preview.1" }` 并提交 `Cargo.lock`。
+- **为什么不选 B / C**：B（仓库公开 + git tag）会触发路线图的公开仓库门禁重评；C（path/vendored）无法让开源 Opakt 的 clean clone 自洽。方案 A 与 Pakt 仓库是否公开解耦，预览版阶段最稳妥。
+- 证据与检查明细见 [`pakt-engine-对外发布准备与证据记录-v1.md`](pakt-engine-对外发布准备与证据记录-v1.md)。
 
 ---
 
@@ -620,6 +651,7 @@ Opakt 要开源而 `ashes68/pakt` 目前私有，**开源 Opakt 的 clean clone 
     - 公开 push 式流写入器与 S4 受控入口已提供（§6.10）；受控版本只增加可选进度/取消检查，不改变既有入口的签名、字节或错误码。
 12. **`host` 模块是公开的 S2/S3 基础件，但不是完整"事务存储层"**：只提供同目录单文件原子发布、create-if-absent 硬链接发布、临时文件守卫、时间/权限/CSPRNG 映射；不做目录级事务、跨文件回滚、符号链接安全策略或 Windows ACL 继承控制。
 13. **密钥文件 API（API 化补遗）的边界**：`keygen_identity`/`keygen_signing_key` 每次只生成一对文件，不做跨文件事务——并发读取方可能在可选侧文件出现前先看到私钥文件；若侧文件写出失败会删除本次私钥文件，但不会回滚调用方并发观察。POSIX 权限设为 `0600`/`0644`，不宣称 Windows ACL、加密磁盘或防内存窃取；不实现 KMS/硬件槽/口令派生。`read_identity_key`/`read_signing_key` 的 symlink 与非普通文件检查是检查时点判断（TOCTOU 边界由宿主文件系统权限负责），不替代受控目录权限。库不提供"只返回内存私钥、不落盘"的生成 API（避免扩大私钥暴露面；确有内存密钥需求时另行评审新增 API）。
+14. **`Codec::PaktLzHc` 是实验性公开变体，不是推荐编码器**：`0x02` 编码器 2026-12-25 已实现于 engine 内部并在 PZL1 主语料上未通过竞争门槛（帧体比 XZ4 大 1.48%，整档大 3.05%，未达解码吞吐验收），因此 CLI `pack`/`bench` 隐藏该入口，`Codec::parse_cli("paktlz-hc")` 返回 `None`。为保持 `0x02` 解码兼容与内部实验，枚举变体与 `from_codec_id(0x02)` 保留；库调用方显式选择 `PackOptions { codec: Codec::PaktLzHc, .. }` 仍可生成 `0x02` 归档，但不受推荐/默认/稳定性承诺保护，不应写入新数据流程。默认与竞速路径保持 `Store`/`PaktLz`/`Zstd`/`Xz` 不变。
 
 ---
 
@@ -645,7 +677,7 @@ Opakt 要开源而 `ashes68/pakt` 目前私有，**开源 Opakt 的 clean clone 
 | `source.rs` | `BrickSource`、`MemorySource`、`FileSource`、内部 `is_source_io_error` | 承诺（除内部项） |
 | `pipeline.rs` | `ReadOptions`、并发调度窗口 | 承诺（除内部项） |
 | `layout.rs` | 静态布局校验、内部 `VerifyPhase` | 内部 |
-| `codec.rs` / `paktlz.rs` / `fec_writer.rs` | 压缩编解码、PaktLZ、FEC 写出 | 内部（`Codec`/`FecParams` 根导出值类型） |
+| `codec.rs` / `paktlz.rs` / `fec_writer.rs` | 压缩编解码、PaktLZ FAST、实验性 PaktLZ-HC（`0x02`，CLI 隐藏、`parse_cli` 拒绝）、FEC 写出 | 内部（`Codec`/`FecParams` 根导出值类型；`Codec::PaktLzHc` 为实验变体，见 §9 #14） |
 | `signature.rs` | 签名块封装/验证、内部 `seal_superblock`/`verify_signed_superblock` | 内部 |
 | `hexutil.rs` / `rand.rs` | 十六进制/随机字节小工具 | 内部 |
 | `testutil.rs` | 测试用夹具构建器（feature `testutil`，`#[doc(hidden)]`） | 内部 |
@@ -716,11 +748,13 @@ cargo build --release --workspace --locked --offline
 cargo run --release --locked --offline -p pakt-conformance --bin pakt-vectors -- check vectors/v0   # v0 … v9 各一次
 .venv\Scripts\python.exe tools\verify_vectors.py                                      # v0
 .venv\Scripts\python.exe tools\verify_vectors_v1.py                                   # … v9 同 CI
+.venv\Scripts\python.exe tools\check_publish_metadata.py --allow-dirty                # 发布元数据/文件清单预检
 ```
 
 - WSL Ubuntu-26.04 副本 `~/pakt` 同样跑一遍（含 `cfg(unix)` 用例；CLI 进度/取消接入后当前基线 Windows **378** 项、WSL **384** 项：在 S4 的 365/371 基础上加 `progress.rs` 5 项单测、`error.rs` 1 项取消映射单测、bin `signal_handler.rs` 2 项单测与 `tests/progress_cancel.rs` 5 项集成测试——Windows 的 5 项里第 5 项为 `cfg(windows)` Ctrl+Break 子进程测试，WSL 为对应的 `cfg(unix)` SIGINT 子进程测试；两平台另有 6 项既有 `cfg(unix)` 用例差异，故差 7 项））。
 - 改了 `.github/workflows/ci.yml`：`actionlint .github/workflows/ci.yml`。
 - 本地 `git diff --check`。
+- 改动发布相关 manifest/README/许可证时跑 `tools/check_publish_metadata.py`（CI 的 "Publish metadata preflight (library crates)" 步骤自动执行；该步骤依赖前面 Clippy 已拉取的锁文件依赖，不访问 crates.io 索引）。
 
 ### 11.2 独立消费端 smoke（证明不依赖 `pakt-cli`）
 
@@ -782,3 +816,4 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 | v1.5 | 2026-12-24 | CLI 进度条与取消接入：7 个命令 `--progress`/`--no-progress`、TTY stderr 自动进度条、`run_with_cancel`/`cli::run_with_cancel`、bin 目标 `signal_handler.rs`（SIGINT + Windows SIGBREAK、第二次强退 `_exit(130)`）；`pakt` CLI `Cancelled` 映射由暂定 2 调整为 **130**，smoke 仍为 2；测试基线升至 378/384，补双端 A/B 与证据记录 |
 | v1.6 | 2026-12-24 | PaktLZ FAST v2 编码器结构优化：自适应链早停（16/16）、rep 优先偏置 1B、最小匹配 5B、匹配前缀索引 24B、lazy 阈值 48、跳过步长上限 256、rANS 精确倒数除法、移除预取与运行时实验配置；位流/解码器/向量不变，旧解码器可解；oracle 摘要更新为 `3fdf1938…00abd6`，证据见 [PaktLZ-FAST-v2优化实施与证据记录-v1.md](PaktLZ-FAST-v2优化实施与证据记录-v1.md)（未做 WSL 复核与正式 5 次 ABBA，见记录边界） |
 | v1.7 | 2026-12-24 | 以 `48e259e` 为基线优化 PaktLZ FAST 编码及共享 PZL1 解码，提前停止注定回退的 XZ 8 MiB 字典尝试；Zstd 保持原实现。新增可复跑的三路帧/CLI 配对对比、原始样本及双向交叉读，见 [PaktLZ v2 基线三种 codec 复测](PaktLZ-v2基线三种Codec性能与兼容性复测-v1.md)。 |
+| v1.8 | 2026-12-25 | D-1 拍板采用 crates.io 方案 A：四库 crate 补齐 `description`/`documentation`/`keywords`/`categories`/`repository`/`homepage`/`readme`、内部依赖 `version + path` 双写、每 crate 许可证/NOTICE 副本与非发布 crate `publish = false`；新增 `tools/check_publish_metadata.py` 与 CI 预检步骤。收敛文档漂移：§6.4 过期“不提供进度/取消”句、§6.6 `Codec` 变体表；明确 `Codec::PaktLzHc` 为实验性变体且 `parse_cli("paktlz-hc")` 现返回 `None`（CLI 原本已隐藏），§9 增 #14。证据见 [pakt-engine-对外发布准备与证据记录-v1.md](pakt-engine-对外发布准备与证据记录-v1.md)。 |

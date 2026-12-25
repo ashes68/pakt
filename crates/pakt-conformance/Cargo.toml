@@ -1,5 +1,7 @@
 [package]
 name = "pakt-conformance"
+description = "PAKT-1 golden-vector conformance runner (workspace-internal)"
+publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true

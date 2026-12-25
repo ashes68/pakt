@@ -1,10 +1,15 @@
 [package]
 name = "pakt-filters"
-description = "PAKT-1 M2 mandatory pre-compression filters"
+description = "PAKT-1 mandatory pre-compression filters"
+documentation = "https://docs.rs/pakt-filters"
+keywords = ["pakt", "archive", "filters", "compression"]
+categories = ["compression", "encoding"]
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [dependencies]
-pakt-spec = { path = "../pakt-spec" }
+pakt-spec = { version = "=0.0.0-preview.1", path = "../pakt-spec" }

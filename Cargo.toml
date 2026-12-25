@@ -16,6 +16,8 @@ version = "0.0.0-preview.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.92"
+repository = "https://github.com/ashes68/pakt"
+readme = "README.md"
 
 [profile.dev.package.argon2]
 opt-level = 3

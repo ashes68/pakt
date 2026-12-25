@@ -1,10 +1,15 @@
 [package]
 name = "pakt-spec"
-description = "PAKT-1 byte-level specification primitives (M0)"
+description = "PAKT-1 archive format primitives, constants, and validation"
+documentation = "https://docs.rs/pakt-spec"
+keywords = ["pakt", "archive", "format", "compression"]
+categories = ["compression", "encoding"]
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [dependencies]
 unicode-normalization = "=0.1.26"

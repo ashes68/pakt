@@ -2,6 +2,13 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 未发布 — pakt-engine 对外发布准备与附属问题收敛（2026-12-25）
+
+- **D-1 外部发布形态拍板为 crates.io 方案 A**：`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine` 四个库 crate 补齐 `description`/`documentation`/`keywords`/`categories`/`repository`/`readme` 元数据，内部依赖精确 pin `=0.0.0-preview.1` 并保留 workspace `path` 双写；每库附带字节一致的 `LICENSE-MIT`/`LICENSE-APACHE`/`NOTICE`；`pakt-cli`/`pakt-conformance`/`pakt-fuzz`/`pakt-engine-smoke` 显式 `publish = false`；`pakt-engine` 描述去掉 `(in progress)`。**尚未实际发布到 crates.io**。
+- 新增 `tools/check_publish_metadata.py` 与 CI "Publish metadata preflight (library crates)" 步骤：离线校验发布元数据、依赖精确版本、许可证副本，以及 `cargo package --list` 文件清单含 README/LICENSE 且不含 `vectors/`/`target/`。
+- **PaktLZ-HC API 文档边界**：`Codec::PaktLzHc` 明确为实验性变体（CLI 隐藏、非默认、不推荐新归档、排除公开稳定性承诺）；`Codec::parse_cli("paktlz-hc")` 改为返回 `None`，与 CLI 隐藏口径一致；`from_codec_id(0x02)` 解码与库内显式打包能力保留，默认/竞速路径与归档字节不变。
+- 文档同步：开发指南 v1.8 修复 §6.4 过期进度/取消表述与 §6.6 `Codec` 变体表、新增 §9 #14 与 §8 发布清单；参考方案、README、backlog、开发进度同步；新增 [pakt-engine 对外发布准备与证据记录](docs/pakt-engine-对外发布准备与证据记录-v1.md)。Windows 395 / WSL 401 tests、fmt、clippy、rustdoc、actionlint 与发布预检通过；实际 `cargo publish` 待确认与 token。
+
 ## 未发布 — PaktLZ / XZ 性能优化与三路 v2 基线复测（2026-12-24）
 
 - PaktLZ FAST 复用 lazy 匹配、批量写入附加位并收紧 rANS 热循环；共享 PZL1 解码采用单符号直填、打包字面量查找表和紧凑序列表，保留所有终态、长度及预算校验。固定向量、编码 oracle 摘要、格式、依赖和公开接口不变。

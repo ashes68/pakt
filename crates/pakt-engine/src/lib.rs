@@ -76,6 +76,11 @@
 //!   PaktLz FAST default); [`pack_paths`] writes to a same-directory temporary
 //!   file and atomically publishes only a complete archive, refusing an
 //!   existing destination (`E_PATH`).
+//! * [`Codec::PaktLzHc`] is an experimental `0x02` codec retained for decoding
+//!   existing frames and internal experiments. [`Codec::parse_cli`] rejects
+//!   `paktlz-hc`, the CLI does not expose it, and it is excluded from the
+//!   public stability promise; new archives should use [`Codec::PaktLz`],
+//!   [`Codec::Zstd`], or [`Codec::Xz`].
 //! * [`extract_archive`] with no selected members verifies the whole archive
 //!   (including the Merkle root) before touching the destination; selected
 //!   member extraction verifies only the selected regular files. Existing

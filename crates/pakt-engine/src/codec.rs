@@ -43,18 +43,27 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 pub enum M1Codec {
     Store,
     PaktLz,
+    /// Experimental PaktLZ-HC encoder (PAKT-1 codec id `0x02`).
+    ///
+    /// Retained for decoding existing `0x02` frames and for internal
+    /// experiments. The `pakt` CLI does not expose it, it is not a default,
+    /// and it is excluded from the public stability promise; prefer
+    /// [`M1Codec::PaktLz`], [`M1Codec::Zstd`] or [`M1Codec::Xz`] for new
+    /// archives.
     PaktLzHc,
     Zstd,
     Xz,
 }
 
 impl M1Codec {
-    /// Parse the `--codec` CLI value.
+    /// Parse a CLI-exposed `--codec` value (`store`, `paktlz`, `zstd`, `xz`).
+    ///
+    /// `paktlz-hc` is intentionally rejected: [`M1Codec::PaktLzHc`] is an
+    /// experimental codec that is not exposed by the `pakt` CLI.
     pub fn parse_cli(value: &str) -> Option<Self> {
         match value {
             "store" => Some(Self::Store),
             "paktlz" => Some(Self::PaktLz),
-            "paktlz-hc" => Some(Self::PaktLzHc),
             "zstd" => Some(Self::Zstd),
             "xz" => Some(Self::Xz),
             _ => None,
@@ -829,7 +838,7 @@ mod tests {
         assert_eq!(M1Codec::Xz.tier_id(), 2);
         assert_eq!(M1Codec::from_codec_id(0x10), Some(M1Codec::Zstd));
         assert_eq!(M1Codec::from_codec_id(0x01), Some(M1Codec::PaktLz));
-        assert_eq!(M1Codec::parse_cli("paktlz-hc"), Some(M1Codec::PaktLzHc));
+        assert_eq!(M1Codec::parse_cli("paktlz-hc"), None);
         assert_eq!(M1Codec::PaktLzHc.codec_id(), 0x02);
         assert_eq!(M1Codec::PaktLzHc.tier_id(), 2);
         assert!(M1Codec::PaktLzHc.supports_dictionary());

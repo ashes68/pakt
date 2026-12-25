@@ -49,6 +49,12 @@ jobs:
       - name: Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Publish metadata preflight (library crates)
+        run: |
+          PY=python3
+          if [ "$RUNNER_OS" = "Windows" ]; then PY=python; fi
+          "$PY" tools/check_publish_metadata.py
+
       - name: Test workspace
         run: cargo test --workspace --locked
 

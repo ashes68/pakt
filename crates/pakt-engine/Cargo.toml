@@ -1,10 +1,15 @@
 [package]
 name = "pakt-engine"
-description = "PAKT-1 archive engine: read, verify and (in progress) write Pakt archives"
+description = "PAKT-1 archive engine: read, verify, pack, extract, sign, repair, and rekey Pakt archives"
+documentation = "https://docs.rs/pakt-engine"
+keywords = ["pakt", "archive", "compression", "encryption"]
+categories = ["compression", "cryptography", "filesystem"]
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [features]
 # Exposes `pakt_engine::testutil` (test-only archive builders shared with
@@ -12,9 +17,9 @@ rust-version.workspace = true
 testutil = []
 
 [dependencies]
-pakt-spec = { path = "../pakt-spec" }
-pakt-crypto = { path = "../pakt-crypto" }
-pakt-filters = { path = "../pakt-filters" }
+pakt-spec = { version = "=0.0.0-preview.1", path = "../pakt-spec" }
+pakt-crypto = { version = "=0.0.0-preview.1", path = "../pakt-crypto" }
+pakt-filters = { version = "=0.0.0-preview.1", path = "../pakt-filters" }
 getrandom = "=0.2.17"
 zeroize = "=1.9.2"
 structured-zstd = "=0.5.0"

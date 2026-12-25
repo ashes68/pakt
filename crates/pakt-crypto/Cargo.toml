@@ -1,12 +1,18 @@
 [package]
 name = "pakt-crypto"
+description = "PAKT-1 cryptographic primitives: key slots, AEAD, signatures, and FEC MACs"
+documentation = "https://docs.rs/pakt-crypto"
+keywords = ["pakt", "archive", "cryptography", "encryption"]
+categories = ["cryptography", "compression"]
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [dependencies]
-pakt-spec = { path = "../pakt-spec" }
+pakt-spec = { version = "=0.0.0-preview.1", path = "../pakt-spec" }
 argon2 = "=0.5.3"
 blake3 = "=1.8.9"
 chacha20 = "=0.9.1"
