@@ -25,6 +25,8 @@
 > 2026-12-25 pakt-engine 对外发布准备与发布更新：**D-1 拍板采用 crates.io 方案 A**（`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`）；四库发布元数据、精确版本依赖、许可证副本、`tools/check_publish_metadata.py` 与 CI 预检步骤已就绪，并已于 2026-12-25 按顺序将 `0.0.0-preview.1` 发布到 crates.io（四条 `cargo publish --locked --registry crates-io` 均 exit 0；独立空目录消费者构建输出 `consumer-ok`；docs.rs 四 crate 构建成功）。PaktLZ-HC 明确为实验性公开变体（CLI 隐藏、`Codec::parse_cli("paktlz-hc")` 返回 `None`），开发指南 v1.8 修复进度/取消过期表述与 `Codec` 表，v1.9 补记发布状态。Windows 395 / WSL 401 tests、fmt/clippy/rustdoc/actionlint/发布预检通过；`50f2199` + `54b02dd` 已推送 `origin/main`，CI run `51786499301` 六作业全绿。证据见 [`pakt-engine-对外发布准备与证据记录-v1.md`](pakt-engine-对外发布准备与证据记录-v1.md)。
 >
 > 2026-12-25 pakt-engine `v0.0.0-preview.2` 发布更新：workspace 与内部精确依赖升至 `0.0.0-preview.2`（`Cargo.lock` 仅内部包版本同步）；四个库 crate 再次按顺序发布 `0.0.0-preview.2` 到 crates.io（checksum 与时间见证据记录 §6）；README/GitHub 主页文案、SECURITY 与发布文档同步；发布提交 `51b5410` 已推送 `origin/main`，附注标签 `v0.0.0-preview.2` 与 GitHub pre-release 已创建，远端 CI run `51790736505` 六作业全绿。证据见[对外发布准备与证据记录](pakt-engine-对外发布准备与证据记录-v1.md)。
+>
+> 2026-12-25 仓库开源更新：`ashes68/pakt` 已由私有仓库转为公开（开源）；参考实现按 MIT 或 Apache-2.0、规范与文档按 CC BY 4.0 许可；代码、协议字节、向量、依赖与版本号不变。此前“私有源码预览”取舍保留为历史记录，公开场景下未闭合门禁继续如实披露（见[路线图](路线图与预览版退出条件-v1.md)）。
 
 | 项 | 来源 / 决定 | 归属 | 备注 |
 |---|---|---|---|
@@ -46,7 +48,7 @@
 | F5 并行 `content_hash` | M2-S7 实验回退（ABBA 噪声内约 −1%，带哈希仍慢 70–74 ms） | 条件触发 | 仅当 10 GiB/低压缩档确认协调线程哈希为稳定瓶颈时重立项，优先独立哈希阶段+显式预算 |
 | `A5-WIN-STARTUP`：Windows CLI 启动差异 | 2026-12-24 用户接受延期；本地 `--version` 相对 M2 配对中位 +2.550 ms，具体组件未定位；固定候选 `9480f9c` 复测单成员提取 −7.927%、`--version` +3.2153 ms | 已知差异，暂且搁置；不作为私有源码预览阻塞项，不等于 A5 PASS | 保留原始证据并在预览报告披露；公开发布或下一候选前复核；常用场景受影响、其他主机稳定复现、候选版差异扩大或涉及提取主体/正确性时提前重开。[原始证据与最小复现](M3-S4a回归证据-v1.md#a5-win-startup已知差异接受延期2026-12-24) |
 | Rust 最低版本声明与依赖不一致 | 2026-12-24：正式依赖 `structured-zstd =0.5.0` 自 M2 已锁定，声明 Rust `1.92` | workspace 已对齐 `1.92`；Windows/WSL Rust `1.92.0` 实编及冒烟通过；`214952d` 的 CI run `51512045275` 六作业全绿（含 Windows/Ubuntu MSRV） | 开发和完整 CI 保持 `1.100.1`；不宣称支持 Rust `1.89`。 |
-| 预览版发布门禁 | 阶段已更名；M3 签核不等于发布许可 | 预览版；当前 `v0.0.0-preview.2`（私有源码预览 + crates.io 四库） | `v0.0.0-preview.1` 固定候选 `214952d` 的 CI 与源码 ZIP 已复核并发布；2026-12-25 升至 `v0.0.0-preview.2` 并发布 GitHub 源码预览 tag/Release 与 crates.io 四库；负责人决定 A5 暂行搁置、漏洞邮箱端到端收件与回滚演练不做且不作为本次私有源码预览阻塞项；见[预览版功能与风险报告](预览版功能与风险报告-v1.md)与[发布证据记录](pakt-engine-对外发布准备与证据记录-v1.md)。 |
+| 预览版发布门禁 | 阶段已更名；M3 签核不等于发布许可 | 预览版；当前 `v0.0.0-preview.2`（源码预览 + crates.io 四库；仓库已开源公开） | `v0.0.0-preview.1` 固定候选 `214952d` 的 CI 与源码 ZIP 已复核并发布；2026-12-25 升至 `v0.0.0-preview.2` 并发布 GitHub 源码预览 tag/Release 与 crates.io 四库；2026-12-25 仓库由私有转为公开（开源）；负责人此前对 A5、漏洞邮箱端到端收件与回滚演练的决定为私有预览历史记录，公开仓库未闭合项仍按[路线图](路线图与预览版退出条件-v1.md)披露；见[预览版功能与风险报告](预览版功能与风险报告-v1.md)与[发布证据记录](pakt-engine-对外发布准备与证据记录-v1.md)。 |
 | 10 GiB 全 codec 回归 / 默认 BALANCED/XZ/PaktLZ 大归档 | M2 10 GiB 仅明文 STORE 默认哈希 + S6 off/on A/B | M3 后 / 1.0 前按风险补测 | 不把 STORE 结果外推到其他 codec；M3 首批仍以既有基线回归为主 |
 | PaktLZ FAST 编码吞吐优化 | 2026-12-23 S4a 同语料 CLI 测得 PaktLZ pack 1,642.01 ms、Zstd 112.49 ms；不是纯 codec 测量 | **已关闭（2026-12-24，本地完成；未推送）** | v2 编码器结构改造（自适应链早停 16/16、rep 优先偏置 1B、最小匹配 5B、匹配前缀索引 24B、lazy 阈值 48、跳过步长上限 256、rANS 倒数除法、移除无用预取）；位流/解码器/向量未变，旧解码器可解。实测 `pakt bench codec`：random 2083.8→158.0 ms（13.2×）、logs 1297.2→459.0 ms（2.8×）、code 853.1→216.4 ms（3.9×）、mixed 995.7→89.2 ms（11.2×）；m2-codec-v1 real 1161.5→525.2 ms（2.2×）。体积：code −2.44%、logs −0.64%、random/mixed −0.21%、real −0.04%（全部不增）。证据见 [PaktLZ-FAST-v2优化实施与证据记录-v1.md](PaktLZ-FAST-v2优化实施与证据记录-v1.md)；后续设计见该记录 |
 | `zstd` C 绑定/XZ liblzma 回退 | M1 勘误 E09 回退路径 | 已评估保留现有 Rust 实现 | 若未来出现容器/性能阻断再评估；当前 `--locked` 依赖不回退 |

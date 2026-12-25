@@ -2,7 +2,7 @@
 
 > 性质：**已采纳并完成 S1、S2、S3、API 化补遗与 S4（S1 = 读侧 `pakt-engine` 库 + v0 承诺面 + 独立消费端 `pakt-engine-smoke`；S2 = 写侧 `pack_paths`、目录提取 `extract_archive`、`pakt-engine::host` 与统一 `EngineError`；S3 = `sign_archive`、`repair_keyed`/`repair_no_key` 类型化结果、`rekey_archive` 与收回 7 组过渡缝；API 化补遗 = 密钥生成与密钥文件加载 API；S4 = 进度/协作式取消与公开 push 式流写入器）**
 > 日期：2026-12-25
-> 基线：workspace `0.0.0-preview.2`（2026-12-25；S1–S4 实施历史基线 `6a2d0de` 为 preview 线早期提交）；M3 已签核，首个私有源码预发行版已发布
+> 基线：workspace `0.0.0-preview.2`（2026-12-25；S1–S4 实施历史基线 `6a2d0de` 为 preview 线早期提交）；M3 已签核，首个源码预发行版已发布；2026-12-25 仓库已开源公开
 > 依据：`docs/开发节奏与实施计划-v2.md` §6、`docs/backlog.md`、`docs/路线图与预览版退出条件-v1.md`、`docs/工程质量标准-v1.md`、`../Opakt/docs/Opakt技术方案与实施路线-v1.md`
 > 读者：Pakt 维护者、Opakt P1 设计者
 
@@ -292,7 +292,7 @@ pub use stream::{
 
 ## 7. 外部可消费形态与版本（D-1 已拍板：方案 A，crates.io）
 
-**决定（2026-12-25）**：采用 **方案 A**，按 `pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine` 顺序发布到 crates.io；Pakt 仓库保持私有也可让 Opakt 的 clean clone 自洽。
+**决定（2026-12-25）**：采用 **方案 A**，按 `pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine` 顺序发布到 crates.io；当时 Pakt 仓库保持私有也可让 Opakt 的 clean clone 自洽；随后 Pakt 仓库已开源公开（2026-12-25），crates.io 方案不变。
 
 - **已落地（2026-12-25）**：workspace `repository`/`readme` 继承；四库 `description`/`documentation`/`keywords`/`categories`；`pakt-crypto` 补 `description`，`pakt-engine` 去掉 `(in progress)`；内部依赖当前精确 pin `=0.0.0-preview.2` 并 `path = "..."` 双写；每库附带 `LICENSE-MIT`/`LICENSE-APACHE`/`NOTICE` 副本；`pakt-cli`/`pakt-conformance`/`pakt-fuzz`/`pakt-engine-smoke` 设 `publish = false`；`tools/check_publish_metadata.py` 与 CI "Publish metadata preflight (library crates)" 校验 manifest 与 `cargo package --list` 文件清单（含 README、许可证，不含 `vectors/`/`target/`）。详见 [`pakt-engine-对外发布准备与证据记录-v1.md`](pakt-engine-对外发布准备与证据记录-v1.md)。
 - **已发布（2026-12-25）**：先按顺序发布四个库 crate `0.0.0-preview.1`，随后升版为 `0.0.0-preview.2` 并再次按顺序执行 `cargo publish --locked --registry crates-io -p <crate>`，全部完成打包 verify 并 `Published`（`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`，当前版本均为 `0.0.0-preview.2`）；crates.io API 可见各版本。独立空目录消费者只依赖 `pakt-engine = "=0.0.0-preview.2"` 构建运行输出 `consumer-ok`；docs.rs 四 crate 构建成功。GitHub `v0.0.0-preview.2` 源码预览 tag/Release 与 `main` 同步。证据与剩余边界见 [`pakt-engine-对外发布准备与证据记录-v1.md`](pakt-engine-对外发布准备与证据记录-v1.md)。

@@ -2,6 +2,13 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 仓库开源（2026-12-25）
+
+- **可见性**：`ashes68/pakt` 由私有仓库转为公开（开源）；`v0.0.0-preview.2` tag/Release、crates.io 四个库 crate 与当前代码不变。
+- **许可**：参考实现、CLI、测试、工具与生成向量采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)，规范与项目文档采用 [CC BY 4.0](LICENSE-CC-BY-4.0)，归属声明见 [NOTICE](NOTICE)。
+- **开源前检查**：按常见凭据模式扫描 HEAD 与历史未发现 token、私钥或云密钥内容；README、SECURITY、开发指南 v1.11、预览报告、路线图、backlog 与开发进度同步为公开仓库口径。
+- **边界**：预览版未闭合项（`A5-WIN-STARTUP` 已知差异、10 GiB / 24h fuzz 等长期门禁、独立安全审计等）不因仓库公开视为通过，仍按[预览版功能与风险报告](docs/预览版功能与风险报告-v1.md)与[路线图](docs/路线图与预览版退出条件-v1.md)披露。
+
 ## v0.0.0-preview.2（2026-12-25，私有源码预览 + crates.io 四库）
 
 - **版本与发布**：workspace 与六个内部包版本升至 `0.0.0-preview.2`（`Cargo.lock` 仅内部包版本同步，第三方锁定不变）；GitHub 创建 `v0.0.0-preview.2` 源码预览 tag/Release；四个库 crate `pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine` 按顺序发布 `0.0.0-preview.2` 到 crates.io（同日早些时候已先行发布过 `0.0.0-preview.1`）。

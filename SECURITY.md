@@ -2,7 +2,7 @@
 
 ## 私密报告漏洞
 
-请将疑似安全漏洞发送到维护者指定的邮箱：[goro_chiu@outlook.com](mailto:goro_chiu@outlook.com?subject=%5BPakt%20Security%5D)。建议邮件主题以 `[Pakt Security]` 开头。不要在 GitHub Issues、Pull Requests 或讨论区发布漏洞详情；即使仓库是私有的，这些内容也可能被其他协作者看到。
+请将疑似安全漏洞发送到维护者指定的邮箱：[goro_chiu@outlook.com](mailto:goro_chiu@outlook.com?subject=%5BPakt%20Security%5D)。建议邮件主题以 `[Pakt Security]` 开头。不要在 GitHub Issues、Pull Requests 或讨论区发布漏洞详情；仓库公开后这些内容对所有人可见。
 
 首次邮件请简述影响、受影响版本或提交 SHA、操作系统和必要的复现信息。只使用最小化、脱敏的示例，不要发送真实口令、私钥、令牌、生产数据或敏感归档。如需提供敏感材料，请先通过邮件协商安全传输方式。邮件不是端到端加密通道。
 
