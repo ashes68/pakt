@@ -8,7 +8,7 @@
 
 ## 1. 决策：D-1 采用方案 A（crates.io）
 
-2026-12-25 拍板：外部发布形态采用 **crates.io 方案 A**。Pakt 仓库可继续私有；Opakt 开源构建通过 crates.io 依赖，不再依赖本地 `path`。
+2026-12-25 拍板：外部发布形态采用 **crates.io 方案 A**。当时 Pakt 仓库可继续私有；Opakt 开源构建通过 crates.io 依赖，不再依赖本地 `path`。随后按用户指示，Pakt 仓库已于 2026-12-25 开源公开（见 §6.6）。
 
 发布集合与顺序（前序发布成功后才能发布后一个）：
 
@@ -177,3 +177,10 @@ cargo publish --locked --registry crates-io -p pakt-engine
 - 本次升版为版本号与文档 / 主页同步，未改动协议字节、编解码实现与依赖；未在 preview.2 标签上重跑 10 GiB 大语料、24h fuzz、deny/audit 等长期门禁，风险边界沿用 [`预览版功能与风险报告-v1.md`](预览版功能与风险报告-v1.md)。
 - `docs/预览版功能与风险报告-v1.md` 主体仍是 preview.1 固定候选 `214952d` 的历史证据，已在顶部注明 preview.2 仅升版重发。
 - crates.io 发布不可撤回（只能 yank）；若曾在本对话中暴露过 token，建议按 crates.io 控制台流程轮换，本文不记录任何凭据。
+
+### 6.6 仓库开源（2026-12-25）
+
+- **可见性变更**：`gh repo edit ashes68/pakt --visibility public --accept-visibility-change-consequences` 执行成功；`gh repo view` 回读 `visibility=PUBLIC`、`isPrivate=false`、`isArchived=false`、默认分支 `main`。未认证访问 `https://github.com/ashes68/pakt` 与 `raw.githubusercontent.com/ashes68/pakt/main/README.md` 均返回 HTTP 200，README 已显示开源口径。
+- **开源前检查**：按常见凭据模式扫描 HEAD 未发现 GitHub token、crates.io token、私钥或云密钥内容；全量历史搜索聊天中出现过的 crates.io token 值无命中；仓库内仅保留 `<crates.io token>` 环境变量占位符。CI 工作流 `permissions: contents: read`，触发为 `push`（`main`）、`pull_request`、`workflow_dispatch`，无 `secrets.*` 引用。
+- **文档提交**：`68779c3`（`docs(open-source): prepare public repository wording and license notes`）已推送 `origin/main`；同步 README、SECURITY、CHANGELOG、backlog、开发指南 v1.11、开发进度、路线图、预览版风险报告与 API 化参考方案。代码、协议字节、向量、依赖与版本号未变，`v0.0.0-preview.2` tag/Release 与 crates.io 四个库 crate 保持不变。
+- **边界**：仓库开源不等于预览版或稳定版发布门禁通过；`A5-WIN-STARTUP`、10 GiB / 24h fuzz 等长期门禁、deny/audit 与独立安全审计仍未闭合，按[预览版功能与风险报告](预览版功能与风险报告-v1.md)与[路线图](路线图与预览版退出条件-v1.md)如实披露。
