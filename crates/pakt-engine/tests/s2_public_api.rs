@@ -145,6 +145,15 @@ fn pack_refuses_existing_output_and_leaves_no_temp_file() {
 
 #[test]
 fn pack_dict_auto_triggers_and_isolate_falls_back() {
+    dict_auto_triggers_and_isolate_falls_back(Codec::PaktLz);
+}
+
+#[test]
+fn hc_pack_dict_auto_triggers_and_isolate_falls_back() {
+    dict_auto_triggers_and_isolate_falls_back(Codec::PaktLzHc);
+}
+
+fn dict_auto_triggers_and_isolate_falls_back(codec: Codec) {
     let tmp = TestDir::new("dict-auto");
     let tree = tmp.path().join("tree");
     fs::create_dir(&tree).unwrap();
@@ -158,7 +167,7 @@ fn pack_dict_auto_triggers_and_isolate_falls_back() {
         std::slice::from_ref(&tree),
         Secret::Plaintext,
         &PackOptions {
-            codec: Codec::PaktLz,
+            codec,
             dict_auto: true,
             ..PackOptions::default()
         },
@@ -189,7 +198,7 @@ fn pack_dict_auto_triggers_and_isolate_falls_back() {
         &[tree.join("f00.txt")],
         Secret::Plaintext,
         &PackOptions {
-            codec: Codec::PaktLz,
+            codec,
             dict_auto: true,
             isolate: true,
             ..PackOptions::default()
@@ -204,9 +213,18 @@ fn pack_dict_auto_triggers_and_isolate_falls_back() {
 
 #[test]
 fn pack_password_fec_signature_and_threaded_extract() {
+    pack_password_fec_signature_and_threaded_extract_with_codec(Codec::PaktLz);
+}
+
+#[test]
+fn hc_password_fec_signature_and_threaded_extract() {
+    pack_password_fec_signature_and_threaded_extract_with_codec(Codec::PaktLzHc);
+}
+
+fn pack_password_fec_signature_and_threaded_extract_with_codec(codec: Codec) {
     let tmp = TestDir::new("password-fec-sign");
     let payload = vec![b'P'; 4 * 1024 * 1024];
-    // Four 4 MiB files force four data bricks with PaktLz (4 MiB frames),
+    // Four 4 MiB files force four data bricks with either PaktLZ mode,
     // completing a 4+2 FEC stripe.
     let mut inputs = Vec::new();
     for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
@@ -222,7 +240,7 @@ fn pack_password_fec_signature_and_threaded_extract() {
         &inputs,
         Secret::Password("s2-pass"),
         &PackOptions {
-            codec: Codec::PaktLz,
+            codec,
             fec: Some(FecParams::new(4, 2).unwrap()),
             signing_key: Some(sign_key),
             ..PackOptions::default()

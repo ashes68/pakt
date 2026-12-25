@@ -8,7 +8,9 @@ use crate::error::EngineError;
 use crate::host;
 use crate::pipeline::ReadOptions;
 use crate::source::FileSource;
-use crate::stream::{verify_archive_source_with_control, ArchiveReader, ManifestFileMeta};
+use crate::stream::{
+    verify_archive_source_with_options_prepared_control, ArchiveReader, ManifestFileMeta,
+};
 use pakt_spec::error::{ErrorCode, PaktError};
 use pakt_spec::name_policy::{path_key, NAME_POLICY_LOOSE};
 use std::fmt;
@@ -183,13 +185,24 @@ fn extract_inner(
     control.check()?;
     let source = open_source(archive_path)?;
     let file_len = source.len();
-    if members.is_empty() {
+    let reader = if members.is_empty() {
         // Full extraction keeps the M1-S2/S3 semantic: authenticate the whole
-        // archive (Merkle root included) before touching the destination.
-        verify_archive_source_with_control(&source, file_len, secret, None, options.read, control)?;
-    }
-    let reader =
-        ArchiveReader::open(source, file_len, secret).map_err(EngineError::from_source_pakt)?;
+        // archive (Merkle root included) before touching the destination. The
+        // reader consumes the exact directory/manifest/dictionary preparation
+        // produced by that verification instead of reopening it.
+        let (_summary, prepared) = verify_archive_source_with_options_prepared_control(
+            &source,
+            file_len,
+            secret,
+            None,
+            options.read,
+            control,
+        )
+        .map_err(EngineError::from_source_pakt)?;
+        ArchiveReader::from_prepared(source, prepared)
+    } else {
+        ArchiveReader::open(source, file_len, secret).map_err(EngineError::from_source_pakt)?
+    };
 
     let selected: Vec<usize> = if members.is_empty() {
         (0..reader.entries().len()).collect()

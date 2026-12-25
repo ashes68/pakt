@@ -981,6 +981,7 @@ fn cli_codec_store_zstd_xz_roundtrip_and_argument_errors() {
     let help = run(&["pack", "--help"], &[]);
     assert!(help.status.success());
     assert!(stdout(&help).contains("--codec <store|paktlz|zstd|xz>"));
+    assert!(!stdout(&help).contains("paktlz-hc"));
 
     let bad_archive = dir.path().join("bad.pakt");
     let bad_s = bad_archive.to_str().unwrap();
@@ -1485,6 +1486,36 @@ fn cli_bench_kdf_json_contract_and_duplicate_tier() {
 }
 
 #[test]
+fn cli_paktlz_hc_is_hidden_from_cli() {
+    let dir = TestDir::new("paktlz-hc-hidden");
+    let input = dir.path().join("payload.bin");
+    let archive = dir.path().join("hc.pakt");
+    fs::write(&input, b"PaktLZ-HC remains an internal codec\n").unwrap();
+    let input_s = input.to_str().unwrap();
+    let archive_s = archive.to_str().unwrap();
+
+    let out = run(
+        &[
+            "pack",
+            "--plaintext",
+            "--codec",
+            "paktlz-hc",
+            "-o",
+            archive_s,
+            input_s,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("E_ARG"));
+    assert!(stderr(&out).contains("invalid --codec (expected store, paktlz, zstd or xz)"));
+    assert!(!archive.exists());
+
+    let help = run(&["pack", "--help"], &[]);
+    assert!(help.status.success());
+    assert!(!stdout(&help).contains("paktlz-hc"));
+}
+#[test]
 fn cli_bench_codec_json_contract_and_argument_errors() {
     let dir = TestDir::new("bench-codec");
     let input = dir.path().join("bench.bin");
@@ -1524,12 +1555,22 @@ fn cli_bench_codec_json_contract_and_argument_errors() {
     let help = run(&["bench", "codec", "--help"], &[]);
     assert!(help.status.success());
     assert!(stdout(&help).contains("--codec paktlz"));
+    assert!(!stdout(&help).contains("paktlz-hc"));
 
     for args in [
         vec!["bench", "codec", "--codec", "paktlz", "--json"],
         vec!["bench", "codec", "--input", input_s, "--json"],
         vec![
             "bench", "codec", "--input", input_s, "--codec", "zstd", "--json",
+        ],
+        vec![
+            "bench",
+            "codec",
+            "--input",
+            input_s,
+            "--codec",
+            "paktlz-hc",
+            "--json",
         ],
         vec![
             "bench", "codec", "--input", input_s, "--codec", "paktlz", "--runs", "0",

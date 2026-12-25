@@ -1,9 +1,11 @@
-//! PaktLZ (`0x01`) / PaktLZ-HC (`0x02`) PZL1 bitstream decoder and a
-//! deterministic reference fixture encoder used by vectors v2 and tests.
+//! PZL1 encoders and shared decoder for PaktLZ FAST (`0x01`) and HC (`0x02`).
 //!
 //! The byte-level layout is frozen in `docs/Pakt-M2-勘误-v0.2.md` (E-M2-02).
-//! Both codec ids share this decoder; M2-S4 will add the production FAST/HC
-//! match finders on top of the same stream writer primitives.
+//! Production encoders share the stream writer but choose their own parse and literal models.
+//! The reference fixture encoder remains separate for vectors v2 and tests.
+
+mod literals;
+use literals::{LiteralPolicy, LONG_LITERAL_MIN};
 
 use pakt_spec::consts::MAX_FRAME_RAW;
 use pakt_spec::error::{ErrorCode, PaktError};
@@ -1751,8 +1753,7 @@ fn normalize_counts_into(
     let mut total_count = 0u64;
     let mut observed = [0u8; 256];
     let mut observed_len = 0usize;
-    for symbol in 0..256usize {
-        let count = counts[symbol];
+    for (symbol, &count) in counts.iter().enumerate() {
         if count > 0 {
             observed[observed_len] = symbol as u8;
             observed_len += 1;
@@ -1877,7 +1878,7 @@ fn estimate_order1_payload_bytes(counts: &[[u32; 256]], row_totals: &[u32; 256])
             }
         }
     }
-    (bits_q12 + 32_767) / 32_768
+    bits_q12.div_ceil(32_768)
 }
 
 /// Magic multipliers for exact division by `d` in `1..=4096` for dividends
@@ -1886,13 +1887,13 @@ const fn build_rans_div_magic() -> [u64; 4097] {
     let mut table = [0u64; 4097];
     let mut d = 1usize;
     while d <= 4096 {
-        table[d] = ((1u64 << 48) + d as u64 - 1) / d as u64;
+        table[d] = (1u64 << 48).div_ceil(d as u64);
         d += 1;
     }
     table
 }
 
-const RANS_DIV_MAGIC: [u64; 4097] = build_rans_div_magic();
+static RANS_DIV_MAGIC: [u64; 4097] = build_rans_div_magic();
 
 #[inline(always)]
 fn rans_div_pow2(state: u32, freq: u32) -> u32 {
@@ -1914,7 +1915,7 @@ where
     let total = 1u32 << scale_bits;
     let x_max_base = (PAKTLZ_RANS_L >> scale_bits) << 8;
     let mut states = [PAKTLZ_RANS_L; 4];
-    let lane_capacity = (symbol_count + 3) / 4 + 32;
+    let lane_capacity = symbol_count.div_ceil(4) + 32;
     let mut reversed: [Vec<u8>; 4] = [
         Vec::with_capacity(lane_capacity),
         Vec::with_capacity(lane_capacity),
@@ -1948,8 +1949,8 @@ where
     for state in states {
         out.extend_from_slice(&state.to_le_bytes());
     }
-    for lane in 0..4 {
-        push_varint(out, reversed[lane].len() as u64)?;
+    for lane in &reversed {
+        push_varint(out, lane.len() as u64)?;
     }
     for lane in &mut reversed {
         lane.reverse();
@@ -2023,7 +2024,7 @@ fn encode_fast_literal_section_with_scratch(
         &order0_starts,
         PAKTLZ_ORDER0_SCALE_BITS,
     )?;
-    if literals.len() < 1024 {
+    if literals.len() < LONG_LITERAL_MIN {
         return Ok((0, order0));
     }
 
@@ -2121,22 +2122,20 @@ fn encode_fast_o0_stream(out: &mut Vec<u8>, symbols: &[u8]) -> Result<(), PaktEr
     write_rans_stream_o0(out, symbols, &freqs, &starts, PAKTLZ_ORDER0_SCALE_BITS)
 }
 
-fn encode_fast_block(
-    literals: &[u8],
+fn write_pzl1_block(
+    literal_count: usize,
+    (literal_model, literal_section): (u8, Vec<u8>),
     lit_lens: &[u8],
     match_lens: &[u8],
     distances: &[u8],
     extra_bytes: Vec<u8>,
-    scratch: &mut FastLiteralScratch,
 ) -> Result<Vec<u8>, PaktError> {
     if lit_lens.len() != match_lens.len() + 1 || distances.len() != match_lens.len() {
-        return Err(codec_err("paktlz fast block stream count mismatch"));
+        return Err(codec_err("paktlz block stream count mismatch"));
     }
-    let (literal_model, literal_section) =
-        encode_fast_literal_section_with_scratch(literals, scratch)?;
     let mut out = Vec::with_capacity(literal_section.len() + 2048);
     push_varint(&mut out, lit_lens.len() as u64)?;
-    push_varint(&mut out, literals.len() as u64)?;
+    push_varint(&mut out, literal_count as u64)?;
     out.push(literal_model);
     push_varint(&mut out, extra_bytes.len() as u64)?;
     out.extend_from_slice(&extra_bytes);
@@ -2149,33 +2148,102 @@ fn encode_fast_block(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn encode_fast_flush_block(
-    blocks: &mut Vec<Vec<u8>>,
-    literals: &mut Vec<u8>,
-    lit_lens: &mut Vec<u8>,
-    match_lens: &mut Vec<u8>,
-    distances: &mut Vec<u8>,
-    bits: &mut BitWriter,
-    block_raw_len: &mut usize,
-    scratch: &mut FastLiteralScratch,
-) -> Result<(), PaktError> {
-    let extra_bytes = std::mem::replace(bits, BitWriter::new()).finish();
-    let block = encode_fast_block(
-        literals,
-        lit_lens,
-        match_lens,
-        distances,
-        extra_bytes,
-        scratch,
-    )?;
-    blocks.push(block);
-    literals.clear();
-    lit_lens.clear();
-    match_lens.clear();
-    distances.clear();
-    *block_raw_len = 0;
-    Ok(())
+/// Shared PZL1 serializer. Callers own the parse and block boundaries; the
+/// writer emits the same streams and rep-cache transitions for both encoders.
+struct Pzl1Writer {
+    blocks: Vec<Vec<u8>>,
+    literals: Vec<u8>,
+    lit_lens: Vec<u8>,
+    match_lens: Vec<u8>,
+    distances: Vec<u8>,
+    bits: BitWriter,
+    scratch: FastLiteralScratch,
+    literal_policy: LiteralPolicy,
+}
+
+impl Pzl1Writer {
+    fn new(raw_len: usize, literal_policy: LiteralPolicy) -> Self {
+        Self {
+            blocks: Vec::new(),
+            literals: Vec::with_capacity(raw_len),
+            lit_lens: Vec::with_capacity(raw_len / 16 + 64),
+            match_lens: Vec::with_capacity(raw_len / 16 + 64),
+            distances: Vec::with_capacity(raw_len / 16 + 64),
+            bits: BitWriter::new(),
+            scratch: FastLiteralScratch::new(),
+            literal_policy,
+        }
+    }
+
+    fn push_literals(&mut self, literals: &[u8]) -> Result<(), PaktError> {
+        self.literals.extend_from_slice(literals);
+        let len = u32::try_from(literals.len())
+            .map_err(|_| codec_err("paktlz literal run exceeds u32"))?;
+        push_length_symbol(&mut self.lit_lens, &mut self.bits, len)
+    }
+
+    fn push_match(
+        &mut self,
+        literals: &[u8],
+        len: usize,
+        dist: usize,
+        rep: &mut [usize; 4],
+    ) -> Result<(), PaktError> {
+        self.push_literals(literals)?;
+        let value = len
+            .checked_sub(3)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| codec_err("paktlz match length out of range"))?;
+        push_length_symbol(&mut self.match_lens, &mut self.bits, value)?;
+        if let Some(index) = rep.iter().position(|&value| value == dist) {
+            self.distances.push(index as u8);
+            if index > 0 {
+                rep.copy_within(..index, 1);
+                rep[0] = dist;
+            }
+        } else {
+            let dist = u32::try_from(dist).map_err(|_| codec_err("paktlz distance exceeds u32"))?;
+            let (symbol, extra, count) = encode_distance_value(dist)?;
+            self.distances.push(symbol);
+            self.bits.write_bits(extra, count);
+            rep.copy_within(..3, 1);
+            rep[0] = dist as usize;
+        }
+        Ok(())
+    }
+
+    fn finish_block(&mut self, trailing: &[u8]) -> Result<(), PaktError> {
+        self.push_literals(trailing)?;
+        let extra = std::mem::replace(&mut self.bits, BitWriter::new()).finish();
+        let literal_section = self
+            .literal_policy
+            .select(&self.literals, &mut self.scratch)?;
+        self.blocks.push(write_pzl1_block(
+            self.literals.len(),
+            literal_section,
+            &self.lit_lens,
+            &self.match_lens,
+            &self.distances,
+            extra,
+        )?);
+        self.literals.clear();
+        self.lit_lens.clear();
+        self.match_lens.clear();
+        self.distances.clear();
+        Ok(())
+    }
+
+    fn finish_frame(self, window_log: u8) -> Result<Vec<u8>, PaktError> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&PAKTLZ_MAGIC);
+        body.push(0);
+        body.push(window_log);
+        push_varint(&mut body, self.blocks.len() as u64)?;
+        for block in self.blocks {
+            body.extend_from_slice(&block);
+        }
+        Ok(body)
+    }
 }
 
 /// Encode one FAST PaktLZ (`0x01`) frame body without a dictionary.
@@ -2215,14 +2283,8 @@ pub fn encode_fast_with_dict(raw: &[u8], dict: &[u8]) -> Result<Vec<u8>, PaktErr
     for history_pos in 0..base {
         fast_hash_insert(combined, history_pos, hash_bits, &mut head, &mut prev);
     }
-    let mut scratch = FastLiteralScratch::new();
+    let mut writer = Pzl1Writer::new(raw.len(), LiteralPolicy::Fast);
     let mut rep = [0usize; 4];
-    let mut blocks: Vec<Vec<u8>> = Vec::new();
-    let mut literals = Vec::with_capacity(raw.len());
-    let mut lit_lens = Vec::with_capacity(raw.len() / 16 + 64);
-    let mut match_lens = Vec::with_capacity(raw.len() / 16 + 64);
-    let mut distances = Vec::with_capacity(raw.len() / 16 + 64);
-    let mut bits = BitWriter::new();
     let mut block_raw_len = 0usize;
     let mut pos = base;
     let mut lit_start = base;
@@ -2240,21 +2302,9 @@ pub fn encode_fast_with_dict(raw: &[u8], dict: &[u8]) -> Result<Vec<u8>, PaktErr
             let pending_literals = pos - lit_start;
             if pos < combined.len() && block_raw_len + pending_literals >= PAKTLZ_FAST_BLOCK_TARGET
             {
-                let lit_len_u32 = u32::try_from(pending_literals)
-                    .map_err(|_| codec_err("paktlz fast literal run exceeds u32"))?;
-                literals.extend_from_slice(&combined[lit_start..pos]);
-                push_length_symbol(&mut lit_lens, &mut bits, lit_len_u32)?;
+                writer.finish_block(&combined[lit_start..pos])?;
                 lit_start = pos;
-                encode_fast_flush_block(
-                    &mut blocks,
-                    &mut literals,
-                    &mut lit_lens,
-                    &mut match_lens,
-                    &mut distances,
-                    &mut bits,
-                    &mut block_raw_len,
-                    &mut scratch,
-                )?;
+                block_raw_len = 0;
             }
             continue;
         };
@@ -2280,37 +2330,9 @@ pub fn encode_fast_with_dict(raw: &[u8], dict: &[u8]) -> Result<Vec<u8>, PaktErr
                 }
             }
         }
-        let lit_len = pos - lit_start;
-        let lit_len_u32 =
-            u32::try_from(lit_len).map_err(|_| codec_err("paktlz fast literal run exceeds u32"))?;
-        literals.extend_from_slice(&combined[lit_start..pos]);
-        push_length_symbol(&mut lit_lens, &mut bits, lit_len_u32)?;
-
         let match_len = matched.len;
-        let match_value = u32::try_from(match_len - 3)
-            .map_err(|_| codec_err("paktlz fast match length exceeds u32"))?;
-        push_length_symbol(&mut match_lens, &mut bits, match_value)?;
-        if let Some(rep_index) = rep.iter().position(|&value| value == matched.dist) {
-            distances.push(rep_index as u8);
-            if rep_index > 0 {
-                let value = rep[rep_index];
-                for index in (1..=rep_index).rev() {
-                    rep[index] = rep[index - 1];
-                }
-                rep[0] = value;
-            }
-        } else {
-            let distance_u32 = u32::try_from(matched.dist)
-                .map_err(|_| codec_err("paktlz fast distance exceeds u32"))?;
-            let (symbol, extra, extra_bits) = encode_distance_value(distance_u32)?;
-            distances.push(symbol);
-            bits.write_bits(extra, extra_bits);
-            rep[3] = rep[2];
-            rep[2] = rep[1];
-            rep[1] = rep[0];
-            rep[0] = matched.dist;
-        }
-        block_raw_len += lit_len + match_len;
+        writer.push_match(&combined[lit_start..pos], match_len, matched.dist, &mut rep)?;
+        block_raw_len += pos - lit_start + match_len;
 
         if !pos_inserted {
             fast_hash_insert(combined, pos, hash_bits, &mut head, &mut prev);
@@ -2323,48 +2345,20 @@ pub fn encode_fast_with_dict(raw: &[u8], dict: &[u8]) -> Result<Vec<u8>, PaktErr
         pos += match_len;
         lit_start = pos;
         if pos < combined.len() && block_raw_len >= PAKTLZ_FAST_BLOCK_TARGET {
-            push_length_symbol(&mut lit_lens, &mut bits, 0)?;
-            encode_fast_flush_block(
-                &mut blocks,
-                &mut literals,
-                &mut lit_lens,
-                &mut match_lens,
-                &mut distances,
-                &mut bits,
-                &mut block_raw_len,
-                &mut scratch,
-            )?;
+            writer.finish_block(&[])?;
+            block_raw_len = 0;
         }
     }
-    let trailing = combined.len() - lit_start;
-    let trailing_u32 = u32::try_from(trailing)
-        .map_err(|_| codec_err("paktlz fast trailing literal run exceeds u32"))?;
-    literals.extend_from_slice(&combined[lit_start..]);
-    push_length_symbol(&mut lit_lens, &mut bits, trailing_u32)?;
-    block_raw_len += trailing;
-    if block_raw_len == 0 {
+    let trailing = &combined[lit_start..];
+    if block_raw_len + trailing.len() == 0 {
         return Err(codec_err("paktlz fast frame produced no output"));
     }
-    encode_fast_flush_block(
-        &mut blocks,
-        &mut literals,
-        &mut lit_lens,
-        &mut match_lens,
-        &mut distances,
-        &mut bits,
-        &mut block_raw_len,
-        &mut scratch,
-    )?;
-    let mut body = Vec::new();
-    body.extend_from_slice(&PAKTLZ_MAGIC);
-    body.push(0);
-    body.push(PAKTLZ_FAST_WINDOW_LOG);
-    push_varint(&mut body, blocks.len() as u64)?;
-    for block in blocks {
-        body.extend_from_slice(&block);
-    }
-    Ok(body)
+    writer.finish_block(trailing)?;
+    writer.finish_frame(PAKTLZ_FAST_WINDOW_LOG)
 }
+
+mod hc;
+pub use hc::{encode_hc, encode_hc_with_dict, PAKTLZ_HC_MAX_FRAME_RAW, PAKTLZ_HC_WINDOW_LOG};
 
 #[cfg(test)]
 mod tests {

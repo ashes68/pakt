@@ -17,8 +17,9 @@ use crate::control::{OperationControl, ProgressPhase};
 use crate::fec_writer::{FecParams, FecWriter, FecWriterError};
 use crate::layout::{
     brick_mem_need_kib_for_encoded_frames, decode_dictionary_frame, decode_single_frame_raw,
-    parse_brick_frames_observed, parse_brick_frames_with_dicts, read_brick_budgeted,
-    read_brick_header, read_manifest_bytes, validate_generation_chain, validate_static_directory,
+    parse_brick_frames_observed, parse_brick_frames_with_dicts,
+    read_brick_budgeted_with_directory_entry, read_brick_header_with_directory_entry,
+    read_manifest_bytes_with_directory, validate_generation_chain, validate_static_directory,
     FrameSpan, ParsedBrick,
 };
 use crate::pipeline::{self, ReadOptions};
@@ -299,6 +300,7 @@ impl<W: Write> M1StreamingArchive<W> {
         if options.max_frame_raw == 0 || options.max_frame_raw > pakt_spec::consts::MAX_FRAME_RAW {
             return Err(format_err("max_frame_raw out of range"));
         }
+        let options = &options.with_hc_frame_cap();
         if options.max_decoder_mem_kib == 0 || options.max_decoder_mem_kib > M1_MAX_DECODER_MEM_KIB
         {
             return Err(format_err("max_decoder_mem_kib out of builder range"));
@@ -1272,7 +1274,7 @@ pub(crate) fn unlock_for_repair<S: BrickSource + ?Sized>(
     let Some(fec_table) = fec_table else {
         return Err(err(ErrorCode::Arg, "repair requires a FEC archive"));
     };
-    let manifest_raw = read_manifest_bytes(source, &sb, &dek)?;
+    let manifest_raw = read_manifest_bytes_with_directory(source, &sb, &dek, &directory)?;
     let manifest = parse_owned_manifest(&manifest_raw, &sb)?;
     validate_manifest_fec_cross_fields(&directory, Some(&fec_table), &manifest)?;
     Ok(RepairArchive {
@@ -1597,6 +1599,7 @@ fn load_dictionary_table<S: BrickSource + ?Sized>(
     source: &S,
     sb: &Superblock,
     dek: &[u8; 32],
+    directory: &[DirectoryEntry],
     dicts: &[DictEntry],
 ) -> Result<Vec<(u8, Vec<u8>)>, PaktError> {
     let mut table = Vec::with_capacity(dicts.len());
@@ -1604,7 +1607,19 @@ fn load_dictionary_table<S: BrickSource + ?Sized>(
     let limit_kib = u64::from(effective_mem_limit(sb.max_decoder_mem_kib));
     let mut table_bytes = 0u64;
     for entry in dicts {
-        let (handle, payload) = read_brick_budgeted(source, sb, entry.brick_index, table_bytes)?;
+        let directory_entry = *directory
+            .get(to_usize(
+                entry.brick_index,
+                "dictionary brick index overflow",
+            )?)
+            .ok_or_else(|| format_err("dictionary brick missing from directory"))?;
+        let (handle, payload) = read_brick_budgeted_with_directory_entry(
+            source,
+            sb,
+            entry.brick_index,
+            directory_entry,
+            table_bytes,
+        )?;
         if handle.header.flags & BRICK_FLAG_PARITY != 0 {
             return Err(format_err(
                 "dictionary brick must be an ordinary data brick",
@@ -1652,6 +1667,19 @@ pub struct VerifiedSummary {
     pub superblock: Superblock,
     /// Verified signature key fingerprint when the archive is signed.
     pub signature_fingerprint: Option<[u8; 32]>,
+}
+
+/// Internal state produced by a successful full verification and consumed by
+/// the full-extraction reader. It deliberately contains no brick payloads:
+/// data bricks are still authenticated and decoded again when files stream,
+/// while the verified directory, manifest and dictionaries are not reopened.
+pub(crate) struct PreparedArchive {
+    sb: Superblock,
+    used_mirror: bool,
+    dek: Zeroizing<[u8; 32]>,
+    directory: Vec<DirectoryEntry>,
+    manifest: OwnedManifest,
+    dicts: Vec<(u8, Vec<u8>)>,
 }
 
 struct BrickShape {
@@ -1740,6 +1768,31 @@ pub(crate) fn verify_archive_source_with_options_unlocked<S: BrickSource + ?Size
         |_| {},
         OperationControl::default(),
     )
+    .map(|(summary, prepared)| (summary, prepared.dek))
+}
+
+/// Verify with control and retain the complete preparation state for the
+/// full-extraction path. This remains crate-internal so the public API keeps
+/// returning only the verified summary.
+pub(crate) fn verify_archive_source_with_options_prepared_control<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+    expect_root: Option<[u8; 32]>,
+    options: ReadOptions,
+    control: OperationControl<'_>,
+) -> Result<(VerifiedSummary, PreparedArchive), PaktError> {
+    options.validate()?;
+    control.check_pakt()?;
+    verify_archive_core(
+        source,
+        file_len,
+        secret,
+        expect_root,
+        options,
+        |_| {},
+        control,
+    )
 }
 
 /// Controlled variant of [`verify_archive_source_with_options_unlocked`].
@@ -1762,6 +1815,7 @@ pub(crate) fn verify_archive_source_with_options_unlocked_control<S: BrickSource
         |_| {},
         control,
     )
+    .map(|(summary, prepared)| (summary, prepared.dek))
 }
 
 #[doc(hidden)]
@@ -1879,6 +1933,7 @@ fn read_parity_brick_leaf<S: BrickSource + ?Sized>(
     source: &S,
     sb: &Superblock,
     index: u64,
+    entry: DirectoryEntry,
 ) -> Result<[u8; 32], PaktError> {
     if sb.flags & SB_FLAG_FEC == 0 {
         return Err(err(
@@ -1886,7 +1941,7 @@ fn read_parity_brick_leaf<S: BrickSource + ?Sized>(
             "PARITY brick is not allowed when FEC is absent",
         ));
     }
-    let handle = read_brick_header(source, sb, index)?;
+    let handle = read_brick_header_with_directory_entry(source, sb, index, entry)?;
     if handle.header.flags & BRICK_FLAG_PARITY == 0 {
         return Err(err(
             ErrorCode::BrickHeader,
@@ -1971,13 +2026,14 @@ fn decode_brick_verified<S: BrickSource + ?Sized>(
     let sb = context.sb;
     let dek = context.dek;
     let dicts = context.dicts;
-    let is_parity = context
+    let directory_entry = *context
         .directory
         .get(to_usize(index, "brick index overflow")?)
-        .is_some_and(|entry| entry.flags & BRICK_FLAG_PARITY != 0);
+        .ok_or_else(|| format_err("brick index out of range"))?;
+    let is_parity = directory_entry.flags & BRICK_FLAG_PARITY != 0;
     if is_parity {
         observe(VerifyPhase::Read);
-        let leaf = read_parity_brick_leaf(source, sb, index)?;
+        let leaf = read_parity_brick_leaf(source, sb, index, directory_entry)?;
         observe(VerifyPhase::Other);
         return Ok(BrickJobOutput {
             leaf,
@@ -1989,7 +2045,13 @@ fn decode_brick_verified<S: BrickSource + ?Sized>(
         });
     }
     observe(VerifyPhase::Read);
-    let (handle, payload) = read_brick_budgeted(source, sb, index, context.dict_table_bytes)?;
+    let (handle, payload) = read_brick_budgeted_with_directory_entry(
+        source,
+        sb,
+        index,
+        directory_entry,
+        context.dict_table_bytes,
+    )?;
     let leaf = leaf_hash(&handle.header, &payload)?;
     observe(VerifyPhase::Open);
     let opened = open_brick(dek, &handle.header, &payload)?;
@@ -2046,21 +2108,22 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
     options: ReadOptions,
     mut observe: impl FnMut(crate::layout::VerifyPhase),
     control: OperationControl<'_>,
-) -> Result<(VerifiedSummary, Zeroizing<[u8; 32]>), PaktError> {
+) -> Result<(VerifiedSummary, PreparedArchive), PaktError> {
     use crate::layout::VerifyPhase;
 
     control.check_pakt()?;
     observe(VerifyPhase::Other);
     let unlocked = unlock_source(source, file_len, secret)?;
     let signature_fingerprint = unlocked.signature_fingerprint;
+    let used_mirror = unlocked.used_mirror;
     let sb = unlocked.sb;
     let directory = unlocked.directory;
     let fec_table = unlocked.fec_table;
     let dek = unlocked.dek;
-    let manifest_raw = read_manifest_bytes(source, &sb, &dek)?;
+    let manifest_raw = read_manifest_bytes_with_directory(source, &sb, &dek, &directory)?;
     let manifest = parse_owned_manifest(&manifest_raw, &sb)?;
     validate_manifest_fec_cross_fields(&directory, fec_table.as_ref(), &manifest)?;
-    let dicts = load_dictionary_table(source, &sb, &dek, &manifest.dicts)?;
+    let dicts = load_dictionary_table(source, &sb, &dek, &directory, &manifest.dicts)?;
     let dict_table_bytes = dicts.iter().try_fold(0u64, |acc, (_, bytes)| {
         acc.checked_add(u64::try_from(bytes.len()).map_err(|_| format_err("dict table overflow"))?)
             .ok_or_else(|| format_err("dict table overflow"))
@@ -2260,6 +2323,13 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
     }
 
     if let Some(key) = content_key {
+        let read_context = BrickReadContext {
+            source,
+            sb: &sb,
+            dek: &dek,
+            directory: &directory,
+            dicts: &dicts,
+        };
         let mut cache = None;
         for (entry_index, file) in manifest.files.iter().enumerate() {
             let Some(expected_hash) = file.content_hash else {
@@ -2270,10 +2340,7 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
             }
             let mut hasher = KeyedHasher::new(&key);
             visit_extents(
-                source,
-                &sb,
-                &dek,
-                &dicts,
+                &read_context,
                 &manifest.extents_by_file[entry_index],
                 &mut cache,
                 |bytes| {
@@ -2298,9 +2365,9 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
     }
     let entries = manifest
         .files
-        .into_iter()
+        .iter()
         .map(|file| VerifiedSummaryEntry {
-            path: file.path,
+            path: file.path.clone(),
             kind: file.kind,
             size: file.size,
             mode: file.mode,
@@ -2311,11 +2378,19 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
         entries,
         name_policy: manifest.name_policy,
         merkle_root: root,
-        used_mirror: unlocked.used_mirror,
+        used_mirror,
         superblock: sb,
         signature_fingerprint,
     };
-    Ok((summary, dek))
+    let prepared = PreparedArchive {
+        sb,
+        used_mirror,
+        dek,
+        directory,
+        manifest,
+        dicts,
+    };
+    Ok((summary, prepared))
 }
 
 // ---- Positional random-access reader ----
@@ -2334,16 +2409,39 @@ pub struct ArchiveReader<S: BrickSource> {
 }
 
 impl<S: BrickSource> ArchiveReader<S> {
+    pub(crate) fn from_prepared(source: S, prepared: PreparedArchive) -> Self {
+        Self {
+            source,
+            sb: prepared.sb,
+            used_mirror: prepared.used_mirror,
+            dek: prepared.dek,
+            directory: prepared.directory,
+            manifest: prepared.manifest,
+            dicts: prepared.dicts,
+        }
+    }
+
     pub fn open(source: S, file_len: u64, secret: Secret<'_>) -> Result<Self, PaktError> {
         let unlocked = unlock_source(&source, file_len, secret)?;
-        let manifest_raw = read_manifest_bytes(&source, &unlocked.sb, &unlocked.dek)?;
+        let manifest_raw = read_manifest_bytes_with_directory(
+            &source,
+            &unlocked.sb,
+            &unlocked.dek,
+            &unlocked.directory,
+        )?;
         let manifest = parse_owned_manifest(&manifest_raw, &unlocked.sb)?;
         validate_manifest_fec_cross_fields(
             &unlocked.directory,
             unlocked.fec_table.as_ref(),
             &manifest,
         )?;
-        let dicts = load_dictionary_table(&source, &unlocked.sb, &unlocked.dek, &manifest.dicts)?;
+        let dicts = load_dictionary_table(
+            &source,
+            &unlocked.sb,
+            &unlocked.dek,
+            &unlocked.directory,
+            &manifest.dicts,
+        )?;
         Ok(Self {
             source,
             sb: unlocked.sb,
@@ -2460,6 +2558,7 @@ impl<S: BrickSource> ArchiveReader<S> {
         let source = &self.source;
         let sb = &self.sb;
         let dek: &[u8; 32] = &self.dek;
+        let directory = &self.directory;
         let dicts = &self.dicts;
         let mut written = 0u64;
         let total_bricks = runs.len() as u64;
@@ -2468,7 +2567,16 @@ impl<S: BrickSource> ArchiveReader<S> {
             slots,
             |job| {
                 let (brick_index, _, _) = runs[job];
-                decode_reader_brick(source, sb, dek, dicts, dict_table_bytes, brick_index)
+                let directory_entry = directory[to_usize(brick_index, "brick index overflow")?];
+                decode_reader_brick(
+                    source,
+                    sb,
+                    dek,
+                    dicts,
+                    dict_table_bytes,
+                    brick_index,
+                    directory_entry,
+                )
             },
             |job, parsed| {
                 control.check_pakt()?;
@@ -2522,8 +2630,15 @@ fn decode_reader_brick<S: BrickSource + ?Sized>(
     dicts: &[(u8, Vec<u8>)],
     dict_table_bytes: u64,
     brick_index: u64,
+    directory_entry: DirectoryEntry,
 ) -> Result<ParsedBrick, PaktError> {
-    let (handle, payload) = read_brick_budgeted(source, sb, brick_index, dict_table_bytes)?;
+    let (handle, payload) = read_brick_budgeted_with_directory_entry(
+        source,
+        sb,
+        brick_index,
+        directory_entry,
+        dict_table_bytes,
+    )?;
     let opened = open_brick(dek, &handle.header, &payload)?;
     drop(payload);
     let expected_len = handle
@@ -2572,11 +2687,16 @@ where
     Ok(())
 }
 
+struct BrickReadContext<'a, S: BrickSource + ?Sized> {
+    source: &'a S,
+    sb: &'a Superblock,
+    dek: &'a [u8; 32],
+    directory: &'a [DirectoryEntry],
+    dicts: &'a [(u8, Vec<u8>)],
+}
+
 fn visit_extents<S: BrickSource + ?Sized, F, E>(
-    source: &S,
-    sb: &Superblock,
-    dek: &[u8; 32],
-    dicts: &[(u8, Vec<u8>)],
+    context: &BrickReadContext<'_, S>,
     extents: &[Extent],
     cache: &mut Option<(u64, ParsedBrick)>,
     mut visit: F,
@@ -2585,7 +2705,7 @@ where
     E: From<PaktError>,
     F: FnMut(&[u8]) -> Result<(), E>,
 {
-    let dict_table_bytes = dicts_table_bytes(dicts)?;
+    let dict_table_bytes = dicts_table_bytes(context.dicts)?;
     for extent in extents {
         let need_load = match cache {
             Some((index, _)) => *index != extent.brick_index,
@@ -2594,8 +2714,19 @@ where
         if need_load {
             // No extent uses the previous decoded brick after this transition.
             drop(cache.take());
-            let parsed =
-                decode_reader_brick(source, sb, dek, dicts, dict_table_bytes, extent.brick_index)?;
+            let directory_entry = *context
+                .directory
+                .get(to_usize(extent.brick_index, "extent brick index overflow")?)
+                .ok_or_else(|| format_err("extent brick missing from directory"))?;
+            let parsed = decode_reader_brick(
+                context.source,
+                context.sb,
+                context.dek,
+                context.dicts,
+                dict_table_bytes,
+                extent.brick_index,
+                directory_entry,
+            )?;
             *cache = Some((extent.brick_index, parsed));
         }
         let (_, parsed) = cache
@@ -2988,7 +3119,8 @@ mod tests {
             let len = first.len() as u64;
             verify_archive_source_full(&source, len, Secret::Plaintext, None).unwrap();
             let unlocked = unlock_source(&source, len, Secret::Plaintext).unwrap();
-            let manifest = read_manifest_bytes(&source, &unlocked.sb, &unlocked.dek).unwrap();
+            let manifest =
+                crate::layout::read_manifest_bytes(&source, &unlocked.sb, &unlocked.dek).unwrap();
             assert_eq!(
                 pakt_spec::manifest::decode_manifest(&manifest)
                     .unwrap()
@@ -3025,6 +3157,78 @@ mod tests {
         let reader = ArchiveReader::open(&source, bytes.len() as u64, Secret::Plaintext).unwrap();
         assert!(reader.entries()[0].content_hash.is_some());
         assert_eq!(reader.stream_file(0, &mut Vec::new()).unwrap(), 0);
+    }
+
+    #[test]
+    fn full_verify_preparation_is_consumed_without_reopening_metadata() {
+        let data = vec![0x5au8; 4096];
+        let entries = [M1StreamEntry {
+            path: "payload.bin".to_string(),
+            kind: 1,
+            size: data.len() as u64,
+            mode: M1_FILE_MODE,
+            mtime_ns: TS,
+        }];
+        let archive = stream_build(
+            &entries,
+            &[data.as_slice()],
+            &M1PackOptions::default(),
+            Secret::Plaintext,
+        );
+
+        struct RecordingSource<'a> {
+            bytes: &'a [u8],
+            reads: std::sync::Arc<Mutex<Vec<(u64, usize)>>>,
+        }
+        impl BrickSource for RecordingSource<'_> {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), PaktError> {
+                let start = offset as usize;
+                let end = start + buf.len();
+                buf.copy_from_slice(&self.bytes[start..end]);
+                self.reads.lock().unwrap().push((offset, buf.len()));
+                Ok(())
+            }
+        }
+
+        let reads = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let source = RecordingSource {
+            bytes: &archive,
+            reads: std::sync::Arc::clone(&reads),
+        };
+        let (_summary, prepared) = verify_archive_source_with_options_prepared_control(
+            &source,
+            archive.len() as u64,
+            Secret::Plaintext,
+            None,
+            ReadOptions::sequential(),
+            OperationControl::default(),
+        )
+        .unwrap();
+        let directory_start = prepared.sb.brick_dir_offset;
+        let directory_len = prepared.directory.len() * BRICK_DIR_ENTRY_LEN;
+        let reads_after_verify = reads.lock().unwrap().len();
+
+        let reader = ArchiveReader::from_prepared(source, prepared);
+        assert_eq!(reads.lock().unwrap().len(), reads_after_verify);
+        let mut output = Vec::new();
+        reader.stream_file(0, &mut output).unwrap();
+        assert_eq!(output, data);
+
+        let directory_reads: Vec<_> = reads
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|&(offset, len)| {
+                let end = offset + len as u64;
+                offset < directory_start + directory_len as u64 && end > directory_start
+            })
+            .collect();
+        assert_eq!(
+            directory_reads,
+            vec![(directory_start, directory_len)],
+            "verified directory entries should be read once and then reused"
+        );
     }
 
     #[test]
@@ -3188,6 +3392,15 @@ mod tests {
 
     #[test]
     fn streaming_dict_solid_plan_roundtrips_and_verifies_random_access() {
+        dict_solid_roundtrip(M1Codec::PaktLz);
+    }
+
+    #[test]
+    fn hc_dict_solid_plan_roundtrips_and_verifies_random_access() {
+        dict_solid_roundtrip(M1Codec::PaktLzHc);
+    }
+
+    fn dict_solid_roundtrip(codec: M1Codec) {
         let shared =
             b"2026-12-22T00:00:00Z INFO worker=1 service=index status=done bytes=8192\n".to_vec();
         let payloads: Vec<Vec<u8>> = vec![
@@ -3212,7 +3425,7 @@ mod tests {
             })
             .collect();
         let options = M1PackOptions {
-            codec: M1Codec::PaktLz,
+            codec,
             max_frame_raw: 180,
             ..M1PackOptions::default()
         };
@@ -3264,7 +3477,8 @@ mod tests {
             crate::layout::read_manifest_bytes(&source, &unlocked.sb, &unlocked.dek).unwrap();
         let view = pakt_spec::manifest::decode_manifest(&manifest_raw).unwrap();
         assert_eq!(view.dicts.len(), 1);
-        assert_eq!(view.dicts[0].codec_id, M1Codec::PaktLz.codec_id());
+        assert_eq!(view.dicts[0].codec_id, codec.codec_id());
+        assert_eq!(view.meta.tier_id, u16::from(codec.tier_id()));
         assert_eq!(view.dicts[0].brick_index, 0);
         assert_eq!(view.solid_groups.len(), 1);
         assert_eq!(view.solid_groups[0].members, vec![0, 1, 2]);

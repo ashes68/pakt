@@ -212,6 +212,22 @@ pub(crate) fn read_brick_budgeted<S: BrickSource + ?Sized>(
     Ok((handle, payload))
 }
 
+/// Read a brick using an already validated in-memory directory entry. The
+/// brick header is still read and checked against that entry, and the declared
+/// decoder-memory budget is still enforced before its payload is read.
+pub(crate) fn read_brick_budgeted_with_directory_entry<S: BrickSource + ?Sized>(
+    source: &S,
+    sb: &Superblock,
+    index: u64,
+    entry: DirectoryEntry,
+    dict_table_bytes: u64,
+) -> Result<(BrickHandle, Vec<u8>), PaktError> {
+    let handle = read_brick_header_with_directory_entry(source, sb, index, entry)?;
+    ensure_brick_open_budget(sb, handle.header.stored_len, dict_table_bytes)?;
+    let payload = read_brick_payload(source, &handle)?;
+    Ok((handle, payload))
+}
+
 /// A directory entry paired with the brick header read from its brick offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrickHandle {
@@ -373,6 +389,21 @@ pub fn read_brick_header<S: BrickSource + ?Sized>(
     let mut entry_buf = [0u8; BRICK_DIR_ENTRY_LEN];
     source.read_at(dir_entry_offset, &mut entry_buf)?;
     let entry = DirectoryEntry::decode(&entry_buf)?;
+    read_brick_header_with_directory_entry(source, sb, index, entry)
+}
+
+/// Read and cross-check a brick header against an already decoded directory
+/// entry. The caller must have validated the entry as part of the authenticated
+/// full directory before using this shortcut.
+pub(crate) fn read_brick_header_with_directory_entry<S: BrickSource + ?Sized>(
+    source: &S,
+    sb: &Superblock,
+    index: u64,
+    entry: DirectoryEntry,
+) -> Result<BrickHandle, PaktError> {
+    if index >= sb.total_bricks {
+        return Err(format_err("brick index out of range"));
+    }
     let mut header_buf = [0u8; BRICK_HEADER_LEN];
     source.read_at(entry.brick_offset, &mut header_buf)?;
     let header = BrickHeader::decode(&header_buf)?;
@@ -901,6 +932,26 @@ pub fn read_manifest_bytes<S: BrickSource + ?Sized>(
     sb: &Superblock,
     dek: &[u8; 32],
 ) -> Result<Vec<u8>, PaktError> {
+    read_manifest_bytes_inner(source, sb, dek, None)
+}
+
+/// Manifest reader variant for callers that already authenticated the complete
+/// directory. Brick headers and payloads remain read and checked normally.
+pub(crate) fn read_manifest_bytes_with_directory<S: BrickSource + ?Sized>(
+    source: &S,
+    sb: &Superblock,
+    dek: &[u8; 32],
+    directory: &[DirectoryEntry],
+) -> Result<Vec<u8>, PaktError> {
+    read_manifest_bytes_inner(source, sb, dek, Some(directory))
+}
+
+fn read_manifest_bytes_inner<S: BrickSource + ?Sized>(
+    source: &S,
+    sb: &Superblock,
+    dek: &[u8; 32],
+    directory: Option<&[DirectoryEntry]>,
+) -> Result<Vec<u8>, PaktError> {
     let count_u64 = u64::from(sb.manifest_brick_count);
     if sb.manifest_brick_count == 0 {
         return Err(format_err("manifest_brick_count must be at least 1"));
@@ -923,7 +974,15 @@ pub fn read_manifest_bytes<S: BrickSource + ?Sized>(
             .manifest_brick
             .checked_add(k as u64)
             .ok_or_else(|| format_err("manifest brick index overflow"))?;
-        let (handle, payload) = read_brick_budgeted(source, sb, brick_index, 0)?;
+        let (handle, payload) = match directory {
+            Some(directory) => {
+                let entry = *directory
+                    .get(to_usize(brick_index, "manifest brick index overflow")?)
+                    .ok_or_else(|| format_err("manifest brick missing from directory"))?;
+                read_brick_budgeted_with_directory_entry(source, sb, brick_index, entry, 0)?
+            }
+            None => read_brick_budgeted(source, sb, brick_index, 0)?,
+        };
         if handle.header.flags & BRICK_FLAG_PARITY != 0 {
             return Err(err(
                 ErrorCode::BrickHeader,

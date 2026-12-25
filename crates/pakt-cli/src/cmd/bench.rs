@@ -237,10 +237,38 @@ fn print_json(runs: usize, results: &[TierResult]) {
 }
 
 const CODEC_USAGE: &str = "\
-usage: pakt bench codec --input FILE --codec paktlz [--runs N] [--json]
-  splits FILE into 4 MiB frames, encodes with PaktLZ 0x01 FAST (window_log=23),
+usage: pakt bench codec --input FILE --codec <paktlz> [--runs N] [--json]
+  splits FILE into 4 MiB frames (window_log=23),
   checks every decode byte-for-byte, and reports warm-cache single-thread timings
+  example: --codec paktlz (FAST)
   default runs: 1 (1..=100); MB/s is 10^6 bytes/second";
+
+#[derive(Clone, Copy)]
+struct CodecBenchProfile {
+    name: &'static str,
+    id: u8,
+    tier: &'static str,
+    window_log: u8,
+    max_frame_raw: usize,
+    encode: fn(&[u8]) -> Result<Vec<u8>, pakt_spec::error::PaktError>,
+}
+
+impl CodecBenchProfile {
+    fn parse(value: &str) -> Option<Self> {
+        use pakt_engine::Codec;
+        match Codec::parse_cli(value)? {
+            Codec::PaktLz => Some(Self {
+                name: "paktlz",
+                id: Codec::PaktLz.codec_id(),
+                tier: "fast",
+                window_log: PAKTLZ_FAST_WINDOW_LOG,
+                max_frame_raw: PAKTLZ_FAST_MAX_FRAME_RAW,
+                encode: paktlz::encode_fast,
+            }),
+            _ => None,
+        }
+    }
+}
 
 fn formatted_samples(values: &[f64], digits: usize) -> String {
     values
@@ -252,6 +280,7 @@ fn formatted_samples(values: &[f64], digits: usize) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn print_codec_json(
+    profile: CodecBenchProfile,
     runs: usize,
     input_bytes: u64,
     frame_count: usize,
@@ -267,9 +296,12 @@ fn print_codec_json(
 ) {
     let ratio = compressed_bytes as f64 / input_bytes as f64;
     println!(
-        "{{\"command\":\"bench codec\",\"codec\":\"paktlz\",\"codec_id\":1,\"tier\":\"fast\",\"window_log\":{},\"max_frame_raw\":{},\"max_decoder_mem_kib\":{},\"runs\":{},\"threads\":1,\"cache\":\"warm\",\"speed_unit\":\"MB/s (10^6 bytes/s)\",\"input_bytes\":{},\"frame_count\":{},\"compressed_bytes\":{},\"compression_ratio\":{:.6},\"encode_samples_ms\":[{}],\"encode_median_ms\":{:.3},\"decode_samples_ms\":[{}],\"decode_median_ms\":{:.3},\"encode_mb_s_samples\":[{}],\"encode_mb_s_median\":{:.3},\"decode_mb_s_samples\":[{}],\"decode_mb_s_median\":{:.3}}}",
-        PAKTLZ_FAST_WINDOW_LOG,
-        PAKTLZ_FAST_MAX_FRAME_RAW,
+        "{{\"command\":\"bench codec\",\"codec\":\"{}\",\"codec_id\":{},\"tier\":\"{}\",\"window_log\":{},\"max_frame_raw\":{},\"max_decoder_mem_kib\":{},\"runs\":{},\"threads\":1,\"cache\":\"warm\",\"speed_unit\":\"MB/s (10^6 bytes/s)\",\"input_bytes\":{},\"frame_count\":{},\"compressed_bytes\":{},\"compression_ratio\":{:.6},\"encode_samples_ms\":[{}],\"encode_median_ms\":{:.3},\"decode_samples_ms\":[{}],\"decode_median_ms\":{:.3},\"encode_mb_s_samples\":[{}],\"encode_mb_s_median\":{:.3},\"decode_mb_s_samples\":[{}],\"decode_mb_s_median\":{:.3}}}",
+        profile.name,
+        profile.id,
+        profile.tier,
+        profile.window_log,
+        profile.max_frame_raw,
         M1_MAX_DECODER_MEM_KIB,
         runs,
         input_bytes,
@@ -340,9 +372,8 @@ pub fn run_codec(args: &[String]) -> Result<(), CliError> {
     }
     let input = input.ok_or_else(|| CliError::arg("missing required option --input"))?;
     let codec = codec.ok_or_else(|| CliError::arg("missing required option --codec"))?;
-    if codec != "paktlz" {
-        return Err(CliError::arg("invalid --codec (expected paktlz)"));
-    }
+    let profile = CodecBenchProfile::parse(&codec)
+        .ok_or_else(|| CliError::arg("invalid --codec (expected paktlz)"))?;
     let runs = match runs {
         Some(value) => {
             let parsed: usize = value
@@ -359,7 +390,7 @@ pub fn run_codec(args: &[String]) -> Result<(), CliError> {
     if data.is_empty() {
         return Err(CliError::arg("benchmark input must not be empty"));
     }
-    let chunks: Vec<&[u8]> = data.chunks(PAKTLZ_FAST_MAX_FRAME_RAW).collect();
+    let chunks: Vec<&[u8]> = data.chunks(profile.max_frame_raw).collect();
     let input_bytes = data.len() as u64;
     let mut encode_ms = Vec::with_capacity(runs);
     let mut decode_ms = Vec::with_capacity(runs);
@@ -370,7 +401,7 @@ pub fn run_codec(args: &[String]) -> Result<(), CliError> {
         let started = Instant::now();
         let mut bodies = Vec::with_capacity(chunks.len());
         for chunk in &chunks {
-            bodies.push(paktlz::encode_fast(std::hint::black_box(*chunk))?);
+            bodies.push((profile.encode)(std::hint::black_box(*chunk))?);
         }
         let elapsed_encode_ms = started.elapsed().as_secs_f64() * 1000.0;
         let total_compressed: usize = bodies.iter().map(Vec::len).sum();
@@ -411,6 +442,7 @@ pub fn run_codec(args: &[String]) -> Result<(), CliError> {
     let decode_median_mb_s = median(&decode_mb_s);
     if json {
         print_codec_json(
+            profile,
             runs,
             input_bytes,
             chunks.len(),
@@ -426,7 +458,9 @@ pub fn run_codec(args: &[String]) -> Result<(), CliError> {
         );
     } else {
         println!(
-            "codec=paktlz tier=fast input_bytes={} frame_count={} compressed_bytes={} compression_ratio={:.6} runs={} encode_median_ms={:.3} encode_mb_s={:.3} decode_median_ms={:.3} decode_mb_s={:.3}",
+            "codec={} tier={} input_bytes={} frame_count={} compressed_bytes={} compression_ratio={:.6} runs={} encode_median_ms={:.3} encode_mb_s={:.3} decode_median_ms={:.3} decode_mb_s={:.3}",
+            profile.name,
+            profile.tier,
             input_bytes,
             chunks.len(),
             compressed_bytes,

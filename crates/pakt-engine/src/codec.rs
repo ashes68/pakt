@@ -1,6 +1,6 @@
-//! Frame codec adapters: PaktLZ (`0x01`), ZSTD-PASSTHRU (`0x10`) and
-//! XZ-PASSTHRU (`0x11`). 0x02 PaktLZ-HC shares the decoder only (M2-S4 does
-//! not implement an HC encoder).
+//! Frame codec adapters: PaktLZ FAST (`0x01`), PaktLZ-HC (`0x02`),
+//! ZSTD-PASSTHRU (`0x10`) and XZ-PASSTHRU (`0x11`). The two PaktLZ
+//! encoders share the PZL1 wire format and decoder.
 //!
 //! Frame payload bytes are kept as one complete external codec stream:
 //! exactly one zstd frame for `0x10`, exactly one single-block single-stream
@@ -43,6 +43,7 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 pub enum M1Codec {
     Store,
     PaktLz,
+    PaktLzHc,
     Zstd,
     Xz,
 }
@@ -53,6 +54,7 @@ impl M1Codec {
         match value {
             "store" => Some(Self::Store),
             "paktlz" => Some(Self::PaktLz),
+            "paktlz-hc" => Some(Self::PaktLzHc),
             "zstd" => Some(Self::Zstd),
             "xz" => Some(Self::Xz),
             _ => None,
@@ -63,30 +65,42 @@ impl M1Codec {
         match self {
             Self::Store => CODEC_ID_STORE,
             Self::PaktLz => CODEC_ID_PAKTLZ,
+            Self::PaktLzHc => CODEC_ID_PAKTLZ_HC,
             Self::Zstd => CODEC_ID_ZSTD_PASSTHRU,
             Self::Xz => CODEC_ID_XZ_PASSTHRU,
         }
     }
 
-    /// META `tier_id` mapping: store=0, fast codecs=1, xz/balanced=2
+    /// META `tier_id` mapping: store=0, fast codecs=1, HC/XZ=2
     /// (D-M1-07; PaktLZ 0x01 maps to FAST=1 per E-M2-11).
     pub const fn tier_id(self) -> u8 {
         match self {
             Self::Store => 0,
             Self::PaktLz => 1,
             Self::Zstd => 1,
-            Self::Xz => 2,
+            Self::PaktLzHc | Self::Xz => 2,
         }
     }
 
     pub const fn supports_dictionary(self) -> bool {
-        matches!(self, Self::PaktLz | Self::Zstd)
+        matches!(self, Self::PaktLz | Self::PaktLzHc | Self::Zstd)
+    }
+
+    pub(crate) fn validate_pack_mode(self, compete: bool) -> Result<(), PaktError> {
+        if compete && self == Self::PaktLzHc {
+            return Err(PaktError::new(
+                ErrorCode::Arg,
+                "paktlz-hc cannot be combined with --compete",
+            ));
+        }
+        Ok(())
     }
 
     pub const fn from_codec_id(codec_id: u8) -> Option<Self> {
         match codec_id {
             CODEC_ID_STORE => Some(Self::Store),
             CODEC_ID_PAKTLZ => Some(Self::PaktLz),
+            CODEC_ID_PAKTLZ_HC => Some(Self::PaktLzHc),
             CODEC_ID_ZSTD_PASSTHRU => Some(Self::Zstd),
             CODEC_ID_XZ_PASSTHRU => Some(Self::Xz),
             _ => None,
@@ -144,6 +158,7 @@ pub fn encode_frame_body_with_dict(
             }
             crate::paktlz::encode_fast_with_dict(raw, dict.unwrap_or(&[]))
         }
+        M1Codec::PaktLzHc => crate::paktlz::encode_hc_with_dict(raw, dict.unwrap_or(&[])),
         M1Codec::Zstd => encode_zstd(raw, max_frame_raw, dict),
         M1Codec::Xz => encode_xz(raw, max_frame_raw),
     }
@@ -413,7 +428,7 @@ pub fn decode_frame_body_with_dict(
             }
             Ok(body.to_vec())
         }
-        M1Codec::PaktLz => Err(codec_err("paktlz decode dispatch error")),
+        M1Codec::PaktLz | M1Codec::PaktLzHc => Err(codec_err("paktlz decode dispatch error")),
         M1Codec::Zstd => decode_zstd(raw_len_usize, body, limit_kib, dict),
         M1Codec::Xz => decode_xz(raw_len, raw_len_usize, body, limit_kib),
     }
@@ -814,7 +829,11 @@ mod tests {
         assert_eq!(M1Codec::Xz.tier_id(), 2);
         assert_eq!(M1Codec::from_codec_id(0x10), Some(M1Codec::Zstd));
         assert_eq!(M1Codec::from_codec_id(0x01), Some(M1Codec::PaktLz));
-        assert_eq!(M1Codec::from_codec_id(0x02), None);
+        assert_eq!(M1Codec::parse_cli("paktlz-hc"), Some(M1Codec::PaktLzHc));
+        assert_eq!(M1Codec::PaktLzHc.codec_id(), 0x02);
+        assert_eq!(M1Codec::PaktLzHc.tier_id(), 2);
+        assert!(M1Codec::PaktLzHc.supports_dictionary());
+        assert_eq!(M1Codec::from_codec_id(0x02), Some(M1Codec::PaktLzHc));
     }
 
     #[test]

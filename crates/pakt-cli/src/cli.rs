@@ -17,7 +17,7 @@ usage:
   pakt keygen  --secret-out FILE [--public-out FILE]
   pakt sign-keygen --secret-out FILE [--fingerprint-out FILE]
   pakt bench   kdf [--tier <min|android|desktop|paranoid>]... [--runs N] [--json]
-  pakt bench   codec --input FILE --codec paktlz [--runs N] [--json]
+  pakt bench   codec --input FILE --codec <paktlz> [--runs N] [--json]
   pakt --help | --version
 
 Without --compete, pack defaults to --codec paktlz (FAST); use --codec store for no compression.

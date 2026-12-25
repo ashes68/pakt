@@ -653,7 +653,21 @@ impl M1PackOptions {
         }
     }
 
+    pub(crate) fn with_hc_frame_cap(self) -> Self {
+        if self.codec == M1Codec::PaktLzHc {
+            Self {
+                max_frame_raw: self
+                    .max_frame_raw
+                    .min(crate::paktlz::PAKTLZ_HC_MAX_FRAME_RAW as u32),
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
     pub(crate) fn validate_competition(&self) -> Result<(), PaktError> {
+        self.codec.validate_pack_mode(self.compete)?;
         if self.compete
             && (self.max_frame_raw > M1_MAX_FRAME_RAW
                 || self.max_decoder_mem_kib != M1_MAX_DECODER_MEM_KIB)
@@ -897,6 +911,7 @@ pub fn build_m1_archive_with_options(
     if options.max_frame_raw == 0 || options.max_frame_raw > MAX_FRAME_RAW {
         return Err(format_err("max_frame_raw out of range"));
     }
+    let options = &options.with_hc_frame_cap();
     if options.max_decoder_mem_kib == 0 || options.max_decoder_mem_kib > M1_MAX_DECODER_MEM_KIB {
         return Err(format_err("max_decoder_mem_kib out of builder range"));
     }
@@ -2667,6 +2682,7 @@ mod tests {
         for (codec, tier_id) in [
             (M1Codec::Store, 0u16),
             (M1Codec::PaktLz, 1),
+            (M1Codec::PaktLzHc, 2),
             (M1Codec::Zstd, 1),
             (M1Codec::Xz, 2),
         ] {
@@ -2721,6 +2737,7 @@ mod tests {
         for (codec, tier_id) in [
             (M1Codec::Store, 0u16),
             (M1Codec::PaktLz, 1),
+            (M1Codec::PaktLzHc, 2),
             (M1Codec::Zstd, 1),
             (M1Codec::Xz, 2),
         ] {

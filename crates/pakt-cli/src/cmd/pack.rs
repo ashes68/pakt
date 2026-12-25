@@ -76,9 +76,13 @@ pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliE
                 if codec.is_some() {
                     return Err(CliError::arg("duplicate option --codec"));
                 }
-                codec = Some(Codec::parse_cli(value).ok_or_else(|| {
-                    CliError::arg("invalid --codec (expected store, paktlz, zstd or xz)")
-                })?);
+                codec = Some(
+                    Codec::parse_cli(value)
+                        .filter(|codec| *codec != Codec::PaktLzHc)
+                        .ok_or_else(|| {
+                            CliError::arg("invalid --codec (expected store, paktlz, zstd or xz)")
+                        })?,
+                );
             }
             "--compete" => {
                 if compete {

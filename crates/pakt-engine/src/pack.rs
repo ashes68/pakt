@@ -187,6 +187,7 @@ pub fn pack_paths_with_control(
             "recipient identity can only unlock an existing archive",
         ));
     }
+    options.codec.validate_pack_mode(options.compete)?;
     if let Some(fec) = options.fec {
         fec.validate()?;
     }
