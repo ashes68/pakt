@@ -1,2 +1,0 @@
-target=fec-table iterations=1000000 seed=0x50414b540000000d elapsed_ms=378 max_len=1024 status=ok
-target=fec-repair iterations=1000000 seed=0x50414b540000000e elapsed_ms=22411 max_len=256 status=ok

@@ -5,8 +5,8 @@
 | 规范代号 | `PAKT-1`（`format_version = 0x0001`） |
 | 状态 | **M0 冻结草案（2026-12-22 签核）**：冻结 M0 已实现子集；后续里程碑按版本化勘误/新 profile 扩展 |
 | 后缀 / magic | `.pakt` / `PAKTARCH` |
-| 权威来源 | 本文件 = M0 冻结字节口径；未覆盖的未来特性（suite 2、FAST/BALANCED/MAX、PaktLZ、XZ、FEC、签名、KDF 多槽等）以 `Pakt-格式项目规划与技术规格-v0.7.md` 为设计参考，尚未冻结 |
-| 勘误吸收 | 已吸收 `Pakt-M0-勘误-v0.4.1.md`（清单 84 B）、`v0.4.2`、`v0.4.3`（name_policy）、`v0.4.4`（本地预算预检 / `0x16` 登记口径） |
+| 权威来源 | 本文件 = M0 冻结字节口径；后续里程碑的字节口径与勘误见 M1–M3 勘误，未覆盖的新特性尚未纳入本文件冻结范围 |
+| 勘误吸收 | 已吸收 M0 勘误 v0.4.1（清单 84 B）、v0.4.2、v0.4.3（name_policy）、v0.4.4（本地预算预检 / `0x16` 登记口径）；M0 勘误原文可在 Git 历史中查阅 |
 | 变更规则 | 任何已冻结字节/偏移/公式变更必须新增勘误并提升 `vector_set`；黄金向量 MANIFEST 以 SHA-256 固化 |
 
 ---
@@ -237,7 +237,7 @@ u8 kind(1 文件 / 2 目录) ‖ varint path_len ‖ path[path_len]（UTF-8，�
 | 0x15 | `E_LOCAL_BUDGET` | 本地资源预算不足（非归档格式错误） |
 | 0x16 | `E_SIGNATURE` | 签名块验签失败（M0 仅登记，不产生签名） |
 
-CLI 退出码：成功 0；`E_ARG` = 2；其余错误直接以码值为退出码（1–22）。库层返回 `Error { code, context: &'static str }`。覆盖映射见 `docs/错误码负向覆盖表-v2.md`。
+CLI 退出码：成功 0；`E_ARG` = 2；其余错误直接以码值为退出码（1–22）。库层返回 `Error { code, context: &'static str }`。运行时覆盖以测试套件中的负向断言为准。
 
 ## 3. 黄金向量附录（vector_set = v0）
 

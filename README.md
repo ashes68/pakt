@@ -89,16 +89,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | [`pakt-filters`](https://crates.io/crates/pakt-filters) | 强制预压缩过滤器 |
 | [`pakt-engine`](https://crates.io/crates/pakt-engine) | 归档读/写/提取/签名/修复/换钥引擎 |
 
-完整 API 契约、安全四态、错误码与扩展维护规则见 **[pakt-engine 开发指南](docs/pakt-engine-开发指南-v1.md)**；只依赖 `pakt-engine` 的独立消费端示例见 [`crates/pakt-engine-smoke`](crates/pakt-engine-smoke)。发布记录、校验与边界见 [`pakt-engine-对外发布准备与证据记录-v1.md`](docs/pakt-engine-对外发布准备与证据记录-v1.md)。
+完整 API 契约、安全四态、错误码与扩展维护规则见 **[pakt-engine 开发指南](docs/pakt-engine-开发指南-v1.md)**；只依赖 `pakt-engine` 的独立消费端示例见 [`crates/pakt-engine-smoke`](crates/pakt-engine-smoke)。发布与版本记录见 [变更日志](CHANGELOG.md)。
 
 ## 文档
 
 - [PAKT-1 格式规范](docs/spec-pakt-1.md) · [M1](docs/Pakt-M1-勘误-v0.1.md) / [M2](docs/Pakt-M2-勘误-v0.2.md) / [M3](docs/Pakt-M3-勘误-v0.3.md) 勘误
-- [预览版功能与风险报告](docs/预览版功能与风险报告-v1.md) · [路线图与发布条件](docs/路线图与预览版退出条件-v1.md) · [工程质量标准](docs/工程质量标准-v1.md)
-- [pakt-engine 开发指南](docs/pakt-engine-开发指南-v1.md) · [pakt-engine API 化参考方案](docs/pakt-engine-API化改造参考方案-v1.md) · [对外发布准备与证据记录](docs/pakt-engine-对外发布准备与证据记录-v1.md)
-- [S2 实施与证据记录](docs/pakt-engine-S2实施与证据记录-v1.md) · [S3 实施与证据记录](docs/pakt-engine-S3实施与证据记录-v1.md) · [API 补遗实施与证据记录](docs/pakt-engine-API补遗实施与证据记录-v1.md) · [S4 与 push 实施与证据记录](docs/pakt-engine-S4与公开push写入器实施与证据记录-v1.md)
-- [变更日志](CHANGELOG.md) · [开发进度与历史记录](docs/开发进度.md)
-- [安全政策与私密漏洞报告](SECURITY.md)
+- [预览版功能与风险报告](docs/预览版功能与风险报告-v1.md) · [路线图与发布条件](docs/路线图与预览版退出条件-v1.md)
+- [pakt-engine 开发指南](docs/pakt-engine-开发指南-v1.md)
+- [变更日志](CHANGELOG.md) · [安全政策与私密漏洞报告](SECURITY.md)
+
+公开仓库仅保留对外文档；实施与证据记录、工程质量标准、规划/进度、backlog、基准原始数据与里程碑签核等内部过程文档已从当前版本移除，需要追溯时可在 Git 历史中查阅。
 
 ## 许可
 

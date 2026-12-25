@@ -2,6 +2,12 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 公开文档精简（2026-12-25）
+
+- 公开仓库 `docs/` 仅保留对外核心文档：PAKT-1 格式规范、M1–M3 勘误、`pakt-engine` 开发指南、预览版功能与风险报告、路线图；内部过程文档（131 个文件，含实施与证据记录、工程质量标准、规划/进度/backlog、基准原始数据、fuzz/回归证据、里程碑冻结与签核记录等）已从当前公开版本移除，完整保留在 Git 历史提交中。
+- 同步清理 README、开发指南、预览报告、路线图、格式勘误与本文件中指向已移除文档的链接；历史条目中的相关链接改为纯文本或保留原文描述。
+- 代码、协议字节、向量、依赖、版本号、`v0.0.0-preview.2` tag/Release 与 crates.io 四个库 crate 均不变。
+
 ## 仓库开源（2026-12-25）
 
 - **可见性**：`ashes68/pakt` 由私有仓库转为公开（开源）；`v0.0.0-preview.2` tag/Release、crates.io 四个库 crate 与当前代码不变。
@@ -14,7 +20,7 @@
 - **版本与发布**：workspace 与六个内部包版本升至 `0.0.0-preview.2`（`Cargo.lock` 仅内部包版本同步，第三方锁定不变）；GitHub 创建 `v0.0.0-preview.2` 源码预览 tag/Release；四个库 crate `pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine` 按顺序发布 `0.0.0-preview.2` 到 crates.io（同日早些时候已先行发布过 `0.0.0-preview.1`）。
 - **本版包含**：自 `v0.0.0-preview.1` 以来的 pakt-engine API 化（S1 读侧、S2 写侧/提取、S3 签名/修复/换钥、API 补遗、S4 进度/取消与 push 写入器、CLI 进度条与取消）、PaktLZ FAST v2 / 三路复测、PaktLZ-HC 实验性边界、发布元数据与 crates.io 方案 A；各小节保留当天详细记录。
 - **主页与安全文档**：README 主页文案按 `v0.0.0-preview.2` 与 crates.io 四库重写；SECURITY 报告范围更新为当前预览线 `v0.0.0-preview.2`。
-- **验证**：Windows 395 项测试（`-- --list`），fmt/clippy/rustdoc/release/actionlint/发布预检通过；独立空目录消费者输出 `consumer-ok`、docs.rs 四 crate 构建成功；发布提交 `51b5410` 已推送，远端 CI run `51790736505` 六作业全绿。四个 `0.0.0-preview.2` 的 checksum、发布时间与验收细节见[对外发布准备与证据记录](docs/pakt-engine-对外发布准备与证据记录-v1.md) §6。
+- **验证**：Windows 395 项测试（`-- --list`），fmt/clippy/rustdoc/release/actionlint/发布预检通过；独立空目录消费者输出 `consumer-ok`、docs.rs 四 crate 构建成功；发布提交 `51b5410` 已推送，远端 CI run `51790736505` 六作业全绿。四个 `0.0.0-preview.2` 的 checksum、发布时间与验收细节见对外发布准备与证据记录 §6。
 
 ### crates.io 首次发布（0.0.0-preview.1）与对外发布准备（2026-12-25）
 
@@ -22,21 +28,21 @@
 - **实际发布与验收**：四个 crate 均通过 `cargo publish --locked --registry crates-io -p <crate>` 完成打包 verify 并 `Published`（`pakt-spec` 23 文件 / 51.9 KiB 压缩、`pakt-crypto` 19 / 37.0 KiB、`pakt-filters` 9 / 12.6 KiB、`pakt-engine` 45 / 199.3 KiB）；crates.io API 可见四个版本；独立空目录消费者只依赖 `pakt-engine = "=0.0.0-preview.1"` 构建运行输出 `consumer-ok`；docs.rs 四个 crate 构建页均显示成功。
 - 新增 `tools/check_publish_metadata.py` 与 CI "Publish metadata preflight (library crates)" 步骤：离线校验发布元数据、依赖精确版本、许可证副本，以及 `cargo package --list` 文件清单含 README/LICENSE 且不含 `vectors/`/`target/`。
 - **PaktLZ-HC API 文档边界**：`Codec::PaktLzHc` 明确为实验性变体（CLI 隐藏、非默认、不推荐新归档、排除公开稳定性承诺）；`Codec::parse_cli("paktlz-hc")` 改为返回 `None`，与 CLI 隐藏口径一致；`from_codec_id(0x02)` 解码与库内显式打包能力保留，默认/竞速路径与归档字节不变。
-- 文档同步：开发指南 v1.8 修复 §6.4 过期进度/取消表述与 §6.6 `Codec` 变体表、新增 §9 #14 与 §8 发布清单，v1.9 记录实际 crates.io 发布；参考方案、README、backlog、开发进度同步；新增 [pakt-engine 对外发布准备与证据记录](docs/pakt-engine-对外发布准备与证据记录-v1.md)。Windows 395 / WSL 401 tests、fmt、clippy、rustdoc、actionlint 与发布预检通过；`50f2199`、`54b02dd` 已推送，CI run `51786499301` 六作业全绿。
+- 文档同步：开发指南 v1.8 修复 §6.4 过期进度/取消表述与 §6.6 `Codec` 变体表、新增 §9 #14 与 §8 发布清单，v1.9 记录实际 crates.io 发布；参考方案、README、backlog、开发进度同步；新增 pakt-engine 对外发布准备与证据记录。Windows 395 / WSL 401 tests、fmt、clippy、rustdoc、actionlint 与发布预检通过；`50f2199`、`54b02dd` 已推送，CI run `51786499301` 六作业全绿。
 - 修复远端 CI `actionlint` 的 ShellCheck SC2059：`Engine consumer smoke` 生成篡改字节改用常量格式 `printf '%b' "\0$octal"`（字节翻转语义不变）。
 
 ### PaktLZ / XZ 性能优化与三路 v2 基线复测（2026-12-24）
 
 - PaktLZ FAST 复用 lazy 匹配、批量写入附加位并收紧 rANS 热循环；共享 PZL1 解码采用单符号直填、打包字面量查找表和紧凑序列表，保留所有终态、长度及预算校验。固定向量、编码 oracle 摘要、格式、依赖和公开接口不变。
 - XZ 在 8 MiB 字典的首轮输出超过旧整砖预算门限后提前停止，按原规则回退 4 MiB 字典；最终 XZ 字节不变。Zstd 和 XZ 解码保留原实现。
-- 以 `48e259e` 为基线：PaktLZ 4 MiB 帧的真实/日志/代码编码配对快 8.2%–12.7%，随机/混合慢 3.4%/3.7%，五份语料解码配对快 2.2%–12.0%；XZ 大帧回退编码耗时少 13.3%–49.6%。三路帧体字节不变，双向兼容通过。新增同条件帧及 CLI 配对实验、原始样本和语料生成工具。数据、复跑命令及平台边界见 [PaktLZ v2 基线三种 codec 复测](docs/PaktLZ-v2基线三种Codec性能与兼容性复测-v1.md)。
+- 以 `48e259e` 为基线：PaktLZ 4 MiB 帧的真实/日志/代码编码配对快 8.2%–12.7%，随机/混合慢 3.4%/3.7%，五份语料解码配对快 2.2%–12.0%；XZ 大帧回退编码耗时少 13.3%–49.6%。三路帧体字节不变，双向兼容通过。新增同条件帧及 CLI 配对实验、原始样本和语料生成工具。数据、复跑命令及平台边界见 PaktLZ v2 基线三种 codec 复测。
 
 ### PaktLZ FAST v2 编码器结构优化（2026-12-24，本地提交 `48e259e`）
 
 - `pakt-engine::paktlz` FAST 编码器（`0x01`）做结构性解析与编码改造：哈希链 64 层但前 16 层发现 ≥16B 匹配即早停；哈希候选须比 rep 匹配长 1B 才替换（rep 优先）；最小匹配 5B；匹配起始处额外索引后续 24B（有界前缀索引，替代全量内部插入）；短匹配（<48B）1 步 lazy 增益 2B；长字面量跳过步长上限 256；rANS 频率除法改编译期倒数表（`ceil(2^48/d)`，`u128` 乘移，精确）；移除 C1 无用缓存预取与全部运行时实验开关。
 - **位流格式与解码器未变**（PZL1/E-M2-11 冻结），旧解码器可解，`vectors/v0–v9` 与 `docs/spec-pakt-1.md` 未改，无新依赖、无 unsafe；`Cargo.toml`/`Cargo.lock` 未动。FAST 编码器输出字节允许变化，oracle 摘要更新为 `3fdf1938fa22ba8f03578c34d22d2b1dc3468b9bee540de4106939d10900abd6`（约 90 用例全部 round-trip 通过）。
 - 实测（Windows，release `pakt bench codec` 3 次中位；D1C1 基线）：random 2083.8→158.0 ms（13.2×，dec 538 MB/s，体积 −0.21%）；logs 1297.2→459.0 ms（2.8×，dec 888 MB/s，−0.64%）；code 853.1→216.4 ms（3.9×，dec 1463 MB/s，−2.44%）；mixed 995.7→89.2 ms（11.2×，dec 990 MB/s，−0.21%）；真实语料 `m2-codec-v1`（13.65 MB，55 文件）1161.5→525.2 ms（2.2×，dec 571→546 MB/s，−4.4% 待复核，体积 5,662,132→5,659,913，−0.04%）。
-- 验证与边界：`cargo fmt --all -- --check`、`pakt-engine` `paktlz` 22 单测、`paktlz_fast_oracle` 通过；本轮为收尾快速对比，**未做**正式 5 次同批 ABBA、全量 workspace 测试、WSL 复核、Rust/Python v0–v9 全量向量、smoke 与远端 CI；v2 随后落于本地 `48e259e`。详见 [`docs/PaktLZ-FAST-v2优化实施与证据记录-v1.md`](docs/PaktLZ-FAST-v2优化实施与证据记录-v1.md)。
+- 验证与边界：`cargo fmt --all -- --check`、`pakt-engine` `paktlz` 22 单测、`paktlz_fast_oracle` 通过；本轮为收尾快速对比，**未做**正式 5 次同批 ABBA、全量 workspace 测试、WSL 复核、Rust/Python v0–v9 全量向量、smoke 与远端 CI；v2 随后落于本地 `48e259e`。详见 `docs/PaktLZ-FAST-v2优化实施与证据记录-v1.md`。
 
 ### CLI 进度条与 Ctrl+C 取消接入（2026-12-24，本地完成；未推送）
 
@@ -47,7 +53,7 @@
 - 测试与门禁：新增 `progress.rs` 5 单测、`error.rs` 1 单测、`signal_handler.rs` 2 单测与 `crates/pakt-cli/tests/progress_cancel.rs` 5 项集成测试（含 Unix `kill -INT` 与 Windows `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)` 真实子进程取消与临时文件清理断言）。Windows **378 passed, 0 failed**、WSL **384 passed, 0 failed**；双端 fmt/clippy/release、Rust 与独立 Python v0–v9、release smoke、Windows `actionlint`（WSL 未装）、`cargo tree`、源约束扫描、`git diff --check` 通过；WSL `pty` 实测 TTY 默认 `
 ` 进度条渲染。
 - 性能：CLI 非 TTY 默认路径交错 10 次中位 A/B（基线 `0ac41e9`，独立 target 目录并校验二进制身份）Windows pack/verify/extract 为 +0.38% / −0.71% / −1.43%，WSL 为 −0.55% / −0.64% / −2.01%，均无回退越线；`pakt-engine` 源码零改动。
-- 文档与边界：开发指南升至 v1.5，新增 [`docs/CLI进度条与取消接入实施与证据记录-v1.md`](docs/CLI进度条与取消接入实施与证据记录-v1.md) 并同步 README/参考方案/进度/backlog/计划。代码提交 `1654c60`。**未推送、无远端 CI**；第二次信号真实双信号进程测试与 Windows `CTRL_C_EVENT` 独立端到端测试未做（Windows 用同一 handler 的 `CTRL_BREAK_EVENT` 验证）；未重跑 deny/audit 与百万轮 fuzz；D-1 待拍板。
+- 文档与边界：开发指南升至 v1.5，新增 `docs/CLI进度条与取消接入实施与证据记录-v1.md` 并同步 README/参考方案/进度/backlog/计划。代码提交 `1654c60`。**未推送、无远端 CI**；第二次信号真实双信号进程测试与 Windows `CTRL_C_EVENT` 独立端到端测试未做（Windows 用同一 handler 的 `CTRL_BREAK_EVENT` 验证）；未重跑 deny/audit 与百万轮 fuzz；D-1 待拍板。
 
 ### pakt-engine S4 进度/取消与公开 push 流写入器（2026-12-24，本地完成；未推送）
 
@@ -56,7 +62,7 @@
 - 兼容与消费端：不新增/修改 22 个冻结 `ErrorCode`、不改规范/向量/`Cargo.toml`/`Cargo.lock`；更新 CLI/error、smoke、conformance `vectors_v9`、fuzz `fuzz_rekey_history` 的穷尽匹配。`pakt-engine-smoke` 新增 `--s4-ops INPUT_DIR WORK_DIR (--plaintext | --password PW)`（push 写入→受控 verify 进度→预取消返回 `Cancelled`），CI "Engine consumer smoke" 增加运行与 3 条 grep 断言。
 - 测试与门禁：新增 `control.rs` 2 项单测与 `crates/pakt-engine/tests/s4_public_api.rs` 6 项仅根导出集成测试（push 多 entry/目录/短读/dict_auto 拒绝；verify 进度与预取消；stream/get extract 取消的部分输出与临时文件清理；pack 取消无目标；sign/rekey 取消不留目标；FEC 归档 repair 取消原档不变）。Windows **365 passed, 0 failed**、WSL Ubuntu-26.04 **371 passed, 0 failed**；双端 fmt/clippy `-D warnings`/release、Rust 与独立 Python v0–v9、`--s4-ops`/`--s3-ops` release smoke、Windows `actionlint`、`cargo tree`、源约束扫描、`git diff --check` 通过；WSL 未装 `actionlint`、未另跑 `cargo tree`。
 - 同批 A/B（工具新增 `s4` phase，基线 `fbac484`，原始 JSON `docs/bench-results/pakt-engine/s4-ab-{windows,wsl}-20261224.json`）：Windows 中位 `--version` −0.66%、verify t1 −1.78%、verify t2 +1.23%、extract −6.78%、pack −0.32%；WSL 最大 +0.18%（`--version`），其余 −0.08%～−0.50%；两端无场景越线，归档均 5,674,287 B、跨版本 cross-verify rc=0、提取 SHA-256 一致。
-- 文档与边界：开发指南升至 v1.4，新增 [`docs/pakt-engine-S4与公开push写入器实施与证据记录-v1.md`](docs/pakt-engine-S4与公开push写入器实施与证据记录-v1.md)，同步参考方案、README、进度、backlog 与实施计划 §6。CLI 尚未接进度条/取消；未推送、无远端 CI；未重跑 deny/audit 与百万轮 fuzz；D-1 发布形态仍待拍板。代码提交 `4261447`。
+- 文档与边界：开发指南升至 v1.4，新增 `docs/pakt-engine-S4与公开push写入器实施与证据记录-v1.md`，同步参考方案、README、进度、backlog 与实施计划 §6。CLI 尚未接进度条/取消；未推送、无远端 CI；未重跑 deny/audit 与百万轮 fuzz；D-1 发布形态仍待拍板。代码提交 `4261447`。
 
 ### pakt-engine API 化补遗：密钥与密钥文件（2026-12-24，本地完成；未推送）
 
@@ -64,7 +70,7 @@
 - 语义：生成前检查全部输出路径（已存在/symlink/同路径 `E_ARG`，不覆盖）；私钥 `PAKTKEY1` 2448 B / `PAKSIGN1` 80 B 以独占 create-new + POSIX `0600` + `sync_all` 写出，可选侧文件 `0644`（公钥+换行 / 64 hex 指纹+换行），侧文件失败删除本次私钥；读取拒绝 symlink/非普通文件。摘要只含公钥/指纹，私钥缓冲 `Zeroizing`；不宣称 Windows ACL/KMS/跨文件事务。CLI `keygen`/`sign-keygen` 与 `cmd/mod.rs`/`pack`/`sign`/`rekey` 的密钥文件读取改调 engine，参数/stdout/stderr/退出码保持不变。
 - 测试与 CI：新增 `crates/pakt-engine/tests/keys_public_api.rs`（Windows 4 项，Unix 另 1 项 symlink 用例）、`keys.rs` Unix 独占写单测 1 项（自 CLI 迁入）；`pakt-engine-smoke` 新增 `--key-ops INPUT_DIR WORK_DIR`（生成/加载密钥→收件人加密打包→身份解锁 verify→加载密钥签名→指纹验证），CI 增加运行与 5 条 grep 断言。`Cargo.toml`/`Cargo.lock` 无变化。
 - 门禁：Windows **357 passed, 0 failed**、WSL Ubuntu-26.04 **363 passed, 0 failed**；双端 fmt/clippy `-D warnings`/release、Rust 与独立 Python v0–v9、`--key-ops` 与 `--s3-ops` release smoke、`cargo tree`（engine/smoke/fuzz 无 `pakt-cli`）、源约束扫描、`git diff --check` 通过；Windows `actionlint` 通过（WSL 未装）。未改归档热路径，不跑 A/B、不声明性能结论；不重跑 deny/audit/百万轮 fuzz。
-- 文档与边界：开发指南升至 v1.3，新增 [`docs/pakt-engine-API补遗实施与证据记录-v1.md`](docs/pakt-engine-API补遗实施与证据记录-v1.md)，同步参考方案、README、进度、backlog 与实施计划 §6。`bench`、`--trust`、口令文件/`PAKT_PASSWORD`、`--confirm` 安全闸有意留在 CLI；公开 push 式流写入器与 S4（进度/取消）仍未实现；未推送、无远端 CI；D-1 仍待拍板。代码提交 `151b90a`。
+- 文档与边界：开发指南升至 v1.3，新增 `docs/pakt-engine-API补遗实施与证据记录-v1.md`，同步参考方案、README、进度、backlog 与实施计划 §6。`bench`、`--trust`、口令文件/`PAKT_PASSWORD`、`--confirm` 安全闸有意留在 CLI；公开 push 式流写入器与 S4（进度/取消）仍未实现；未推送、无远端 CI；D-1 仍待拍板。代码提交 `151b90a`。
 
 ### pakt-engine S3 签名/修复/换钥与收回过渡缝（2026-12-24，本地完成；未推送）
 
@@ -75,7 +81,7 @@
 - conformance/fuzz：`vectors_v8`、`vectors_v9`、`fuzz_rekey_history` 直接调用 engine API（`vectors_v9` 仅保留 `pakt_cli::cli::run` 做 missing-confirmation CLI 断言）；`pakt-fuzz` 移除 `pakt-cli` 依赖（`Cargo.lock` 仅此 1 行变化，无第三方依赖版本变化）。
 - 测试与 CI：新增 `crates/pakt-engine/tests/s3_public_api.rs`（3 项只用根导出：签名/re-sign/错误、keyed+no-key 修复类型化结果、rekey/Shred/无覆盖与硬链接别名拒绝）与 `error.rs` 1 项 `From<PaktError>` 映射单测；`pakt-engine-smoke` 新增 `--s3-ops`（pack→sign→rekey→verify），CI "Engine consumer smoke" 增加运行与 `sign: ok `/`rekey: ok generation=2 `/`s3-verify: ok ` 断言。
 - 门禁与性能：Windows **353 passed, 0 failed**（WSL **358 passed, 0 failed**），fmt/clippy `-D warnings`/release、Rust 与独立 Python v0–v9、双端 `--s3-ops` release smoke、Windows `actionlint`、`cargo tree`（engine/smoke/fuzz 均无 `pakt-cli`）、源约束扫描、`git diff --check` 均通过。同批 release A/B（`tools/bench_engine_s1_ab.py --phase s3`，基线 `03dbbe6`，原始 JSON `docs/bench-results/pakt-engine/s3-ab-{windows,wsl}-20261224.json`）：Windows 中位差 `--version` −0.21%、verify t1 +0.59%、verify t2 −7.16%、extract +3.77%、pack +0.44%；WSL `--version` +0.76%、verify t1 −1.35%、verify t2 +1.15%、extract −2.48%、pack +0.36%；无场景达到越线阈值（耗时 +5%/吞吐 −5%/体积 +3%），归档均 5,674,287 B、提取 SHA-256 `e44395c1…67bb92`、双向 cross-verify rc=0。
-- 文档与边界：更新 [`pakt-engine 开发指南`](docs/pakt-engine-开发指南-v1.md) 至 v1.2（S3 API/语义/错误/过渡缝收回/债务/门禁）、[`参考方案`](docs/pakt-engine-API化改造参考方案-v1.md) 状态，新增 [`docs/pakt-engine-S3实施与证据记录-v1.md`](docs/pakt-engine-S3实施与证据记录-v1.md)，同步 README、进度、backlog、实施计划 §6；公开 push 式流写入器与 S4 进度/取消未实现；未推送、无远端 CI；D-1 仍待拍板。CLI 边缘顺序差异（rekey shred 警告时机、输出已存在检查晚于凭据读取）见 S3 记录 §7。
+- 文档与边界：更新 [`pakt-engine 开发指南`](docs/pakt-engine-开发指南-v1.md) 至 v1.2（S3 API/语义/错误/过渡缝收回/债务/门禁）、`参考方案` 状态，新增 `docs/pakt-engine-S3实施与证据记录-v1.md`，同步 README、进度、backlog、实施计划 §6；公开 push 式流写入器与 S4 进度/取消未实现；未推送、无远端 CI；D-1 仍待拍板。CLI 边缘顺序差异（rekey shred 警告时机、输出已存在检查晚于凭据读取）见 S3 记录 §7。
 
 ### pakt-engine S2 写侧/目录提取与 host（2026-12-24，本地完成；未推送）
 
@@ -86,14 +92,14 @@
 - 根导出新增 S2 公共面：`EngineError`、`Codec`（`M1Codec` 别名）、`FecParams`/`FEC_DEFAULT_K`/`FEC_DEFAULT_R`、`pack_paths`/`PackOptions`/`PackSummary`、`SigningKeyPair`/`FilterSpec`/`NAME_POLICY_LOOSE`/`NAME_POLICY_PORTABLE`、`extract_archive`/`ExtractOptions`/`ExtractReport`/`ExtractedEntry`/`ExtractedKind`/`ExtractWarning`/`ExtractWarningKind`/`ExtractFailure`；`pakt-engine` 仍不依赖 `pakt-cli`。
 - 测试与 CI：新增 `crates/pakt-engine/tests/s2_public_api.rs`（6 项只用根导出）与 host/error/extract/pack 单测（共 12 项）；CLI 新增告警兼容单测 1 项；`pakt-engine-smoke` 新增 `--roundtrip`（打包→整档校验→提取→字节比对），CI "Engine consumer smoke" 增加 roundtrip 运行与 4 条断言。
 - 门禁与性能：Windows **349 passed, 0 failed**（WSL **354 passed, 0 failed**），fmt/clippy `-D warnings`/release、Rust 与独立 Python v0–v9、release smoke 正向/单成员/中点篡改 → `E_BRICK_AUTH`、`actionlint`、`cargo tree` 无 `pakt-cli`、`git diff --check` 均通过。同批 release A/B（`tools/bench_engine_s1_ab.py --phase s2`，Windows + WSL，原始 JSON `docs/bench-results/pakt-engine/s2-ab-{windows,wsl}-20261224.json`）：`--version`、verify t1/t2、10 GiB STORE 单成员提取 t2、默认 PaktLZ FAST pack 中位差两端均在 ±1.4% 内，无稳定越线、无需 `#[inline]`/回退；归档字节 5,674,287 B 与提取产物 SHA-256 `e44395c1…67bb92` 双版本一致、双向 cross-verify rc=0。
-- 文档与边界：更新 [`pakt-engine 开发指南`](docs/pakt-engine-开发指南-v1.md) 至 S2 状态，新增 [`docs/pakt-engine-S2实施与证据记录-v1.md`](docs/pakt-engine-S2实施与证据记录-v1.md)，同步 README、进度、backlog、实施计划 §6 与参考方案状态；不改规范/向量/22 错误码/第三方依赖（`Cargo.lock` 无变化）；CLI 参数/默认 codec/stdout/退出码/归档字节保持不变；签名/repair/rekey（S3）与进度/取消（S4）未开工；未本地推送，无远端 CI run，D-1 仍待拍板。
+- 文档与边界：更新 [`pakt-engine 开发指南`](docs/pakt-engine-开发指南-v1.md) 至 S2 状态，新增 `docs/pakt-engine-S2实施与证据记录-v1.md`，同步 README、进度、backlog、实施计划 §6 与参考方案状态；不改规范/向量/22 错误码/第三方依赖（`Cargo.lock` 无变化）；CLI 参数/默认 codec/stdout/退出码/归档字节保持不变；签名/repair/rekey（S3）与进度/取消（S4）未开工；未本地推送，无远端 CI run，D-1 仍待拍板。
 
 ### pakt-engine S1 读侧库化（2026-12-24，本地完成；已本地提交，未推送）
 
 - 新增 workspace crate **`pakt-engine`**：原 `pakt-cli` 的 10 个内核文件（`archive`/`codec`/`fec_writer`/`hexutil`/`layout`/`paktlz`/`pipeline`/`signature`/`source`/`stream`，约 1.41 万行）与 `testutil`、`xz_dict_probe` 示例经 `git mv` 迁入；`#![forbid(unsafe_code)]`，依赖沿用精确 pin。crate 根 re-export **v0 读侧承诺面**：`Secret`、`InspectInfo`、`ReadOptions`/`DEFAULT_READ_THREADS`/`DESKTOP_READ_WINDOW_BUDGET_KIB`、`PaktError`/`ErrorCode`/`StreamError`、`BrickSource`/`MemorySource`/`FileSource`、`inspect_archive_source`、`verify_archive_source_with_options`/`verify_archive_source_full`、`ArchiveReader`/`ManifestFileMeta`、`VerifiedSummary`/`VerifiedSummaryEntry`。
 - `pakt-cli` 薄壳化：只保留 `cli/cmd/error/fsutil/paths/rekey/repair`，`lib.rs` 以 `pub use pakt_engine::{...}` 保留 `pakt_cli::archive` 等旧路径；`open_archive_source` 移到 `paths.rs`、`From<StreamError> for CliError` 回到 `error.rs`；`pakt-conformance` 与 `pakt-fuzz` 改为依赖 `pakt-engine`（仅 `cli::run`/`repair`/`rekey` 保留 `pakt-cli`）。7 组 `#[doc(hidden)] pub` 过渡缝供 `rekey`/`repair`/`sign` 使用，S3 收回。
 - 新增独立消费端 **`crates/pakt-engine-smoke`**（`publish = false`，`Cargo.toml` 只依赖 `pakt-engine`）与公共面集成测试 `crates/pakt-engine/tests/v0_public_api.rs`（3 项）；CI 新增 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** 步骤：正向 inspect/verify/open/list/extract + 字节比对、中点字节篡改 → `E_BRICK_AUTH`、`cargo tree` 两 crate 均不含 `pakt-cli`。
-- 新增面向外部开发者与维护者的 **[`docs/pakt-engine-开发指南-v1.md`](docs/pakt-engine-开发指南-v1.md)**（v0 API 参考、安全四态、错误模型与 22 码、`ReadOptions`/预算、CLI 对应、D-1 发布形态、已知债务、增量扩展 checklist 与迁移纪律、测试门禁）与 [`docs/pakt-engine-S1实施与证据记录-v1.md`](docs/pakt-engine-S1实施与证据记录-v1.md)；README、backlog、实施计划 §6 与参考方案状态同步。
+- 新增面向外部开发者与维护者的 **[`docs/pakt-engine-开发指南-v1.md`](docs/pakt-engine-开发指南-v1.md)**（v0 API 参考、安全四态、错误模型与 22 码、`ReadOptions`/预算、CLI 对应、D-1 发布形态、已知债务、增量扩展 checklist 与迁移纪律、测试门禁）与 `docs/pakt-engine-S1实施与证据记录-v1.md`；README、backlog、实施计划 §6 与参考方案状态同步。
 - 兼容与边界：不改 `docs/spec-pakt-1.md`、`vectors/v0..v9`、22 个错误码、CLI 参数/默认 codec/输出/退出码与第三方依赖版本（`Cargo.lock` 仅内部包条目/依赖关系变化）；`FileSource` I/O 伪装 `E_TRUNCATED` 等已知债务保留到 S2/S3；写侧/提取/签名/repair/rekey 未进 v0 承诺；不做 C ABI/FFI、进度/取消、CLI `--json`；D-1（crates.io / git tag / path）待拍板，当前为本地 path 原型。
 - 门禁与性能：Windows **332 tests**（基线 329 + 3）、WSL Ubuntu-26.04 **337 tests**（基线 334 + 3）全部通过，fmt/clippy/release、Rust 与独立 Python v0–v9、`verify_content_hash.py` 全过；Windows `actionlint` 通过（WSL 未装）。同批 release A/B（Windows + WSL，`tools/bench_engine_s1_ab.py`，5 轮交替，原始 JSON 在 `docs/bench-results/pakt-engine/`）：`--version`、`verify` t1/t2、10 GiB STORE 单成员提取 t2、`pack` 中位差两端均在 ±1.4% 内，无稳定越线、无需 `#[inline]`/回退。已本地提交（代码 `c8882ee` + 文档提交）、未推送，无远端 CI run。
 
@@ -111,7 +117,7 @@
 ### M3-S4b 候选 CI 与签核（2026-12-24）
 
 - Windows 本机短时 CLI 已知启动差异 `A5-WIN-STARTUP` 接受延期：当前本地 release 的 `--version` 配对中位相对 M2 约 +2.55 ms，未定位组件。保留原始证据，不记作修复或 A5 通过；不据此变更提取、同步或 codec。
-- `e644967` 的 [CI #51499116064](https://github.com/ashes68/pakt/actions/runs/51499116064) 四作业通过；[M3 首批签核](docs/M3签核记录-v1.md)按冻结范围收口，A6 闭合、A5 延期。本次不是预览版或 1.0 签核，不验证 Rust 最低支持版本。
+- `e644967` 的 [CI #51499116064](https://github.com/ashes68/pakt/actions/runs/51499116064) 四作业通过；M3 首批签核按冻结范围收口，A6 闭合、A5 延期。本次不是预览版或 1.0 签核，不验证 Rust 最低支持版本。
 
 ### CLI 默认切换：PaktLZ FAST（2026-12-23，本地工作区）
 
