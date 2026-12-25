@@ -123,7 +123,8 @@ jobs:
           mid=$((size / 2))
           old=$(od -An -tu1 -j "$mid" -N1 ci-smoke/engine-smoke.pakt | tr -d ' ')
           new=$((255 - old))
-          printf "\\$(printf '%03o' "$new")" | dd of=ci-smoke/engine-tampered.pakt bs=1 seek="$mid" count=1 conv=notrunc status=none
+          octal=$(printf '%03o' "$new")
+          printf '%b' "\\0$octal" | dd of=ci-smoke/engine-tampered.pakt bs=1 seek="$mid" count=1 conv=notrunc status=none
           if "$SMOKE" ci-smoke/engine-tampered.pakt --plaintext 2> ci-smoke/engine-tamper.err; then
             echo "tampered archive unexpectedly verified"
             exit 1

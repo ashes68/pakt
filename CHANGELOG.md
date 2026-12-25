@@ -8,6 +8,7 @@
 - 新增 `tools/check_publish_metadata.py` 与 CI "Publish metadata preflight (library crates)" 步骤：离线校验发布元数据、依赖精确版本、许可证副本，以及 `cargo package --list` 文件清单含 README/LICENSE 且不含 `vectors/`/`target/`。
 - **PaktLZ-HC API 文档边界**：`Codec::PaktLzHc` 明确为实验性变体（CLI 隐藏、非默认、不推荐新归档、排除公开稳定性承诺）；`Codec::parse_cli("paktlz-hc")` 改为返回 `None`，与 CLI 隐藏口径一致；`from_codec_id(0x02)` 解码与库内显式打包能力保留，默认/竞速路径与归档字节不变。
 - 文档同步：开发指南 v1.8 修复 §6.4 过期进度/取消表述与 §6.6 `Codec` 变体表、新增 §9 #14 与 §8 发布清单；参考方案、README、backlog、开发进度同步；新增 [pakt-engine 对外发布准备与证据记录](docs/pakt-engine-对外发布准备与证据记录-v1.md)。Windows 395 / WSL 401 tests、fmt、clippy、rustdoc、actionlint 与发布预检通过；实际 `cargo publish` 待确认与 token。
+- 修复远端 CI `actionlint` 的 ShellCheck SC2059：`Engine consumer smoke` 生成篡改字节改用常量格式 `printf '%b' "\0$octal"`（字节翻转语义不变）。
 
 ## 未发布 — PaktLZ / XZ 性能优化与三路 v2 基线复测（2026-12-24）
 

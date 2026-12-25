@@ -79,7 +79,7 @@
 | `tools/check_publish_metadata.py --allow-dirty`（Windows 与 WSL） | 通过；打包文件清单：`pakt-spec` 23、`pakt-crypto` 19、`pakt-filters` 9、`pakt-engine` 45 个文件；均含 README/LICENSE/NOTICE，无 `vectors/`/`target/` |
 | `cargo package -p pakt-spec --offline --locked --allow-dirty --registry crates-io`（完整 verify） | 通过：`Packaged 23 files, 238.0KiB (51.9KiB compressed)`，并在 `target/package/pakt-spec-0.0.0-preview.1` 中编译验证通过 |
 | `cargo package -p pakt-crypto --no-verify ...`（发布前） | 预期失败：crates.io 索引中尚无 `pakt-spec 0.0.0-preview.1`（依赖未发布前无法完整打包后序 crate） |
-| `actionlint .github/workflows/ci.yml`（Windows） | 通过 |
+| `actionlint .github/workflows/ci.yml`（Windows） | 本地通过，但本机无 `shellcheck`，未覆盖 ShellCheck 规则。**远端 CI run `51782208010`（提交 `c7d7a2c`）仅 `actionlint` 作业失败**：`Engine consumer smoke` 的 `printf "\\$(printf '%03o' "$new")"` 触发 SC2059；已改为 `octal=$(printf '%03o' "$new"); printf '%b' "\\0$octal"`（字节翻转语义不变），待推送后新 CI 验证 |
 | `git diff --check` | 通过（提交前）；提交后工作区干净 |
 
 ## 4. 尚未完成 / 边界（不得表述为已完成）
