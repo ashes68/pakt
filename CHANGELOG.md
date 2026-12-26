@@ -2,6 +2,13 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## P3 短时阶段剖析与提取自适应集成测试（2026-12-26，本地实验分支 `experiment/xz-tuning`）
+
+- **范围与结论**：按《三编码器统一多线程设计草案 v1》推进 P3 剖析（临时 `PAKT_PROFILE_STAGES` 埋点，已还原、未提交）。Windows 本机 release CLI 短测显示：PaktLZ/Zstd/XZ 写侧由编码主导，协调线程 `seal/write/accept` 占比很小（如 XZ Balanced 3 线程 32 MiB 随机词日志 wall 5647 ms 中 `wait` 5529 ms、`encode_sum` 11472 ms，`seal` 10 ms/`write` 4 ms/`accept` 16 ms）；纯 STORE 128 MiB 随机数据 t4 wall 566.2 ms 中 `seal` 176.0 ms（约 31%）、`write` 70.2 ms，是唯一较明显候选；读侧 verify 32 MiB 归档 t1→t4：PaktLZ 166.7→84.6 ms、STORE 131.5→80.7 ms（含启动）。据此本轮**不落地**封砖流水线/scratch 复用/feeder 预读/统计快照，STORE 封砖流水线需单独立项设计后再评估；P4 单砖多帧并行仍不启动。
+- **代码与测试**：无生产逻辑改动；`crates/pakt-engine/tests/tuning_public_api.rs` 新增 `extract_plan_drives_parallel_extract_with_identical_bytes`：构造 21 MiB（2 砖）STORE 归档，Auto `WorkloadOperation::Extract` + NVMe/4 核/4 GiB 画像得到 4 线程计划，以 `ExtractOptions { read: plan.read() }` 与默认顺序各提取一次并断言输出字节一致；`tuning_public_api` 共 6 项通过（debug 约 17 s，仅定向运行）。
+- **边界**：P3 剖析为单次/极短跑、带埋点开销，不是 5 次中位基准；P0 多帧并行峰值/真实媒体矩阵仍待补；不改冻结格式/向量/22 错误码/默认 codec 档位过滤加密/`Cargo.lock`，无新依赖/无 `unsafe`，未推送/未发版。解压自适应仍为库 API 能力（`plan.read()` 传入 `ExtractOptions`/verify 入口），CLI 未增加 `--threads auto`。
+- **文档同步**：设计草案顶部状态/实施进展/P3 小节剖析记录；开发指南 v1.20（§6.11 测试口径、§9 #22、修订记录）；本 CHANGELOG。
+
 ## P0 单帧峰值冻结 + P2 `tuning` 设备自适应 API（2026-12-26，本地实验分支 `experiment/xz-tuning`）
 
 - **范围与背景**：按《三编码器统一多线程设计草案 v1》推进 P0（单帧峰值实测并冻结写侧预留常数）与 P2（公共 `pakt_engine::tuning` 纯函数设备自适应规划 API）。本条目取代下方 P1 条目中“预算暂定/常数未冻结/P2 未实现”的表述；P3 封砖流水线/scratch 复用/feeder 预读/统计快照与 P4 单砖多帧并行仍未实现。不改冻结格式/向量/22 错误码/默认 codec 档位过滤加密/`Cargo.lock`，无新依赖/无 `unsafe`，未推送/未发版。

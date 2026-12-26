@@ -447,3 +447,73 @@ fn fixed_mode_overrides_heuristics_but_respects_hard_caps() {
     .unwrap();
     assert_eq!(store_read.reason(), PlanReason::Enabled { threads: 4 });
 }
+
+#[test]
+fn extract_plan_drives_parallel_extract_with_identical_bytes() {
+    use pakt_engine::{extract_archive, pack_paths, ExtractOptions, Secret};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "pakt-tuning-extract-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+
+    let payload: Vec<u8> = (0..21 * 1024 * 1024)
+        .map(|i| ((i * 31 + (i >> 8)) & 0xff) as u8)
+        .collect();
+    let input = root.join("payload.bin");
+    fs::write(&input, &payload).unwrap();
+    let archive = root.join("store.pakt");
+    let options = PackOptions {
+        codec: Codec::Store,
+        content_hash: false,
+        ..PackOptions::default()
+    };
+    pack_paths(&archive, &[&input], Secret::Plaintext, &options).unwrap();
+
+    let profile = DeviceProfile::new(4)
+        .with_available_memory(4 * 1024 * 1024 * 1024)
+        .with_storage_class(StorageClass::Nvme);
+    let hint = WorkloadHint::new(WorkloadOperation::Extract)
+        .with_codec(Codec::Store)
+        .with_estimated_bricks(2)
+        .with_input_bytes(payload.len() as u64);
+    let plan = plan_execution(&profile, &hint, &ExecutionPolicy::auto()).unwrap();
+    assert!(plan.multithreading());
+    assert_eq!(plan.reason(), PlanReason::Enabled { threads: 4 });
+    assert_eq!(plan.write(), WriteOptions::sequential());
+    assert!(plan.read().threads >= 2);
+
+    let parallel_out = root.join("out-parallel");
+    extract_archive(
+        &archive,
+        &parallel_out,
+        Secret::Plaintext,
+        &[],
+        &ExtractOptions { read: plan.read() },
+    )
+    .unwrap();
+    assert_eq!(fs::read(parallel_out.join("payload.bin")).unwrap(), payload);
+
+    let sequential_out = root.join("out-sequential");
+    extract_archive(
+        &archive,
+        &sequential_out,
+        Secret::Plaintext,
+        &[],
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(parallel_out.join("payload.bin")).unwrap(),
+        fs::read(sequential_out.join("payload.bin")).unwrap()
+    );
+
+    fs::remove_dir_all(&root).unwrap();
+}
