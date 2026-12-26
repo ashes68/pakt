@@ -1,0 +1,449 @@
+use pakt_engine::tuning::{
+    plan_execution, ConcurrencyMode, DeviceProfile, ExecutionPlan, ExecutionPolicy, PlanReason,
+    StorageClass, WorkloadHint, WorkloadOperation,
+};
+use pakt_engine::{Codec, ErrorCode, PackOptions, PaktError, ReadOptions, WriteOptions, XzProfile};
+
+fn assert_value_traits<T: Send + Sync + Clone + Copy>() {}
+
+fn device(cpus: usize) -> DeviceProfile {
+    DeviceProfile::new(cpus).with_available_memory(4 * 1024 * 1024 * 1024)
+}
+
+fn pack_hint(codec: Codec, bytes: u64) -> WorkloadHint {
+    let options = PackOptions {
+        codec,
+        ..PackOptions::default()
+    };
+    WorkloadHint::for_pack(&options, Some(bytes))
+}
+
+fn read_hint(codec: Codec, bricks: u64, bytes: u64) -> WorkloadHint {
+    WorkloadHint::new(WorkloadOperation::Verify)
+        .with_codec(codec)
+        .with_estimated_bricks(bricks)
+        .with_input_bytes(bytes)
+}
+
+#[test]
+fn tuning_public_surface_and_defaults() {
+    assert_value_traits::<DeviceProfile>();
+    assert_value_traits::<WorkloadHint>();
+    assert_value_traits::<ExecutionPolicy>();
+    assert_value_traits::<ExecutionPlan>();
+    assert_value_traits::<PlanReason>();
+    assert_value_traits::<StorageClass>();
+    assert_value_traits::<ConcurrencyMode>();
+
+    assert_eq!(WriteOptions::default(), WriteOptions::sequential());
+    assert_eq!(ExecutionPolicy::default(), ExecutionPolicy::auto());
+    assert_eq!(ExecutionPolicy::auto().mode(), ConcurrencyMode::Auto);
+    assert_eq!(ExecutionPolicy::off().mode(), ConcurrencyMode::Off);
+    assert_eq!(
+        ExecutionPolicy::fixed(4).mode(),
+        ConcurrencyMode::Fixed {
+            threads: 4,
+            max_inflight_mem_kib: None,
+        }
+    );
+
+    let profile = DeviceProfile::basic();
+    assert!(profile.logical_cpus() >= 1);
+    assert_eq!(profile.reserve_cores(), 0);
+    assert_eq!(profile.storage_class(), StorageClass::Unknown);
+    assert!(!profile.power_saver());
+    assert!(!profile.thermal_limited());
+
+    let read_only = ExecutionPlan::sequential(PlanReason::DisabledByPolicy);
+    assert!(!read_only.multithreading());
+    assert_eq!(read_only.read(), ReadOptions::sequential());
+    assert_eq!(read_only.write(), WriteOptions::sequential());
+    assert_eq!(read_only.suggested_xz_profile(), None);
+    assert!(read_only.explain().contains("policy"));
+
+    let options = PackOptions {
+        codec: Codec::Xz,
+        xz_profile: XzProfile::Balanced,
+        compete: true,
+        filters: vec![pakt_engine::FilterSpec::new(1, 0).unwrap()],
+        ..PackOptions::default()
+    };
+    let hint = WorkloadHint::for_pack(&options, Some(16 * 1024 * 1024));
+    assert_eq!(hint.operation(), WorkloadOperation::Pack);
+    assert_eq!(hint.codec(), Some(Codec::Xz));
+    assert!(hint.compete());
+    assert_eq!(hint.xz_profile(), Some(XzProfile::Balanced));
+    assert!(hint.has_filters());
+    assert_eq!(hint.input_bytes(), Some(16 * 1024 * 1024));
+    assert_eq!(hint.estimated_frames(), Some(4));
+    assert_eq!(options.codec, Codec::Xz);
+    assert_eq!(options.xz_profile, XzProfile::Balanced);
+}
+
+#[test]
+fn invalid_arguments_return_arg_errors() {
+    let hint = pack_hint(Codec::PaktLz, 64 * 1024 * 1024);
+    let invalid = [
+        (
+            DeviceProfile::new(0),
+            ExecutionPolicy::auto(),
+            "logical_cpus",
+        ),
+        (
+            DeviceProfile::new(4).with_physical_cpus(0),
+            ExecutionPolicy::auto(),
+            "physical_cpus",
+        ),
+        (device(4), ExecutionPolicy::fixed(0), "fixed threads"),
+        (
+            device(4),
+            ExecutionPolicy::fixed_with_memory(4, 0),
+            "fixed window memory",
+        ),
+        (
+            device(4),
+            ExecutionPolicy::auto().with_max_threads(0),
+            "max_threads",
+        ),
+        (
+            device(4),
+            ExecutionPolicy::auto().with_max_memory_bytes(0),
+            "max_memory_bytes",
+        ),
+    ];
+    for (profile, policy, needle) in invalid {
+        let err: PaktError = plan_execution(&profile, &hint, &policy).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Arg);
+        assert!(
+            err.context.contains(needle),
+            "context `{}` missing `{needle}`",
+            err.context
+        );
+    }
+}
+
+#[test]
+fn auto_reason_priority_and_disable_branches() {
+    let paktlz = pack_hint(Codec::PaktLz, 64 * 1024 * 1024);
+
+    // Off beats everything, including an invalid-by-heuristics 1-core device.
+    let off = plan_execution(
+        &DeviceProfile::new(1)
+            .with_power_saver(true)
+            .with_available_memory(1),
+        &paktlz,
+        &ExecutionPolicy::off(),
+    )
+    .unwrap();
+    assert_eq!(off.reason(), PlanReason::DisabledByPolicy);
+    assert!(!off.multithreading());
+    assert_eq!(off.write(), WriteOptions::sequential());
+
+    // Policy hard cap 1 is reported before power/thermal/CPU branches.
+    let policy_one = plan_execution(
+        &DeviceProfile::new(1).with_power_saver(true),
+        &paktlz,
+        &ExecutionPolicy::auto().with_max_threads(1),
+    )
+    .unwrap();
+    assert_eq!(policy_one.reason(), PlanReason::DisabledByPolicy);
+
+    // Power/thermal precedes CPU/size/store branches.
+    let power = plan_execution(
+        &DeviceProfile::new(1)
+            .with_thermal_limited(true)
+            .with_available_memory(1),
+        &WorkloadHint::for_pack(
+            &PackOptions {
+                codec: Codec::Store,
+                ..PackOptions::default()
+            },
+            Some(1024),
+        ),
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(power.reason(), PlanReason::DisabledByPowerOrThermal);
+
+    // 2 logical CPUs with 1 reserved leaves 1 worker -> CPU disabled.
+    let cpu = plan_execution(
+        &device(2).with_reserve_cores(1),
+        &paktlz,
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(cpu.reason(), PlanReason::DisabledByCpu);
+
+    // Physical core hint caps compression concurrency conservatively.
+    let physical = plan_execution(
+        &device(8).with_physical_cpus(2),
+        &paktlz,
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(physical.reason(), PlanReason::Enabled { threads: 2 });
+
+    // Single task is checked before workload size.
+    let one_frame = plan_execution(
+        &device(8),
+        &pack_hint(Codec::Xz, 4 * 1024 * 1024),
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(one_frame.reason(), PlanReason::DisabledBySingleTask);
+    let one_brick = plan_execution(
+        &device(8),
+        &read_hint(Codec::Xz, 1, 64 * 1024 * 1024),
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(one_brick.reason(), PlanReason::DisabledBySingleTask);
+
+    // Small workload: 2 PaktLZ frames but only 5 MiB total.
+    let small = plan_execution(
+        &device(8),
+        &pack_hint(Codec::PaktLz, 5 * 1024 * 1024),
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(small.reason(), PlanReason::DisabledByWorkloadSize);
+    let small_read = plan_execution(
+        &device(8),
+        &read_hint(Codec::PaktLz, 4, 5 * 1024 * 1024),
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(small_read.reason(), PlanReason::DisabledByWorkloadSize);
+
+    // Pure STORE pack is disabled; non-competing STORE read depends on storage.
+    let store_pack = plan_execution(
+        &device(8),
+        &pack_hint(Codec::Store, 64 * 1024 * 1024),
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(store_pack.reason(), PlanReason::DisabledByStorePack);
+    let store_read_hint = read_hint(Codec::Store, 4, 64 * 1024 * 1024);
+    for storage in [
+        StorageClass::Unknown,
+        StorageClass::Hdd,
+        StorageClass::Removable,
+        StorageClass::Network,
+    ] {
+        let plan = plan_execution(
+            &device(8).with_storage_class(storage),
+            &store_read_hint,
+            &ExecutionPolicy::auto(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.reason(),
+            PlanReason::DisabledByStorePack,
+            "storage={storage:?}"
+        );
+    }
+    for storage in [StorageClass::SataSsd, StorageClass::Nvme] {
+        let plan = plan_execution(
+            &device(8).with_storage_class(storage),
+            &store_read_hint,
+            &ExecutionPolicy::auto(),
+        )
+        .unwrap();
+        assert_eq!(plan.reason(), PlanReason::Enabled { threads: 4 });
+        assert_eq!(plan.read().threads, 4);
+        assert_eq!(plan.read().max_inflight_mem_kib, 98_304);
+    }
+    // Compressed reads ignore the slow-storage hint (CPU-bound).
+    let compressed_read = plan_execution(
+        &device(8).with_storage_class(StorageClass::Hdd),
+        &read_hint(Codec::Xz, 4, 64 * 1024 * 1024),
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(compressed_read.reason(), PlanReason::Enabled { threads: 4 });
+
+    // Small available memory shrinks the write budget below two slots.
+    let low_memory = plan_execution(
+        &DeviceProfile::new(4).with_available_memory(128 * 1024 * 1024),
+        &paktlz,
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(low_memory.reason(), PlanReason::DisabledByMemory);
+    assert_eq!(low_memory.write(), WriteOptions::sequential());
+
+    let enabled = plan_execution(&device(8), &paktlz, &ExecutionPolicy::auto()).unwrap();
+    assert!(enabled.multithreading());
+    assert_eq!(enabled.reason(), PlanReason::Enabled { threads: 8 });
+    assert_eq!(enabled.write().threads(), 8);
+    assert_eq!(enabled.write().max_inflight_mem_kib(), 262_144);
+    assert_eq!(enabled.read(), ReadOptions::sequential());
+    assert!(enabled.explain().contains("enabled: 8 thread(s)"));
+    assert_eq!(
+        plan_execution(&device(8), &paktlz, &ExecutionPolicy::auto()).unwrap(),
+        enabled
+    );
+}
+
+#[test]
+fn auto_plans_all_codecs_and_caps() {
+    let dev = device(8);
+    let xz = plan_execution(
+        &dev,
+        &pack_hint(Codec::Xz, 64 * 1024 * 1024),
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(xz.reason(), PlanReason::Enabled { threads: 2 });
+    assert!(xz.suggested_xz_profile().is_none());
+
+    let balanced_options = PackOptions {
+        codec: Codec::Xz,
+        xz_profile: XzProfile::Balanced,
+        ..PackOptions::default()
+    };
+    let balanced = plan_execution(
+        &dev,
+        &WorkloadHint::for_pack(&balanced_options, Some(64 * 1024 * 1024)),
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(balanced.reason(), PlanReason::Enabled { threads: 3 });
+
+    let fast_options = PackOptions {
+        codec: Codec::Xz,
+        xz_profile: XzProfile::Fast,
+        ..PackOptions::default()
+    };
+    let fast = plan_execution(
+        &dev,
+        &WorkloadHint::for_pack(&fast_options, Some(64 * 1024 * 1024)),
+        &ExecutionPolicy::auto().with_allow_encoder_tradeoff(true),
+    )
+    .unwrap();
+    assert_eq!(fast.reason(), PlanReason::Enabled { threads: 3 });
+    assert_eq!(fast.suggested_xz_profile(), None);
+
+    let tradeoff_policy = ExecutionPolicy::auto().with_allow_encoder_tradeoff(true);
+    let xz_suggestion = plan_execution(
+        &dev,
+        &pack_hint(Codec::Xz, 64 * 1024 * 1024),
+        &tradeoff_policy,
+    )
+    .unwrap();
+    assert_eq!(
+        xz_suggestion.suggested_xz_profile(),
+        Some(XzProfile::Balanced)
+    );
+
+    let compete = plan_execution(
+        &dev,
+        &WorkloadHint::new(WorkloadOperation::Pack)
+            .with_codec(Codec::Store)
+            .with_compete(true)
+            .with_input_bytes(64 * 1024 * 1024),
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(compete.reason(), PlanReason::Enabled { threads: 4 });
+
+    let capped_threads = plan_execution(
+        &dev,
+        &pack_hint(Codec::PaktLz, 64 * 1024 * 1024),
+        &ExecutionPolicy::auto().with_max_threads(3),
+    )
+    .unwrap();
+    assert_eq!(capped_threads.reason(), PlanReason::Enabled { threads: 3 });
+
+    let capped_memory = plan_execution(
+        &dev,
+        &pack_hint(Codec::PaktLz, 64 * 1024 * 1024),
+        &ExecutionPolicy::auto().with_max_memory_bytes(50 * 1024 * 1024),
+    )
+    .unwrap();
+    assert_eq!(capped_memory.reason(), PlanReason::Enabled { threads: 2 });
+    assert_eq!(capped_memory.write().max_inflight_mem_kib(), 50 * 1024);
+
+    // Unknown hint fields still plan conservatively (worst-case XZ workspace).
+    let unknown = plan_execution(
+        &DeviceProfile::new(4),
+        &WorkloadHint::new(WorkloadOperation::Pack),
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(unknown.reason(), PlanReason::Enabled { threads: 2 });
+    let unknown_read = plan_execution(
+        &DeviceProfile::new(4),
+        &WorkloadHint::new(WorkloadOperation::List).with_estimated_bricks(4),
+        &ExecutionPolicy::auto(),
+    )
+    .unwrap();
+    assert_eq!(unknown_read.reason(), PlanReason::Enabled { threads: 4 });
+    assert_eq!(unknown_read.write(), WriteOptions::sequential());
+}
+
+#[test]
+fn fixed_mode_overrides_heuristics_but_respects_hard_caps() {
+    let hostile = DeviceProfile::new(1)
+        .with_power_saver(true)
+        .with_thermal_limited(true)
+        .with_reserve_cores(4);
+    let paktlz = pack_hint(Codec::PaktLz, 16 * 1024);
+
+    let fixed = plan_execution(&hostile, &paktlz, &ExecutionPolicy::fixed(4)).unwrap();
+    assert_eq!(fixed.reason(), PlanReason::Enabled { threads: 4 });
+    assert_eq!(fixed.write().threads(), 4);
+
+    let hard_cap = plan_execution(
+        &hostile,
+        &paktlz,
+        &ExecutionPolicy::fixed(4).with_max_threads(2),
+    )
+    .unwrap();
+    assert_eq!(hard_cap.reason(), PlanReason::Enabled { threads: 2 });
+
+    let fixed_one = plan_execution(&hostile, &paktlz, &ExecutionPolicy::fixed(1)).unwrap();
+    assert_eq!(fixed_one.reason(), PlanReason::DisabledByPolicy);
+
+    let memory_bound = plan_execution(
+        &hostile,
+        &paktlz,
+        &ExecutionPolicy::fixed_with_memory(4, 65_536),
+    )
+    .unwrap();
+    assert_eq!(memory_bound.reason(), PlanReason::Enabled { threads: 2 });
+    assert_eq!(memory_bound.write().max_inflight_mem_kib(), 65_536);
+
+    let too_small = plan_execution(
+        &device(8),
+        &pack_hint(Codec::Xz, 16 * 1024 * 1024),
+        &ExecutionPolicy::fixed_with_memory(4, 128 * 1024),
+    )
+    .unwrap();
+    assert_eq!(too_small.reason(), PlanReason::DisabledByMemory);
+
+    let policy_memory = plan_execution(
+        &device(8),
+        &paktlz,
+        &ExecutionPolicy::fixed(4).with_max_memory_bytes(32 * 1024 * 1024),
+    )
+    .unwrap();
+    assert_eq!(policy_memory.reason(), PlanReason::DisabledByMemory);
+
+    let store = plan_execution(
+        &device(8),
+        &pack_hint(Codec::Store, 16 * 1024),
+        &ExecutionPolicy::fixed(4),
+    )
+    .unwrap();
+    assert_eq!(store.reason(), PlanReason::DisabledByStorePack);
+    assert_eq!(store.write(), WriteOptions::sequential());
+
+    let store_read = plan_execution(
+        &device(8).with_storage_class(StorageClass::Hdd),
+        &read_hint(Codec::Store, 4, 16 * 1024),
+        &ExecutionPolicy::fixed(4),
+    )
+    .unwrap();
+    assert_eq!(store_read.reason(), PlanReason::Enabled { threads: 4 });
+}

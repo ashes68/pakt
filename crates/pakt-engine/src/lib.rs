@@ -172,6 +172,7 @@ pub mod sign;
 pub mod signature;
 pub mod source;
 pub mod stream;
+pub mod tuning;
 
 mod frame_window;
 mod rand;
@@ -221,4 +222,8 @@ pub use stream::{
     inspect_archive_source, verify_archive_source_full, verify_archive_source_with_control,
     verify_archive_source_with_options, ArchiveReader, ManifestFileMeta, StreamError,
     VerifiedSummary, VerifiedSummaryEntry,
+};
+pub use tuning::{
+    plan_execution, ConcurrencyMode, DeviceProfile, ExecutionPlan, ExecutionPolicy, PlanReason,
+    StorageClass, WorkloadHint, WorkloadOperation,
 };

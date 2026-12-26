@@ -29,9 +29,27 @@ pub fn single_brick_limit_kib(declared_max_decoder_mem_kib: u32) -> u64 {
 pub const DEFAULT_WRITE_THREADS: usize = 1;
 /// Upper bound on effective in-flight write frame slots.
 pub const MAX_WRITE_SLOTS: usize = 64;
-/// Desktop write window budget when `--threads > 1` (256 MiB, provisional
-/// until P0 peak-allocation measurements freeze the reserve table).
+/// Desktop write window budget when `--threads > 1` (256 MiB, frozen by P0;
+/// the budget bounds the sum of in-flight frame reservations, not process RSS).
 pub const DESKTOP_WRITE_WINDOW_BUDGET_KIB: u64 = 262_144;
+
+/// Single source of truth for the bounded ordered-window slot formula used by
+/// both read and write options and by the `tuning` planner. `threads` is a
+/// ceiling; the result is clamped by `max_slots` and the KiB budget, and is at
+/// least 1 whenever `threads > 0`.
+pub(crate) fn effective_slot_cap(
+    threads: usize,
+    max_slots: usize,
+    budget_kib: u64,
+    reserve_kib: u64,
+) -> usize {
+    if threads == 0 {
+        return 0;
+    }
+    let reserve = reserve_kib.max(1);
+    let budget_slots = (budget_kib / reserve) as usize;
+    threads.min(max_slots).min(budget_slots).max(1)
+}
 
 /// Runtime options for the parallel write path.
 ///
@@ -99,12 +117,12 @@ impl WriteOptions {
     /// reservation of `reserve_kib`. Zero threads yields zero slots; otherwise
     /// the result is at least 1 and at most [`MAX_WRITE_SLOTS`].
     pub fn effective_slots(&self, reserve_kib: u64) -> usize {
-        if self.threads == 0 {
-            return 0;
-        }
-        let reserve = reserve_kib.max(1);
-        let budget_slots = (self.max_inflight_mem_kib / reserve) as usize;
-        self.threads.min(MAX_WRITE_SLOTS).min(budget_slots).max(1)
+        effective_slot_cap(
+            self.threads,
+            MAX_WRITE_SLOTS,
+            self.max_inflight_mem_kib,
+            reserve_kib,
+        )
     }
 }
 
@@ -164,14 +182,15 @@ impl ReadOptions {
         if self.threads == 0 || total_bricks == 0 {
             return 0;
         }
-        let reserve = reserve_kib.max(1);
-        let budget_slots = (self.max_inflight_mem_kib / reserve) as usize;
         let brick_count = usize::try_from(total_bricks).unwrap_or(usize::MAX);
-        self.threads
-            .min(brick_count)
-            .min(MAX_READ_SLOTS)
-            .min(budget_slots)
-            .max(1)
+        effective_slot_cap(
+            self.threads,
+            MAX_READ_SLOTS,
+            self.max_inflight_mem_kib,
+            reserve_kib,
+        )
+        .min(brick_count)
+        .max(1)
     }
 }
 

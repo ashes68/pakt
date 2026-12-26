@@ -4653,6 +4653,51 @@ mod tests {
     }
 
     #[test]
+    fn plan_off_auto_fixed_keep_archive_bytes_identical() {
+        use crate::tuning::{
+            plan_execution, DeviceProfile, ExecutionPolicy, WorkloadHint, WorkloadOperation,
+        };
+        let data: Vec<u8> = (0..300_000usize)
+            .map(|i| {
+                if i % 5 == 0 {
+                    b'a' + (i % 26) as u8
+                } else {
+                    (i * 17 % 251) as u8
+                }
+            })
+            .collect();
+        let entries = vec![M1StreamEntry {
+            path: "plan.bin".to_string(),
+            kind: 1,
+            size: data.len() as u64,
+            mode: M1_FILE_MODE,
+            mtime_ns: TS,
+        }];
+        let payloads: Vec<&[u8]> = vec![&data];
+        let options = M1PackOptions {
+            codec: M1Codec::PaktLz,
+            max_frame_raw: 64 * 1024,
+            ..M1PackOptions::default()
+        };
+        let device = DeviceProfile::new(8).with_available_memory(4 * 1024 * 1024 * 1024);
+        let hint = WorkloadHint::new(WorkloadOperation::Pack)
+            .with_codec(M1Codec::PaktLz)
+            .with_input_bytes(64 * 1024 * 1024);
+        let off = plan_execution(&device, &hint, &ExecutionPolicy::off()).unwrap();
+        let auto = plan_execution(&device, &hint, &ExecutionPolicy::auto()).unwrap();
+        let fixed = plan_execution(&device, &hint, &ExecutionPolicy::fixed(4)).unwrap();
+        assert!(!off.multithreading());
+        assert!(auto.multithreading());
+        assert_eq!(fixed.write().threads(), 4);
+        let off_bytes = parallel_stream_bytes(&entries, &payloads, &options, off.write());
+        let auto_bytes = parallel_stream_bytes(&entries, &payloads, &options, auto.write());
+        let fixed_bytes = parallel_stream_bytes(&entries, &payloads, &options, fixed.write());
+        assert_eq!(auto_bytes, off_bytes);
+        assert_eq!(fixed_bytes, off_bytes);
+        assert_eq!(auto_bytes, fixed_bytes);
+    }
+
+    #[test]
     fn pure_store_never_starts_frame_window_but_compressing_modes_do() {
         let payload: Vec<u8> = (0..200_000usize).map(|i| (i % 17) as u8).collect();
         let entries = vec![M1StreamEntry {

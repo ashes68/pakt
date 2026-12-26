@@ -316,23 +316,67 @@ fn xz_encoder_dict_size(max_frame_raw: u32) -> u32 {
     dict.min(XZ_MAX_DICT_SIZE)
 }
 
-/// Conservative write-side encoder working-set ceiling in KiB. Values are
-/// provisional until the P0 peak-allocation probe freezes the table; the
-/// formula intentionally over-reserves rather than under-counting worker
-/// memory. `compete` takes the max across eligible codecs because candidates
+/// XZ encoder hash4 table entry count, mirroring the match finder sizing in
+/// `lzma-rust2` (the public decoder `lzma2_get_memory_usage` only covers
+/// dictionary/decoder state and under-counts the encoder tables).
+fn xz_hash4_entries(dict_size: u32) -> u64 {
+    let mut h = u64::from(dict_size.saturating_sub(1));
+    h |= h >> 1;
+    h |= h >> 2;
+    h |= h >> 4;
+    h |= h >> 8;
+    h >>= 1;
+    h |= 0xFFFF;
+    if h > (1 << 24) {
+        h >>= 1;
+    }
+    h + 1
+}
+
+/// Conservative XZ encoder working-set ceiling in KiB, including the LZ window
+/// buffer, match-finder tables and a small allocator/state margin. P0 measured
+/// the 8 MiB-dict process peak at ~89 MiB (Max) and ~57 MiB (Balanced/Fast,
+/// working set; theoretical allocation is slightly higher).
+fn xz_encoder_workspace_upper_kib(dict_size: u32, xz_profile: XzProfile) -> u64 {
+    let dict = u64::from(dict_size);
+    let hash_bytes = (1024u64 + 65_536 + xz_hash4_entries(dict_size)).saturating_mul(4);
+    let hash_kib = hash_bytes.div_ceil(1024);
+    let reserve_bytes = (dict / 2 + 256 * 1024).min(512 * 1024 * 1024);
+    let window_kib = dict
+        .saturating_add(273)
+        .saturating_add(reserve_bytes)
+        .div_ceil(1024);
+    let table_kib = match xz_profile {
+        XzProfile::Max => dict.saturating_add(1).saturating_mul(8).div_ceil(1024),
+        XzProfile::Balanced | XzProfile::Fast => {
+            dict.saturating_add(1).saturating_mul(4).div_ceil(1024)
+        }
+    };
+    hash_kib
+        .saturating_add(window_kib)
+        .saturating_add(table_kib)
+        .saturating_add(512)
+}
+
+/// Conservative write-side encoder working-set ceiling in KiB. The table was
+/// frozen after the P0 peak-working-set probe: XZ now accounts for the actual
+/// BT4/HC4 match-finder tables (the decoder-only `lzma2_get_memory_usage`
+/// under-counted XZ Max by more than 2x); PaktLZ/ZSTD keep their conservative
+/// ceilings. `compete` takes the max across eligible codecs because candidates
 /// are encoded sequentially inside one worker.
 pub(crate) fn encoder_workspace_upper_kib(
     codec: M1Codec,
     max_frame_raw: u32,
     compete: bool,
+    xz_profile: XzProfile,
 ) -> u64 {
     let raw_kib = u64::from(max_frame_raw.min(MAX_FRAME_RAW)).div_ceil(1024);
-    let paktlz = raw_kib.saturating_mul(2).saturating_add(1024);
-    let zstd = raw_kib.saturating_mul(2).saturating_add(2048);
+    // P1 formula preserved: 2 * raw + fixed overhead + raw task copy margin.
+    let paktlz = raw_kib.saturating_mul(3).saturating_add(1024);
+    let zstd = raw_kib.saturating_mul(3).saturating_add(2048);
     let xz_dict = xz_encoder_dict_size(max_frame_raw);
-    let xz =
-        u64::from(lzma2_get_memory_usage(xz_dict).max(xz_dict.div_ceil(1024))).saturating_add(2048);
-    let selected = if compete {
+    let xz = xz_encoder_workspace_upper_kib(xz_dict, xz_profile);
+    if compete {
         paktlz.max(zstd).max(xz)
     } else {
         match codec {
@@ -341,8 +385,7 @@ pub(crate) fn encoder_workspace_upper_kib(
             M1Codec::Zstd => zstd,
             M1Codec::Xz => xz,
         }
-    };
-    selected.saturating_add(raw_kib)
+    }
 }
 
 fn encode_xz(raw: &[u8], max_frame_raw: u32, xz_profile: XzProfile) -> Result<Vec<u8>, PaktError> {

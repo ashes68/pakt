@@ -6,32 +6,49 @@
 //! writers, keys, bricks, or concrete codecs.
 
 use crate::archive::M1PackOptions;
-use crate::codec::encoder_workspace_upper_kib;
+use crate::codec::{encoder_workspace_upper_kib, M1Codec, XzProfile};
 use pakt_spec::error::{ErrorCode, PaktError};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{Builder, JoinHandle};
 
+/// P0-frozen scratch reservation: 64 KiB sample probes (including filtered
+/// sample copies), temporary buffers and small per-task allocations.
 const PROBE_SCRATCH_KIB: u64 = 128;
+/// P0-frozen fixed per-task bookkeeping reserve (frame header, queue slot,
+/// small buffers). Conservatively above the observed steady overhead.
 const FIXED_FRAME_TASK_OVERHEAD_KIB: u64 = 64;
 
-/// Provisional per-frame working-memory reservation for the write window.
-/// P0 allocation measurements will freeze the final constant table.
-pub(crate) fn write_task_reserve_kib(options: &M1PackOptions) -> u64 {
-    let raw_kib = u64::from(options.max_frame_raw).div_ceil(1024);
-    let filter_peak_kib = if options.filters.is_empty() {
-        0
-    } else {
+/// P0-frozen per-frame working-memory reservation for the write window.
+///
+/// This is the memory model shared by `WriteOptions::effective_slots` and the
+/// `tuning` planner. It intentionally over-reserves relative to the measured
+/// process peak; the budget limits the sum of in-flight task reservations, not
+/// the process RSS (baseline, manifest, brick buffers and allocator retention
+/// are outside the window). `has_filters` accounts for a full-frame filtered
+/// copy when the filter chain is non-empty; empty chains use the zero-copy
+/// fast path added in P1.
+pub(crate) fn write_task_reserve_kib_parts(
+    codec: M1Codec,
+    max_frame_raw: u32,
+    xz_profile: XzProfile,
+    compete: bool,
+    has_filters: bool,
+) -> u64 {
+    let raw_kib = u64::from(max_frame_raw).div_ceil(1024);
+    let filter_peak_kib = if has_filters {
         raw_kib.saturating_add(1)
+    } else {
+        0
     };
-    let output_peak_kib = if options.compete {
+    let output_peak_kib = if compete {
         raw_kib.saturating_mul(2).saturating_add(4)
     } else {
         raw_kib.saturating_add(4)
     };
     let codec_workspace_kib =
-        encoder_workspace_upper_kib(options.codec, options.max_frame_raw, options.compete);
+        encoder_workspace_upper_kib(codec, max_frame_raw, compete, xz_profile);
     let allocator_slack_kib = raw_kib.div_ceil(8).saturating_add(16);
     raw_kib
         .saturating_add(filter_peak_kib)
@@ -40,6 +57,16 @@ pub(crate) fn write_task_reserve_kib(options: &M1PackOptions) -> u64 {
         .saturating_add(PROBE_SCRATCH_KIB)
         .saturating_add(allocator_slack_kib)
         .saturating_add(FIXED_FRAME_TASK_OVERHEAD_KIB)
+}
+
+pub(crate) fn write_task_reserve_kib(options: &M1PackOptions) -> u64 {
+    write_task_reserve_kib_parts(
+        options.codec,
+        options.max_frame_raw,
+        options.xz_profile,
+        options.compete,
+        !options.filters.is_empty(),
+    )
 }
 
 /// Pure per-frame encoder used by workers. It must not touch archive state or

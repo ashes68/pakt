@@ -1,7 +1,7 @@
 # `pakt-engine` 开发指南 v1
 
-> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）+ S4 进度/协作式取消 + 公开 push 式流写入器 + CLI 进度条与 Ctrl+C 取消接入 + PaktLZ FAST v2 及后续编解码热路径优化（位流未变）已落地；D-1 已定为 crates.io 方案 A，四个库 crate 已于 2026-12-25 发布 `0.0.0-preview.2`（`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`）**，随 workspace `0.0.0-preview.2` 预览版线维护
-> 日期：2026-12-25（v1.13 修订于 2026-12-26）
+> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）+ S4 进度/协作式取消 + 公开 push 式流写入器 + CLI 进度条与 Ctrl+C 取消接入 + PaktLZ FAST v2 及后续编解码热路径优化（位流未变）已落地；D-1 已定为 crates.io 方案 A，四个库 crate 已于 2026-12-25 发布 `0.0.0-preview.2`（`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`）**，随 workspace `0.0.0-preview.2` 预览版线维护；另含本地实验分支 `experiment/xz-tuning` 的 XZ 档位/预检回退、写侧并发 P1、P0 预留冻结与 P2 `tuning` 规划 API（未推送/未发版）。
+> 日期：2026-12-25（v1.19 修订于 2026-12-26）
 > 适用对象：`pakt-engine` 内部维护者、`pakt-cli` 维护者、Opakt（`opakt-bridge`）及其他外部 Rust 消费者
 > 参考：`docs/spec-pakt-1.md`、`docs/Pakt-M1-勘误-v0.1.md` / `docs/Pakt-M2-勘误-v0.2.md` / `docs/Pakt-M3-勘误-v0.3.md`、`docs/预览版功能与风险报告-v1.md`、`docs/路线图与预览版退出条件-v1.md`
 
@@ -436,7 +436,7 @@ pub struct PaktError {
 - `ReadOptions::effective_slots(total_bricks, single_brick_reserve_kib)`：`threads` 只是上限，实际并发受砖数、`MAX_READ_SLOTS = 64` 与预算约束，结果至少为 1（只要 `threads > 0` 且砖数 > 0）；`threads == 0` 在 `validate()` 报 `E_ARG`。
 - 单砖预算来自归档超块 `max_decoder_mem_kib` 与编解码器上限（`pipeline::single_brick_limit_kib` 可查，属非承诺内部项）；调度器保证输出仍按清单 extent 顺序写到调用方 `out`。
 - `ReadOptions` 只承载并发上限与在途内存预算；进度回调与协作式取消通过独立的 `OperationControl`（`ProgressObserver` + `CancelToken`）传入各 `*_with_control` 入口（见 §6.10），`verify_archive_source_with_options` / `stream_file_with_options` 本身不接收控制参数。
-- **写侧对称项 `WriteOptions`（P1，本地实验分支）**：`sequential()`/`Default()` 为 `threads = 1`；`with_threads(n)` 共享暂定桌面预算 `DESKTOP_WRITE_WINDOW_BUDGET_KIB = 262_144` KiB（256 MiB）；`new(threads, max_inflight_mem_kib)` 自定义预算；`threads()`/`max_inflight_mem_kib()` 只读访问；`validate()` 对 `threads == 0` 报 `E_ARG`；`effective_slots(reserve_kib)` 受 `threads`、`MAX_WRITE_SLOTS = 64` 与预算约束，至少 1（`threads > 0` 时）。实际槽数还受按 codec/档位/帧上限计算的单帧峰值预留（`raw` + 过滤/输出副本 + 编码器工作集 + 探测 scratch + 分配余量，暂定保守值）限制；预算只够 1 槽时自动走原同步路径，不创建半满线程池。纯 `STORE`（`codec == Store && !compete`）即使 `threads > 1` 也旁路、不启动 worker。固定元数据/清单下 `threads > 1` 与 `threads = 1` 归档逐字节一致；不改变 codec/档位/过滤/加密参数或错误码。
+- **写侧对称项 `WriteOptions`（P1 + P0 冻结，本地实验分支）**：`sequential()`/`Default()` 为 `threads = 1`；`with_threads(n)` 共享桌面预算 `DESKTOP_WRITE_WINDOW_BUDGET_KIB = 262_144` KiB（256 MiB）；`new(threads, max_inflight_mem_kib)` 自定义预算；`threads()`/`max_inflight_mem_kib()` 只读访问；`validate()` 对 `threads == 0` 报 `E_ARG`；`effective_slots(reserve_kib)` 受 `threads`、`MAX_WRITE_SLOTS = 64` 与预算约束，至少 1（`threads > 0` 时），内部与读侧共用 `effective_slot_cap`。实际槽数还受按 codec/档位/帧上限计算的单帧峰值预留 `write_task_reserve_kib` 限制；**P0 已冻结常数**：`PROBE_SCRATCH_KIB=128`、`FIXED_FRAME_TASK_OVERHEAD_KIB=64`、非空过滤追加 `raw + 1`、输出峰值非竞争 `raw + 4` / 竞争 `2 × raw + 4`、allocator 余量 `ceil(raw_kib / 8) + 16`；编码器工作集 PaktLZ `3 × raw_kib + 1024`、Zstd `3 × raw_kib + 2048`、XZ 按 profile 的窗口 + `Hash234` + BT4/HC4 表（`Max` 8 MiB 为 95,238 KiB，`Balanced`/`Fast` 为 62,470 KiB；`lzma2_get_memory_usage` 是解码器口径，不用于编码预留）、`compete` 取三者最大。对应单任务预留：XZ Max 8 MiB 112,858 KiB（256 MiB→2 槽）、XZ Balanced/Fast 8 MiB 80,090 KiB（→3 槽）、`--compete` 4 MiB 61,146 KiB（→4 槽）、PaktLZ 4 MiB 22,228 KiB、Zstd 4 MiB 23,252 KiB。预算只限制在途任务预留之和，**不是进程 RSS 上限**；预算只够 1 槽时自动走原同步路径，不创建半满线程池。纯 `STORE`（`codec == Store && !compete`）即使 `threads > 1` 也旁路、不启动 worker。固定元数据/清单下 `threads > 1` 与 `threads = 1` 归档逐字节一致；不改变 codec/档位/过滤/加密参数或错误码。
 
 ### 6.5 函数与 `ArchiveReader` 细节
 
@@ -470,8 +470,8 @@ pub struct PaktError {
 | `NAME_POLICY_LOOSE` / `NAME_POLICY_PORTABLE` | `0` / `1` | 归档名称策略常量 |
 | `SigningKeyPair` | re-export 自 `pakt-crypto::signature::SigningKeyPair` | `generate()`、`from_file_bytes(&[u8])`、`fingerprint()`；文件生成/加载优先用 `keygen_signing_key`/`read_signing_key`（`PAKSIGN1`，80 B） |
 | `PackOptions` | 字段：`codec: Codec`（默认 `Store`）、`xz_profile: XzProfile`（默认 `Max`）、`compete: bool`、`content_hash: bool`（默认 `true`）、`filters: Vec<FilterSpec>`、`dict_auto: bool`、`isolate: bool`、`fec: Option<FecParams>`、`name_policy: u8`（默认 portable）、`signing_key: Option<SigningKeyPair>`；`Default` + 脱敏 `Debug`（只显示签名密钥指纹） | 写侧全部选项；后续新增字段走 `Default` 扩展（调用方用 `..Default::default()` 构造）。当 `codec == PaktLz && !compete` 时 >64 KiB 数据帧自动 STORE 预检/回退（见 §9 #15）；`compete` 时统一 4 MiB 帧并适用 >64 KiB 帧样本 STORE 快速退出（见 §9 #16）；`xz_profile` 作用于显式 `Xz` 与 `compete` 的 XZ 候选，显式 `Xz` 的 >64 KiB 帧还适用 `xz_profile` 驱动的样本预检与 STORE 回退（见 §9 #17/#18） |
-| `WriteOptions` | `#[non_exhaustive]`；私有字段 `threads: usize`、`max_inflight_mem_kib: u64`；`Default`、`sequential()`、`with_threads(n)`、`new(threads, budget)`、`threads()`、`max_inflight_mem_kib()`、`validate()`、`effective_slots(reserve_kib)` | 写侧并发上限与有界窗口预算（P1，预算与单帧预留暂定，待 P0 实测冻结）；`threads == 0` 报 `E_ARG` |
-| `DEFAULT_WRITE_THREADS` / `MAX_WRITE_SLOTS` / `DESKTOP_WRITE_WINDOW_BUDGET_KIB` | `1` / `64` / `262_144` KiB | 写侧默认并发、槽位上限与暂定桌面窗口预算 |
+| `WriteOptions` | `#[non_exhaustive]`；私有字段 `threads: usize`、`max_inflight_mem_kib: u64`；`Default`、`sequential()`、`with_threads(n)`、`new(threads, budget)`、`threads()`、`max_inflight_mem_kib()`、`validate()`、`effective_slots(reserve_kib)` | 写侧并发上限与有界窗口预算（P1；P0 预留常数已冻结，见 §6.4）；`threads == 0` 报 `E_ARG` |
+| `DEFAULT_WRITE_THREADS` / `MAX_WRITE_SLOTS` / `DESKTOP_WRITE_WINDOW_BUDGET_KIB` | `1` / `64` / `262_144` KiB | 写侧默认并发、槽位上限与冻结桌面窗口预算（非 RSS 上限） |
 | `PackSummary` | `archive_len`、`entry_count`、`total_bricks`、`data_bricks`、`manifest_brick`、`manifest_brick_count`、`logical_input_bytes`、`merkle_root`、`dictionary_bytes`、`dict_auto_fallback: Option<&'static str>`、`signed: bool` | 成功打包摘要；`dict_auto_fallback` 供调用方转发回退原因 |
 | `pack_paths` | `fn(out_path: &Path, inputs: &[impl AsRef<Path>], secret: Secret<'_>, options: &PackOptions) -> Result<PackSummary, EngineError>` | 收集路径（排序、NFC/loose、拒 symlink）、可选 dict auto 训练/FEC/签名，流式写入并原子发布；目标已存在 `E_PATH` |
 | `pack_paths_with_write_options` | 同 `pack_paths` 加 `write_options: WriteOptions` | 显式写并发；先用 `WriteOptions::validate()` 校验，再走 `pack_paths_with_control_and_write_options` |
@@ -566,6 +566,54 @@ pub struct PaktError {
 > **既有入口不变**：S3/S2 的无后缀函数保留原签名，内部调用对应 `*_with_control(..., OperationControl::default())`；v0 读 API 保持原返回类型。进度回调只做观察，不改变归档字节、错误码或确定性。
 >
 > `PushArchiveWriter` 没有内建 `ProgressObserver`/`CancelToken`：调用方驱动写入，用 `input_bytes()`/`emitted_brick_count()` 自行观察，取消就是停止 push 并丢弃 writer（sink 清理由调用方负责）。
+
+### 6.11 设备性能自适应规划 API（`pakt_engine::tuning`，P2，本地实验分支）
+
+模块 `pakt_engine::tuning` 同时从 crate 根导出常用类型；全部为 `#[non_exhaustive]` + 私有字段 + 构造器/只读访问器，`Clone + Copy + Debug + PartialEq + Eq + Send + Sync`。`plan_execution` 是纯函数（不读环境/不跑基准/不发系统调用），只规划并发与窗口预算，**不改写 `PackOptions`，不自动切 codec/XZ 档位/过滤/加密**；同一输入必得同一 `ExecutionPlan`。
+
+| 类型 / 函数 | 构造与访问 | 说明 |
+|---|---|---|
+| `plan_execution(&DeviceProfile, &WorkloadHint, &ExecutionPolicy) -> Result<ExecutionPlan, PaktError>` | — | 纯函数规划入口；无效参数返回 `E_ARG` |
+| `DeviceProfile` | `new(logical_cpus)`、`basic()`（`available_parallelism` 至少 1，其余未知/false/0）、`with_physical_cpus`、`with_available_memory(bytes)`、`with_reserve_cores`、`with_power_saver(bool)`、`with_thermal_limited(bool)`、`with_storage_class(StorageClass)` + 对应 getter | 宿主提供的设备画像；`basic()` 之外不主动探测系统 |
+| `StorageClass` | `Unknown`（默认）/ `Hdd` / `SataSsd` / `Nvme` / `Removable` / `Network` | 存储类型提示 |
+| `WorkloadOperation` | `Pack` / `Verify` / `Extract` / `List` | 操作类型 |
+| `WorkloadHint` | `new(operation)`、`for_pack(&PackOptions, Option<u64>)`、`with_codec`、`with_compete`、`with_xz_profile`、`with_filters`、`with_input_bytes`、`with_estimated_frames`、`with_estimated_bricks` + getter | 工作负载提示；`for_pack` 镜像 codec/compete/xz_profile/filters，输入字节已知时按帧上限自动估算 `estimated_frames` |
+| `ConcurrencyMode` | `Off` / `Auto` / `Fixed { threads, max_inflight_mem_kib: Option<u64> }` | 并发模式 |
+| `ExecutionPolicy` | `Default`/`auto()`、`off()`、`fixed(threads)`、`fixed_with_memory(threads, KiB)`、`with_max_threads`、`with_max_memory_bytes`、`with_allow_encoder_tradeoff(bool)` + getter | `allow_encoder_tradeoff` 默认 false；`max_memory_bytes` 为单操作窗口硬上限 |
+| `PlanReason` | `Enabled { threads }`、`DisabledByPolicy`、`DisabledByPowerOrThermal`、`DisabledByCpu`、`DisabledByMemory`、`DisabledByWorkloadSize`、`DisabledBySingleTask`、`DisabledByStorePack`；`is_enabled()` | 固定优先级见下 |
+| `ExecutionPlan` | `sequential(reason)`、`multithreading()`、`read()`、`write()`、`reason()`、`suggested_xz_profile()`、`explain() -> String` | 返回 `ReadOptions`/`WriteOptions`（未启用的一侧为 `sequential()`）；`explain()` 为不泄露设备细节的英文原因文案 |
+
+**规划规则（P2 当前冻结实现口径）**：
+
+- 参数校验 `E_ARG`：`logical_cpus == 0`、`physical_cpus == Some(0)`、`Fixed { threads: 0 }`、`Fixed max_inflight_mem_kib == Some(0)`、`max_threads == Some(0)`、`max_memory_bytes == Some(0)`。
+- 优先级：`InvalidArg`（错误）→ `Off` / 任意模式 `max_threads == Some(1)` → `DisabledByPolicy` → `Fixed` 结果 → Auto：`DisabledByPowerOrThermal` → `DisabledByCpu` → `DisabledBySingleTask` → `DisabledByWorkloadSize` → `DisabledByStorePack` → `DisabledByMemory` → `Enabled`。
+- **Auto**：省电/热节流先关闭；`effective_cpus = physical_cpus.map(min(logical, physical)).unwrap_or(logical)`，`cpu_cap = max(1, effective_cpus - reserve_cores)`，`<=1` 关闭；Pack 估算帧数 `<=1`（`estimated_frames` 优先，否则按 `ceil(input_bytes / 帧上限)`）或读操作 `estimated_bricks <= 1` → 单任务关闭；`input_bytes < AUTO_MIN_INPUT_BYTES = 8 MiB` → `DisabledByWorkloadSize`；Pack 纯 `Store` 且非竞争 → `DisabledByStorePack`；读侧纯 `Store` 且非竞争仅 `SataSsd`/`Nvme` 允许启用，其余存储类型返回 `DisabledByStorePack`（压缩型读操作不因存储类型关闭）；预算默认 Pack 256 MiB / 读 96 MiB，可用内存已知时再取 `available_memory_bytes / 1024 / 4`（`AUTO_MEMORY_DIVISOR = 4`），并与 `policy.max_memory_bytes` 取最小；写预留用 `write_task_reserve_kib_parts`（Hint codec 缺失按最坏 XZ Max 8 MiB），读预留 `single_brick_limit_kib(24 MiB) = 24,576 KiB`；`planned = effective_slot_cap(min(cpu_cap, policy.max_threads, 64), 操作 MAX 槽, budget, reserve)`；预算不足 2 槽或 `planned <= 1` → `DisabledByMemory`，否则 `Enabled { threads: planned }` 并只填充对应一侧的 `WriteOptions`/`ReadOptions`（预算为实际生效 `budget_kib`）。
+- **Fixed**：显式覆盖电源/热/CPU/大小启发式；唯一例外 `Pack && Store && !compete` → `DisabledByStorePack`；仍受 `policy.max_threads`、请求 `threads`、64 槽、预算（默认操作窗口或显式 `max_inflight_mem_kib`，再被 `policy.max_memory_bytes` 与设备 1/4 可用内存上限夹取）约束；上限 ≤1 时按策略/显式 1 线程归 `DisabledByPolicy`、预算不足 2 槽归 `DisabledByMemory`。
+- `suggested_xz_profile`：仅当 `allow_encoder_tradeoff == true`、`operation == Pack`、`codec == Some(Xz)` 且 Hint 的 `xz_profile` 为 `None` 或 `Some(Max)` 时返回 `Some(Balanced)`；其它情况 `None`。它只是建议，调用方不写回时归档字节不变。
+- 每个 `ExecutionPlan` 是**单操作**预算；同一进程并发多个操作时各计划预算会叠加，应用层需自行串行化重任务或收紧 `max_memory_bytes`/`max_threads`。CLI 未新增 `--threads auto`，`pakt pack --threads N` 仍为显式整数参数，默认 `threads = 1`。
+
+```rust
+use pakt_engine::{
+    pack_paths_with_control_and_write_options,
+    tuning::{plan_execution, DeviceProfile, ExecutionPolicy, WorkloadHint, WorkloadOperation},
+    Codec, OperationControl, PackOptions, Secret,
+};
+
+let device = DeviceProfile::basic()
+    .with_available_memory(8 * 1024 * 1024 * 1024)
+    .with_power_saver(false);
+let workload = WorkloadHint::new(WorkloadOperation::Pack)
+    .with_codec(Codec::Xz)
+    .with_input_bytes(512 * 1024 * 1024);
+let plan = plan_execution(&device, &workload, &ExecutionPolicy::auto())?;
+let options = PackOptions { codec: Codec::Xz, ..Default::default() };
+let summary = pack_paths_with_control_and_write_options(
+    out_path, &inputs, Secret::Plaintext, &options, &plan.write, OperationControl::default(),
+)?;
+println!("{}", plan.explain());
+```
+
+解压/校验：把 `plan.read` 写入 `ExtractOptions { read: plan.read, ..Default::default() }` 或传给 `verify_archive_source_with_options`；push 写入用 `PushArchiveWriter::new_with_write_options(..., &plan.write)`。`WorkloadHint::for_pack(&options, Some(total_bytes))` 可避免手工镜像 PackOptions 字段。
 
 ---
 
@@ -682,8 +730,9 @@ pub struct PaktError {
 20. **写侧统一多线程 P1（2026-12-26，本地实验分支）**：新增公开 `WriteOptions`（`#[non_exhaustive]`，构造器/getter）、`pack_paths_with_write_options`、`pack_paths_with_control_and_write_options`、`PushArchiveWriter::new_with_write_options` 与 CLI `pakt pack [--threads N]`；内部新增 `frame_window.rs` 有界动态有序窗口，以完整 `encode_data_frame` 帧任务为统一工作单元覆盖 PaktLZ FAST/HC、Zstd、XZ、`--compete`，worker 只做纯帧编码，协调线程独占归档状态并按提交顺序接收结果（错误顺序与单线程一致，高 seq 错误不抢先）；`threads=1`/缺省仍走原同步路径零额外调度，纯 `STORE`（`codec == Store && !compete`）即使 `threads > 1` 也旁路不建窗口。调用方需知：
     - `encode_m1_frame_with_dict_profile` 增加空过滤链零拷贝快路径（空过滤直接以 `raw` 作为编码输入，不再复制整帧；字节由单测锁定一致）；worker panic 映射 `E_FORMAT`，线程拉起失败清理已建线程并返回 `E_LOCAL_BUDGET`，`FrameWindow` Drop 置 closed、清空队列并 join，不 detach；窗口槽位/任务结构由内部 `frame_window.rs` 管理，不把线程锁逻辑堆入 `stream.rs`。
     - 固定元数据/清单时 `threads > 1` 与 `threads = 1` 归档逐字节一致（覆盖 PaktLz/Zstd/Xz Fast/`Store+compete` 单测），不改变冻结格式、`vectors/v0..v9`、22 个错误码、默认 codec/档位/过滤/加密参数与 `Cargo.lock`；无新依赖、无 `unsafe`、无 async runtime/全局线程池/work-stealing/帧内并行/运行中途扩缩线程/隐式跑分。
-    - 桌面写窗口预算 `DESKTOP_WRITE_WINDOW_BUDGET_KIB = 256 MiB` 与单帧预留估算（`write_task_reserve_kib` / `encoder_workspace_upper_kib`：raw、过滤副本、输出/最佳候选、编码器工作集、探测 scratch、分配余量）为**暂定保守值**，P0 峰值实测（RSS/堆探针）尚未做，常数表尚未冻结；预算不是严格 RSS 上限，只限制窗口内任务峰值预留之和。`threads` 只是上限，实际槽数受预算/64 槽限制，预算只够 1 槽时自动回退同步路径。
-    - 当前仅 P1 并发机制与显式 API；P2 `tuning` 设备自适应规划器（`DeviceProfile`/`WorkloadHint`/`ExecutionPolicy`/`ExecutionPlan`/`PlanReason`/`plan_execution`）、P3 封砖流水线/scratch 复用/feeder 预读/统计快照、P4 单砖多帧并行均未实现。未推送/未发版，Opakt 继续 pin crates.io `0.0.0-preview.2` 不受影响。
+    - 桌面写窗口预算 `DESKTOP_WRITE_WINDOW_BUDGET_KIB = 256 MiB` 与单帧预留估算已由 P0 实测冻结（见 §9 #21 与 §6.4）：`write_task_reserve_kib` 按 raw、过滤副本、输出/最佳候选、编码器工作集、探测 scratch、分配余量与固定开销计算；预算不是严格 RSS 上限，只限制窗口内任务峰值预留之和。`threads` 只是上限，实际槽数受预算/64 槽限制，预算只够 1 槽时自动回退同步路径。
+    - P1 本身仅交付并发机制与显式 API；P2 `tuning` 与 P0 实测冻结随后续小节 #21 落地，P3 封砖流水线/scratch 复用/feeder 预读/统计快照、P4 单砖多帧并行仍未实现。未推送/未发版，Opakt 继续 pin crates.io `0.0.0-preview.2` 不受影响。
+21. **P0 单帧峰值实测冻结与 P2 `tuning` 设备自适应 API（2026-12-26，本地实验分支）**：P0 在 Windows 本机（i5-10400、Rust 1.100.1、release、`--plaintext --no-progress --threads 1`）对约 8 MiB 结构化可压文本 fixture 用 `GetProcessMemoryInfo.PeakWorkingSetSize` 做 2 次短测：`store` 32,078 KiB、`paktlz` 24,212 KiB、`zstd` 12,912 KiB、`xz max` 91,528 KiB、`xz balanced` 58,706 KiB、`xz fast` 58,504 KiB、`--compete` 54,956 KiB。关键发现：`lzma2_get_memory_usage(dict)` 实测是**解码器**口径（1/4/8/16/32 MiB 字典仅 1,128/4,200/8,296/16,488/32,872 KiB），不含 XZ 编码器 BT4/HC4 匹配查找表，旧 XZ 预留严重低估 Max 峰值。已按 `lzma-rust2` 编码器窗口 + `Hash234` + BT4/HC4 表重写 `xz_encoder_workspace_upper_kib`（profile-aware；`lzma2_get_memory_usage` 仅留解码路径），抽出 `frame_window::write_task_reserve_kib_parts` 作为单一预留来源，并在 `pipeline.rs` 统一 `effective_slot_cap`。冻结写预留：XZ Max 8 MiB 单任务 112,858 KiB（256 MiB→2 槽）、XZ Balanced/Fast 80,090 KiB（→3 槽）、`--compete` 4 MiB 61,146 KiB（→4 槽）、PaktLZ 4 MiB 22,228 KiB、Zstd 4 MiB 23,252 KiB；常数 `PROBE_SCRATCH_KIB=128`、`FIXED_FRAME_TASK_OVERHEAD_KIB=64`、非空过滤 `raw+1`、输出峰值非竞争 `raw+4`/竞争 `2*raw+4`、allocator `ceil(raw_kib/8)+16`；写窗口 256 MiB、读窗口 96 MiB、读单砖预留 24,576 KiB。P2 新增公开 `pakt_engine::tuning` 并在 crate 根导出 `plan_execution`、`DeviceProfile`、`StorageClass`、`WorkloadOperation`、`WorkloadHint`、`ConcurrencyMode`、`ExecutionPolicy`、`PlanReason`、`ExecutionPlan`：全部 `#[non_exhaustive]` + 私有字段 + 构造器/只读 getter，`plan_execution` 为纯函数，按 §6.11 固定优先级与规则规划（Auto 默认 8 MiB 小任务禁用、可用内存 1/4 上限、读侧纯 STORE 仅 `SataSsd`/`Nvme` 自动启用、`suggested_xz_profile` 仅在允许折衷且 XZ 档位为 `None`/`Max` 时建议 `Balanced` 且不改归档字节）；非法参数 `E_ARG`。调用方需知：预算只限窗口任务预留之和、不是进程 RSS 上限；`ExecutionPlan` 是单操作预算；P0 仅单帧短测，未覆盖多帧并行峰值/阶段耗时拆分/真实媒体矩阵，Auto 启发式阈值待 P3 前校准；未新增 CLI `--threads auto`、未改默认 `threads=1`、未改冻结格式/向量/22 错误码/默认 codec 档位过滤加密/`Cargo.lock`、无新依赖/无 unsafe；未推送/未发版。验证：`tuning.rs` 2 项单测（预留表精确值/顺序/profile 感知与自动槽位）、`tests/tuning_public_api.rs` 5 项集成测试（公共面与默认值、`E_ARG`、Auto 优先级与禁用分支、全 codec/上限夹取、Fixed 覆盖与硬上限）、`stream` 新增 Off/Auto/Fixed 归档字节一致单测与既有 pipeline 7 项均通过；按控制测试时长要求，本轮未跑 workspace 全量、CLI 长测试、WSL、fuzz 与 rustdoc。
 
 ---
 
@@ -708,13 +757,14 @@ pub struct PaktError {
 | `rekey.rs` / `rekey/history.rs` | 换密/换钥、世代链、硬链接无覆盖发布、`RekeyOptions`/`RekeySummary`/`ShredOldSlots` | 承诺（S3） |
 | `source.rs` | `BrickSource`、`MemorySource`、`FileSource`、内部 `is_source_io_error` | 承诺（除内部项） |
 | `pipeline.rs` | `ReadOptions` / `WriteOptions`、读写侧并发常量与读写调度窗口 | 承诺（除内部项） |
-| `frame_window.rs` | 写侧有界动态有序窗口、worker 线程管理与槽位 Drop 守卫、单帧预留估算 `write_task_reserve_kib` | 内部（不公开） |
+| `frame_window.rs` | 写侧有界动态有序窗口、worker 线程管理与槽位 Drop 守卫、单帧预留估算 `write_task_reserve_kib` / `write_task_reserve_kib_parts`（P0 冻结口径） | 内部（不公开） |
+| `tuning.rs` | 设备画像、工作负载提示、执行策略、`plan_execution` 纯函数与原因/计划类型（P2 设备性能自适应） | 公开模块 `pakt_engine::tuning` + 根导出常用类型 |
 | `layout.rs` | 静态布局校验、内部 `VerifyPhase` | 内部 |
 | `codec.rs` / `paktlz.rs` / `fec_writer.rs` | 压缩编解码、PaktLZ FAST、实验性 PaktLZ-HC（`0x02`，CLI 隐藏、`parse_cli` 拒绝）、FEC 写出 | 内部（`Codec`/`XzProfile`/`FecParams` 根导出值类型；`Codec::PaktLzHc` 为实验变体，见 §9 #14；XZ 档位见 §9 #17） |
 | `signature.rs` | 签名块封装/验证、内部 `seal_superblock`/`verify_signed_superblock` | 内部 |
 | `hexutil.rs` / `rand.rs` | 十六进制/随机字节小工具 | 内部 |
 | `testutil.rs` | 测试用夹具构建器（feature `testutil`，`#[doc(hidden)]`） | 内部 |
-| `tests/v0_public_api.rs` / `tests/s2_public_api.rs` / `tests/s3_public_api.rs` / `tests/keys_public_api.rs` / `tests/s4_public_api.rs` / `tests/write_options_public_api.rs` | 只走 crate 根导出的 v0/S2/S3/密钥文件/S4+push/写侧并发公共面集成测试 | 门禁 |
+| `tests/v0_public_api.rs` / `tests/s2_public_api.rs` / `tests/s3_public_api.rs` / `tests/keys_public_api.rs` / `tests/s4_public_api.rs` / `tests/write_options_public_api.rs` / `tests/tuning_public_api.rs` | 只走 crate 根导出的 v0/S2/S3/密钥文件/S4+push/写侧并发/设备自适应公共面集成测试 | 门禁 |
 
 `pakt-cli` 已无宿主实现：`fsutil.rs` 只是 `pakt_engine::host` 外壳；`cmd/` 只做参数解析、输出、退出码；`paths.rs` 是 CLI 路径/口令辅助；`error.rs` 做退出码映射。`pakt-conformance`/`pakt-fuzz` 的 repair/rekey/sign 断言已直接依赖 `pakt-engine`。
 
@@ -860,3 +910,4 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 | v1.16 | 2026-12-26 | XZ 系统化改造第二步（同分支 `experiment/xz-tuning`）：非竞争显式 `Codec::Xz` 对 `>64 KiB` 数据帧增加 64 KiB 前缀预检（64 KiB 字典、当前 `xz_profile`）与整帧 STORE 回退；仅完整 XZ 帧严格小于无过滤 STORE 帧才保留，平局归 STORE；`<=64 KiB` 小帧、`--compete`、其他 codec、纯编码器/`bench codec`、格式/读取端/向量不变。补 §6.6、§7、§9 #18 与 M3 勘误 E-M3-01.2.3，同步 README/预览报告/CLI 帮助/CHANGELOG，新增单元与公开 API 回退测试；未推送/发版。 |
 | v1.17 | 2026-12-26 | XZ 系统化改造第三步（同分支 `experiment/xz-tuning`）：`XzProfile::Balanced` 从初版 preset 3（Fast+HC4）重定义为 Normal 模式 + HC4 + `nice_len=32` + 自动深度（seed preset 5，字典按帧/样本覆盖），`Max`/`Fast`/默认档不变；`preset()` 返回种子 6/5/1。补 §6.6、§9 #19 与 M3 勘误 E-M3-01.2.4，同步 M1 勘误、README、CLI 帮助、rustdoc、预览报告与 CHANGELOG；补单测字段断言与三语料 CLI 短 A/B；格式/读取端/向量/API 字段不变，未推送/发版。 |
 | v1.18 | 2026-12-26 | 写侧统一多线程 P1（同分支 `experiment/xz-tuning`）：新增公开 `WriteOptions`/`DEFAULT_WRITE_THREADS`/`MAX_WRITE_SLOTS`/`DESKTOP_WRITE_WINDOW_BUDGET_KIB`、`pack_paths_with_write_options`、`pack_paths_with_control_and_write_options`、`PushArchiveWriter::new_with_write_options`、CLI `pakt pack --threads N`；内部 `frame_window.rs` 有界有序窗口、worker panic/拉起失败/Drop 收口、空过滤零拷贝快路径；`threads=1` 原路径、纯 STORE 旁路、固定元数据下多线程字节一致。补 §6.4/§6.6/§7/§9 #20/§10.1 与单测/公开 API/CLI 测试；写窗口预算与单帧预留仍为暂定值（P0 实测未做），P2 tuning/P3/P4 未实现，未推送/发版。 |
+| v1.19 | 2026-12-26 | P0 单帧峰值实测冻结 + P2 `pakt_engine::tuning` 设备性能自适应（同分支 `experiment/xz-tuning`）：修正 XZ 编码器工作集估算（`lzma2_get_memory_usage` 仅解码器口径，改用 profile-aware 窗口+Hash234+BT4/HC4 表），抽出 `write_task_reserve_kib_parts` 与 `effective_slot_cap`，冻结写/读预留常数（XZ Max 8 MiB 单任务 112,858 KiB→2 槽、Balanced/Fast 80,090 KiB→3 槽、compete 61,146 KiB→4 槽、PaktLZ 22,228 KiB、Zstd 23,252 KiB；写窗 256 MiB、读窗 96 MiB、读单砖 24,576 KiB）；新增公开模块 `tuning`（`plan_execution`/`DeviceProfile`/`StorageClass`/`WorkloadOperation`/`WorkloadHint`/`ConcurrencyMode`/`ExecutionPolicy`/`PlanReason`/`ExecutionPlan`，`#[non_exhaustive]`+私有字段+getter，纯函数规则见 §6.11）与测试 `tuning_public_api.rs`、Off/Auto/Fixed 字节一致单测；同步 §6.4/§6.6/§6.11/§9 #20/#21/§10.1、README、CHANGELOG、设计草案 §5.4.1 与实施进展。P0 仅单帧短测（2 次采样），未覆盖多帧峰值/阶段耗时/真实媒体；未加 CLI `--threads auto`，默认 `threads=1`，P3/P4 未实现，未推送/发版。 |
