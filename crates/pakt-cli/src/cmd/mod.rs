@@ -14,7 +14,7 @@ pub mod verify;
 
 use crate::archive::Secret;
 use crate::error::CliError;
-use crate::pipeline::ReadOptions;
+use crate::pipeline::{ReadOptions, WriteOptions};
 use pakt_crypto::identity::{decode_public_key_bech32, Identity, PUBLIC_KEY_LEN};
 use std::env;
 use std::fs;
@@ -185,4 +185,23 @@ pub(crate) fn parse_read_options(threads: Option<String>) -> Result<ReadOptions,
         return Err(CliError::arg("--threads must be a positive integer"));
     }
     Ok(ReadOptions::with_threads(threads))
+}
+
+/// Parse the optional `--threads N` value into write options. Absence keeps
+/// the historical single-thread path; explicit requests use the desktop write
+/// window budget and must be a positive decimal integer.
+pub(crate) fn parse_write_options(threads: Option<String>) -> Result<WriteOptions, CliError> {
+    let Some(text) = threads else {
+        return Ok(WriteOptions::sequential());
+    };
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(CliError::arg("--threads must be a positive integer"));
+    }
+    let threads: usize = text
+        .parse()
+        .map_err(|_| CliError::arg("--threads must be a positive integer"))?;
+    if threads == 0 {
+        return Err(CliError::arg("--threads must be a positive integer"));
+    }
+    Ok(WriteOptions::with_threads(threads))
 }

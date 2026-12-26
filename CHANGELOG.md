@@ -2,6 +2,21 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 写侧统一多线程 P1（2026-12-26，本地实验分支 `experiment/xz-tuning`）
+
+- **背景与范围**：按《三编码器统一多线程设计草案 v1》推进 P1：为写侧提供一套统一、有界、有序的帧并行机制，覆盖 PaktLZ FAST/HC、Zstd、XZ 与 `--compete`；纯 STORE 旁路；保留 `threads=1` 原同步路径。不改变冻结格式/向量/22 个错误码，不改默认 codec/档位/过滤/加密参数，无新依赖/无 `unsafe`/不改 `Cargo.lock`。
+- **公开 API 与 CLI**：
+  - 根导出 `WriteOptions`（`#[non_exhaustive]`，私有字段，`Default`/`sequential`/`with_threads`/`new`/`threads`/`max_inflight_mem_kib`/`validate`/`effective_slots`）与 `DEFAULT_WRITE_THREADS=1`、`MAX_WRITE_SLOTS=64`、`DESKTOP_WRITE_WINDOW_BUDGET_KIB=262_144`（暂定预算）；`threads == 0` 报 `E_ARG`，实际槽数受线程请求、64 槽与预算限制，预算只够 1 槽时自动走同步路径。
+  - 新增 `pack_paths_with_write_options`、`pack_paths_with_control_and_write_options`、`PushArchiveWriter::new_with_write_options`；既有 `pack_paths`/`pack_paths_with_control`/`PushArchiveWriter::new` 保持签名并转发到 `WriteOptions::sequential()`。CLI `pakt pack [--threads N]` 为薄封装，缺省/1 原路径，非法值/重复/缺值报 `E_ARG`。
+- **实现结构**：
+  - 新增内部 `crates/pakt-engine/src/frame_window.rs`：有界动态有序窗口（`Mutex`/`Condvar` 只保护队列/槽位状态）、`Arc<dyn FrameEncoder>` 纯帧编码、`pakt-pack-worker` 线程、`SlotGuard` Drop 守卫在异常退出时发布固定错误；worker panic 映射 `E_FORMAT`，线程拉起失败标记关闭并 join 已建线程、返回 `E_LOCAL_BUDGET`，`Drop` 置 closed、清空队列并 join，不 detach。
+  - `stream.rs`：`M1StreamingArchive` 新增 `write_options` 与懒创建 `frame_window`；`finalize_frame` 拆为同步编码 `finalize_frame_sync` 与统一结果接纳 `accept_encoded_frame`（原砖边界/预算/extent 逻辑原样移入，协调线程仍是唯一归档状态写者）；`submit_or_finalize_frame` 窗口满先排空最老帧，`finish` 先 drain 全部在途帧并关闭窗口。worker 只调用 `encode_data_frame`，不接触 writer/DEK/目录/Merkle/FEC/清单。
+  - 纯 STORE（`codec == Store && !compete`）有效并发 1、不创建 worker；`--compete` 不属于纯 STORE，仍进窗口。
+  - `archive.rs`：`encode_m1_frame_with_dict_profile` 增加空过滤链零拷贝快路径（直接借用 `raw` 作为编码输入），字节与原路径一致。
+  - 暂定内存口径：`encoder_workspace_upper_kib`（PaktLZ `2×raw+1024 KiB`、ZSTD `2×raw+2048 KiB`、XZ 按 `lzma2_get_memory_usage(字典)` 与字典取大 +2048 KiB，`compete` 取三者最大）与 `write_task_reserve_kib`（raw + 过滤峰值 + 输出/最佳候选峰值 + 编码器工作集 + 128 KiB 探测 scratch + 分配余量 + 固定开销）。**P0 峰值实测未做，常数表尚未冻结**；预算不是严格 RSS 上限。
+- **兼容与边界**：固定元数据/清单下 `threads > 1` 与 `threads = 1` 输出逐字节一致（单测覆盖 PaktLZ/Zstd/Xz Fast/`Store+compete`）；`vectors/v0..v9` 不变；P2 `tuning` 设备自适应、P3 STORE 封砖流水线/scratch 复用/feeder 预读/统计快照、P4 单砖多帧并行均未实现。本轮仅本地提交，未推送/未发版；Opakt 精确 pin crates.io `0.0.0-preview.2` 不受影响。
+- **验证（精简）**：新增 `frame_window` 4 项单测（乱序完成仍按序、worker panic 隔离、拉起失败清理、满/关窗口拒绝）、`stream` 2 项单测（四模式 `threads=1` vs `2` 字节一致、纯 STORE 不建窗口/压缩与竞争建窗口）、`tests/write_options_public_api.rs` 2 项公共面测试（常量/构造/校验/槽位；pack + push 新入口与 `threads=0` 拒绝），并更新 CLI 测试 `cli_threads_validate_and_match_single_thread_outputs` 覆盖 `pack --threads 2` 正向与 0/非数字/重复/缺值负向（Windows 通过）。已同步 README、开发指南 v1.18、设计草案实施进展与 CLI USAGE；按控制测试时长要求，未重跑 workspace 全量、WSL、fuzz、rustdoc 与 P0 内存探针。
+
 ## XZ `Balanced` 档重定义为 Normal+HC4 中间档（2026-12-26，本地实验分支）
 
 - **背景**：前两步已抽离 `XzProfile`/`--xz-profile` 并为显式 XZ 加上不可压帧 STORE 回退；但初版 `Balanced`=preset 3 实际走 Fast 模式 + HC4，与 `Max`（Normal BT4 nice_len 64）之间速度/压缩率跨度过大，且旧重复日志语料体积代价曾到 +78%，而 `Fast` 与旧 `Balanced` 又相距较近。需要补一个保持 Normal 最优解析、用更便宜匹配器的真正中间档。

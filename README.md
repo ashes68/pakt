@@ -14,8 +14,8 @@ Pakt 是一个离线归档格式与命令行工具：把文件和目录打成单
 - **压缩与过滤器**：默认 PaktLZ FAST（非竞争下大于 64 KiB 的数据帧会自动做 64 KiB STORE 预检与回退，压不动的帧直接按 STORE 存储）；另支持 STORE、Zstd、XZ（显式 `--codec xz` 对大于 64 KiB 的帧同样先做 64 KiB 预检与整帧 STORE 回退；默认 preset 6（Normal BT4），`--codec xz` 或 `--compete` 下可用 `--xz-profile max|balanced|fast` 选择编码策略（`balanced`=Normal HC4 `nice_len=32` 中间档，`fast`=preset 1 Fast HC4），码流与读取端不变）与逐帧竞争选择（竞争统一 4 MiB 帧，大于 64 KiB 的帧先做 64 KiB 样本探测，所有候选样本都压不过 STORE 时直接写 STORE、不再整帧编码）；支持强制预压缩过滤器、字典与固实组。
 - **加密与签名**：口令或收件人公钥加密；可选 Ed25519 + ML-DSA-65 双算法归档签名。
 - **完整性与修复**：BLAKE3 链与逐砖 AEAD；可选 FEC 冗余与 `pakt repair` 原地修复；`pakt rekey` 支持换密换钥。
-- **CLI 体验**：7 个长耗时命令支持进度条与 Ctrl+C / Ctrl+Break 协作式取消（退出码 130），进度只写 stderr，不污染 stdout。
-- **Rust 库 API**：`pakt-engine` 提供读侧、写侧、提取、签名、修复、换钥、密钥文件、进度/取消与 push 式流写入器；仅支持 64 位目标，最低 Rust `1.92`。
+- **CLI 体验**：7 个长耗时命令支持进度条与 Ctrl+C / Ctrl+Break 协作式取消（退出码 130），进度只写 stderr，不污染 stdout；`pakt pack --threads N` 可选启用写侧帧并行。
+- **Rust 库 API**：`pakt-engine` 提供读侧、写侧、提取、签名、修复、换钥、密钥文件、进度/取消与 push 式流写入器；写侧支持公开 `WriteOptions`/`pack_paths_with_write_options`/`PushArchiveWriter::new_with_write_options`；仅支持 64 位目标，最低 Rust `1.92`。
 - **实验与预研边界**：`Codec::PaktLzHc`（`0x02`）是实验性变体（CLI 不暴露、不推荐新归档）；PaktCM 仍是独立预研线，未纳入当前默认能力。
 
 ## 快速上手（CLI）
@@ -31,6 +31,8 @@ Set-Content -Path hello.txt -Value 'Hello, Pakt' -Encoding UTF8
 ```
 
 示例使用不加密的 `--plaintext`。普通 `pack` 默认使用 PaktLZ FAST；需要不压缩时显式传入 `--codec store`。其他命令见 `pakt --help`。
+
+写侧并行（P1，本地实验分支）：`pakt pack --threads N`（省略或 `1` 保持原单线程路径）把完整数据帧编码放入有界有序工作窗口，协调线程仍独占归档状态、按提交顺序接收结果并封砖写盘。支持 PaktLZ FAST/HC、Zstd、XZ 与 `--compete`，固定元数据/清单时与单线程归档**逐字节一致**；纯 STORE（`--codec store` 且未开 `--compete`）没有帧级并行收益，会直接旁路而不启动 worker。`--threads` 必须为正整数，缺值/重复/非法返回 `E_ARG`（退出码 2）。桌面写窗口预算与单帧内存预留目前是暂定保守值，待 P0 峰值实测后冻结；当前不支持异步运行时或运行中途改线程数，架构细节见 [三编码器统一多线程设计草案 v1](docs/三编码器统一多线程设计草案-v1.md)。
 
 关于已经压缩过的视频/图片等大文件：无损压缩本来就压不动 H.264/H.265/AV1 或 JPEG 的内部码流，但非竞争 PaktLZ 会自动避免“白忙一场”——大于 64 KiB 的数据帧先取前 64 KiB 做 PaktLZ 预检，采样压不小就直接写 STORE 帧、跳过整帧 PaktLZ 编码；预检通过的再比较完整帧大小，只有严格小于 STORE 才保留 PaktLZ（平局也归 STORE）。因此视频帧体不会再因压缩而膨胀，实测整包体积都比纯 STORE 更小（相对原文件最多只剩容器对齐填充的极微量固定开销），打包耗时也贴近直接存储；≤64 KiB 小帧与显式 `--codec store/zstd` 规则不变。显式 `--codec xz` 对大于 64 KiB 的数据帧套用同样的 64 KiB 预检与整帧 STORE 回退（预检用 64 KiB 字典与当前 `--xz-profile`；完整 XZ 帧严格小于 STORE 帧才保留，平局归 STORE），≤64 KiB 小帧仍直接走 XZ。`--compete`（竞争模式）自 2026-12-26 起改用 4 MiB 帧，让 PaktLZ、Zstd、XZ 都参与每帧竞争；超过 64 KiB 的帧先以 64 KiB 样本比较 STORE 与各非 STORE 候选，若没有任何候选的样本帧严格小于 STORE 样帧，就直接写 STORE 帧、不再整帧运行 Zstd/XZ/PaktLZ（平局同样归 STORE）。这样视频/图片开竞争也不会再像旧版那样慢几十倍，可压数据仍逐帧挑选更小的候选。若明确只存视频并追求最短打包时间，仍可直接加 `--codec store`。
 
@@ -59,7 +61,7 @@ pakt-engine = { path = "../pakt/crates/pakt-engine" }
 `pakt-engine` 的公开面覆盖：
 
 - **读侧**：`inspect_archive_source`、`verify_archive_source_with_options`、`ArchiveReader`（列成员与按成员流式读取）。
-- **写侧与提取**：`pack_paths`、`PackOptions`、`extract_archive`、`ExtractOptions`，以及 `host` 模块（原子写、临时文件、时间/权限映射、CSPRNG）。
+- **写侧与提取**：`pack_paths`、`pack_paths_with_write_options`、`PushArchiveWriter::new_with_write_options`、`WriteOptions`、`PackOptions`、`extract_archive`、`ExtractOptions`，以及 `host` 模块（原子写、临时文件、时间/权限映射、CSPRNG）。
 - **签名、修复与换钥**：`sign_archive`、`repair_keyed` / `repair_no_key`、`rekey_archive` / `write_rekey_archive`。
 - **密钥文件**：`keygen_identity` / `keygen_signing_key`、`read_identity_key` / `read_signing_key`、`Identity`。
 - **进度与取消**：`ProgressObserver`、`CancelToken`、`OperationControl` 与各 `*_with_control` 入口；取消返回 `EngineError::Cancelled`。

@@ -6,6 +6,7 @@ use crate::codec::{M1Codec, XzProfile};
 use crate::error::EngineError;
 use crate::fec_writer::FecParams;
 use crate::host;
+use crate::pipeline::WriteOptions;
 use crate::stream::{
     decide_dict_auto, train_shared_dictionary, DictAutoDecision, M1ArchivePlan, M1StreamEntry,
     M1StreamMeta, M1StreamingArchive, DICT_TRAIN_CORPUS_CAP,
@@ -173,11 +174,30 @@ pub fn pack_paths(
     secret: Secret<'_>,
     options: &PackOptions,
 ) -> Result<PackSummary, EngineError> {
-    pack_paths_with_control(
+    pack_paths_with_control_and_write_options(
         out_path,
         inputs,
         secret,
         options,
+        WriteOptions::sequential(),
+        crate::control::OperationControl::default(),
+    )
+}
+
+/// Path-based packing with an explicit [`WriteOptions`] concurrency setting.
+pub fn pack_paths_with_write_options(
+    out_path: &Path,
+    inputs: &[impl AsRef<Path>],
+    secret: Secret<'_>,
+    options: &PackOptions,
+    write_options: WriteOptions,
+) -> Result<PackSummary, EngineError> {
+    pack_paths_with_control_and_write_options(
+        out_path,
+        inputs,
+        secret,
+        options,
+        write_options,
         crate::control::OperationControl::default(),
     )
 }
@@ -199,9 +219,29 @@ pub fn pack_paths_with_control(
     options: &PackOptions,
     control: crate::control::OperationControl<'_>,
 ) -> Result<PackSummary, EngineError> {
+    pack_paths_with_control_and_write_options(
+        out_path,
+        inputs,
+        secret,
+        options,
+        WriteOptions::sequential(),
+        control,
+    )
+}
+
+/// Path-based packing with both explicit [`WriteOptions`] and S4 control.
+pub fn pack_paths_with_control_and_write_options(
+    out_path: &Path,
+    inputs: &[impl AsRef<Path>],
+    secret: Secret<'_>,
+    options: &PackOptions,
+    write_options: WriteOptions,
+    control: crate::control::OperationControl<'_>,
+) -> Result<PackSummary, EngineError> {
     use crate::control::ProgressPhase;
 
     control.check()?;
+    write_options.validate()?;
     if inputs.is_empty() {
         return Err(EngineError::arg("at least one input path is required"));
     }
@@ -303,7 +343,7 @@ pub fn pack_paths_with_control(
     );
     let signed = options.signing_key.is_some();
     let summary = host::write_new_atomic_stream(out_path, None, |file| {
-        let mut streaming = M1StreamingArchive::new_with_plan(
+        let mut streaming = M1StreamingArchive::new_with_plan_and_write_options(
             file,
             &entries,
             &pack_options,
@@ -316,6 +356,7 @@ pub fn pack_paths_with_control(
                 signing_key: options.signing_key.as_ref(),
             },
             plan,
+            write_options,
         )?;
         let mut buf = vec![0u8; STREAM_READ_BUF];
         let mut fed = 0u64;

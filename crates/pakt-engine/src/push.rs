@@ -13,6 +13,7 @@ use crate::control::engine_from_stream;
 use crate::error::EngineError;
 use crate::host;
 use crate::pack::{PackOptions, PackSummary};
+use crate::pipeline::WriteOptions;
 use crate::stream::{M1ArchivePlan, M1StreamEntry, M1StreamMeta, M1StreamingArchive};
 use pakt_spec::frame::FilterChain;
 use std::io::{Read, Write};
@@ -110,6 +111,18 @@ impl<W: Write> PushArchiveWriter<W> {
         secret: crate::archive::Secret<'_>,
         options: &PackOptions,
     ) -> Result<Self, EngineError> {
+        Self::new_with_write_options(writer, entries, secret, options, WriteOptions::sequential())
+    }
+
+    /// Create a streaming writer with explicit [`WriteOptions`] concurrency.
+    pub fn new_with_write_options(
+        writer: W,
+        entries: &[PackEntry],
+        secret: crate::archive::Secret<'_>,
+        options: &PackOptions,
+        write_options: WriteOptions,
+    ) -> Result<Self, EngineError> {
+        write_options.validate()?;
         if entries.is_empty() {
             return Err(EngineError::arg("at least one entry is required"));
         }
@@ -160,7 +173,7 @@ impl<W: Write> PushArchiveWriter<W> {
             fec: options.fec,
             ..M1ArchivePlan::default()
         };
-        let inner = M1StreamingArchive::new_with_plan(
+        let inner = M1StreamingArchive::new_with_plan_and_write_options(
             writer,
             &stream_entries,
             &pack_options,
@@ -173,6 +186,7 @@ impl<W: Write> PushArchiveWriter<W> {
                 signing_key: options.signing_key.as_ref(),
             },
             plan,
+            write_options,
         )
         .map_err(crate::control::engine_from_pakt)?;
         Ok(Self {

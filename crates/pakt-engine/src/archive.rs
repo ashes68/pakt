@@ -736,10 +736,17 @@ pub(crate) fn encode_m1_frame_with_dict_profile(
     dict_ref: u64,
     xz_profile: XzProfile,
 ) -> Result<Vec<u8>, PaktError> {
-    let mut filtered = raw.to_vec();
-    pakt_filters::apply_chain(&filters, &mut filtered)?;
+    let mut filtered = if filters.is_empty() {
+        None
+    } else {
+        Some(raw.to_vec())
+    };
+    if let Some(buffer) = filtered.as_mut() {
+        pakt_filters::apply_chain(&filters, buffer)?;
+    }
+    let body_input = filtered.as_deref().unwrap_or(raw);
     let body =
-        encode_frame_body_with_dict_profile(codec, &filtered, max_frame_raw, dict, xz_profile)?;
+        encode_frame_body_with_dict_profile(codec, body_input, max_frame_raw, dict, xz_profile)?;
     let raw_len = u64::try_from(raw.len()).map_err(|_| format_err("frame raw length overflow"))?;
     let body_len =
         u64::try_from(body.len()).map_err(|_| format_err("frame body length overflow"))?;

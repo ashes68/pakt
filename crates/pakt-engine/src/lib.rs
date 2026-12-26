@@ -136,6 +136,19 @@
 //!   archive. Directory extraction keeps members already renamed into place
 //!   and returns them in [`ExtractFailure::report`]; `ArchiveReader::
 //!   stream_file_with_control` may leave bytes already written to `out`.
+//! * Write-side frame concurrency is opt-in via [`WriteOptions`] and the
+//!   `*_with_write_options` / [`PushArchiveWriter::new_with_write_options`]
+//!   entry points (`pakt pack --threads N` is a thin wrapper). A bounded
+//!   ordered window (`frame_window.rs`) runs complete pure frame encodes on
+//!   `pakt-pack-worker` threads while the coordinator remains the only writer
+//!   of archive state; results and errors are consumed strictly in submission
+//!   order. The default and `threads = 1` keep the original synchronous path;
+//!   pure STORE (`codec == Store && !compete`) bypasses the frame window even
+//!   when `threads > 1`. For fixed metadata/manifest, `threads > 1` produces
+//!   byte-identical archives to `threads = 1`. The desktop write-window budget
+//!   and per-task reservation are provisional until P0 allocation measurements
+//!   freeze the table; this layer does not change codecs, profiles, filters,
+//!   encryption, frozen format/vectors, or error codes.
 
 #![forbid(unsafe_code)]
 
@@ -160,6 +173,7 @@ pub mod signature;
 pub mod source;
 pub mod stream;
 
+mod frame_window;
 mod rand;
 
 #[cfg(any(test, feature = "testutil"))]
@@ -179,13 +193,19 @@ pub use keys::{
     keygen_identity, keygen_signing_key, read_identity_key, read_signing_key, IdentityKeySummary,
     SigningKeySummary,
 };
-pub use pack::{pack_paths, pack_paths_with_control, PackOptions, PackSummary};
+pub use pack::{
+    pack_paths, pack_paths_with_control, pack_paths_with_control_and_write_options,
+    pack_paths_with_write_options, PackOptions, PackSummary,
+};
 pub use pakt_crypto::identity::Identity;
 pub use pakt_crypto::signature::SigningKeyPair;
 pub use pakt_spec::error::{ErrorCode, PaktError};
 pub use pakt_spec::frame::FilterSpec;
 pub use pakt_spec::name_policy::{NAME_POLICY_LOOSE, NAME_POLICY_PORTABLE};
-pub use pipeline::{ReadOptions, DEFAULT_READ_THREADS, DESKTOP_READ_WINDOW_BUDGET_KIB};
+pub use pipeline::{
+    ReadOptions, WriteOptions, DEFAULT_READ_THREADS, DEFAULT_WRITE_THREADS,
+    DESKTOP_READ_WINDOW_BUDGET_KIB, DESKTOP_WRITE_WINDOW_BUDGET_KIB, MAX_WRITE_SLOTS,
+};
 pub use push::{PackEntry, PushArchiveWriter};
 pub use rekey::{
     rekey_archive, rekey_archive_with_control, write_rekey_archive,

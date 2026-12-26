@@ -316,6 +316,35 @@ fn xz_encoder_dict_size(max_frame_raw: u32) -> u32 {
     dict.min(XZ_MAX_DICT_SIZE)
 }
 
+/// Conservative write-side encoder working-set ceiling in KiB. Values are
+/// provisional until the P0 peak-allocation probe freezes the table; the
+/// formula intentionally over-reserves rather than under-counting worker
+/// memory. `compete` takes the max across eligible codecs because candidates
+/// are encoded sequentially inside one worker.
+pub(crate) fn encoder_workspace_upper_kib(
+    codec: M1Codec,
+    max_frame_raw: u32,
+    compete: bool,
+) -> u64 {
+    let raw_kib = u64::from(max_frame_raw.min(MAX_FRAME_RAW)).div_ceil(1024);
+    let paktlz = raw_kib.saturating_mul(2).saturating_add(1024);
+    let zstd = raw_kib.saturating_mul(2).saturating_add(2048);
+    let xz_dict = xz_encoder_dict_size(max_frame_raw);
+    let xz =
+        u64::from(lzma2_get_memory_usage(xz_dict).max(xz_dict.div_ceil(1024))).saturating_add(2048);
+    let selected = if compete {
+        paktlz.max(zstd).max(xz)
+    } else {
+        match codec {
+            M1Codec::Store => 0,
+            M1Codec::PaktLz | M1Codec::PaktLzHc => paktlz,
+            M1Codec::Zstd => zstd,
+            M1Codec::Xz => xz,
+        }
+    };
+    selected.saturating_add(raw_kib)
+}
+
 fn encode_xz(raw: &[u8], max_frame_raw: u32, xz_profile: XzProfile) -> Result<Vec<u8>, PaktError> {
     let dict_size = xz_encoder_dict_size(max_frame_raw);
     let encoded = match xz_first_pass_limit(raw.len() as u64, dict_size) {

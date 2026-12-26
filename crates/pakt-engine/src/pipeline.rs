@@ -25,6 +25,89 @@ pub fn single_brick_limit_kib(declared_max_decoder_mem_kib: u32) -> u64 {
     ))
 }
 
+/// Default write concurrency for path-based and push-based packing.
+pub const DEFAULT_WRITE_THREADS: usize = 1;
+/// Upper bound on effective in-flight write frame slots.
+pub const MAX_WRITE_SLOTS: usize = 64;
+/// Desktop write window budget when `--threads > 1` (256 MiB, provisional
+/// until P0 peak-allocation measurements freeze the reserve table).
+pub const DESKTOP_WRITE_WINDOW_BUDGET_KIB: u64 = 262_144;
+
+/// Runtime options for the parallel write path.
+///
+/// `threads` is a requested ceiling; the effective ordered-window slot count
+/// is further limited by `max_inflight_mem_kib`, the per-task reserve, and
+/// [`MAX_WRITE_SLOTS`]. `WriteOptions::default()` and
+/// [`WriteOptions::sequential`] both keep the historical single-thread path.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteOptions {
+    threads: usize,
+    max_inflight_mem_kib: u64,
+}
+
+impl Default for WriteOptions {
+    fn default() -> Self {
+        Self::sequential()
+    }
+}
+
+impl WriteOptions {
+    /// Sequential options used by existing library entry points.
+    pub const fn sequential() -> Self {
+        Self {
+            threads: DEFAULT_WRITE_THREADS,
+            max_inflight_mem_kib: DESKTOP_WRITE_WINDOW_BUDGET_KIB,
+        }
+    }
+
+    /// Requested concurrency ceiling sharing the desktop write budget.
+    pub const fn with_threads(threads: usize) -> Self {
+        Self {
+            threads,
+            max_inflight_mem_kib: DESKTOP_WRITE_WINDOW_BUDGET_KIB,
+        }
+    }
+
+    /// Explicit concurrency and window memory ceiling in KiB.
+    pub const fn new(threads: usize, max_inflight_mem_kib: u64) -> Self {
+        Self {
+            threads,
+            max_inflight_mem_kib,
+        }
+    }
+
+    /// Requested thread ceiling.
+    pub const fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Window memory ceiling in KiB.
+    pub const fn max_inflight_mem_kib(&self) -> u64 {
+        self.max_inflight_mem_kib
+    }
+
+    /// Validate runtime options before any archive state is created.
+    pub fn validate(&self) -> Result<(), PaktError> {
+        if self.threads == 0 {
+            return Err(PaktError::new(ErrorCode::Arg, "threads must be at least 1"));
+        }
+        Ok(())
+    }
+
+    /// Effective ordered-window slot count for a single-frame working-memory
+    /// reservation of `reserve_kib`. Zero threads yields zero slots; otherwise
+    /// the result is at least 1 and at most [`MAX_WRITE_SLOTS`].
+    pub fn effective_slots(&self, reserve_kib: u64) -> usize {
+        if self.threads == 0 {
+            return 0;
+        }
+        let reserve = reserve_kib.max(1);
+        let budget_slots = (self.max_inflight_mem_kib / reserve) as usize;
+        self.threads.min(MAX_WRITE_SLOTS).min(budget_slots).max(1)
+    }
+}
+
 /// Runtime options for the parallel read path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadOptions {

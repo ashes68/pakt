@@ -2461,22 +2461,50 @@ fn cli_threads_validate_and_match_single_thread_outputs() {
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr(&out).contains("E_ARG"));
     assert!(!bad_dir.exists());
-    let bad_archive = dir.path().join("bad.pakt");
+    let par_archive = dir.path().join("par.pakt");
     let out = run(
         &[
             "pack",
             "-o",
-            bad_archive.to_str().unwrap(),
+            par_archive.to_str().unwrap(),
             "--threads",
             "2",
+            "--codec",
+            "paktlz",
             "--plaintext",
             input.to_str().unwrap(),
         ],
         &[],
     );
-    assert_eq!(out.status.code(), Some(2));
-    assert!(stderr(&out).contains("E_ARG"));
-    assert!(!bad_archive.exists());
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = run(
+        &["verify", par_archive.to_str().unwrap(), "--plaintext"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    for (idx, bad_args) in [
+        vec!["--threads", "0"],
+        vec!["--threads", "abc"],
+        vec!["--threads", "2", "--threads", "3"],
+        vec!["--threads"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bad_archive = dir.path().join(format!("bad-{idx}.pakt"));
+        let mut args = vec!["pack", "-o", bad_archive.to_str().unwrap(), "--plaintext"];
+        args.extend(bad_args);
+        args.push(input.to_str().unwrap());
+        let out = run(&args, &[]);
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        assert!(stderr(&out).contains("E_ARG"), "{}", stderr(&out));
+        assert!(!bad_archive.exists());
+    }
+
+    let out = run(&["pack", "--help"], &[]);
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("[--threads N]"), "{}", stdout(&out));
 
     let out = run(&["verify", "--help"], &[]);
     assert!(out.status.success());

@@ -428,14 +428,15 @@ pub struct PaktError {
 - 偏移或长度越界建议返回 `E_TRUNCATED` 或 `E_FORMAT`（`MemorySource` 越界为 `E_FORMAT`）；`BrickSource::read_at` 的签名仍是 `PaktError`（v0 不变），S2 的 `EngineError::Io` 是操作层错误类别，不改变该 trait。
 - 调用方负责保证源长度稳定；`file_len` 参数由调用方传入，`ArchiveReader` 不会重新 stat。
 
-### 6.4 `ReadOptions`：并发上限与内存预算
+### 6.4 `ReadOptions` / `WriteOptions`：并发上限与内存预算
 
 - `ReadOptions::sequential()`：`threads = 1`，窗口预算 `DESKTOP_READ_WINDOW_BUDGET_KIB`（96 MiB）。既有单线程调用等价于 `Default`。
 - `ReadOptions::with_threads(n)`：请求最多 `n` 个在途砖解码，共享 96 MiB 预算。
 - `ReadOptions::new(threads, max_inflight_mem_kib)`：自定义预算，供低内存宿主（未来 Android）使用。
-- `effective_slots(total_bricks, single_brick_reserve_kib)`：`threads` 只是上限，实际并发受砖数、`MAX_READ_SLOTS = 64` 与预算约束，结果至少为 1（只要 `threads > 0` 且砖数 > 0）；`threads == 0` 在 `validate()` 报 `E_ARG`。
+- `ReadOptions::effective_slots(total_bricks, single_brick_reserve_kib)`：`threads` 只是上限，实际并发受砖数、`MAX_READ_SLOTS = 64` 与预算约束，结果至少为 1（只要 `threads > 0` 且砖数 > 0）；`threads == 0` 在 `validate()` 报 `E_ARG`。
 - 单砖预算来自归档超块 `max_decoder_mem_kib` 与编解码器上限（`pipeline::single_brick_limit_kib` 可查，属非承诺内部项）；调度器保证输出仍按清单 extent 顺序写到调用方 `out`。
 - `ReadOptions` 只承载并发上限与在途内存预算；进度回调与协作式取消通过独立的 `OperationControl`（`ProgressObserver` + `CancelToken`）传入各 `*_with_control` 入口（见 §6.10），`verify_archive_source_with_options` / `stream_file_with_options` 本身不接收控制参数。
+- **写侧对称项 `WriteOptions`（P1，本地实验分支）**：`sequential()`/`Default()` 为 `threads = 1`；`with_threads(n)` 共享暂定桌面预算 `DESKTOP_WRITE_WINDOW_BUDGET_KIB = 262_144` KiB（256 MiB）；`new(threads, max_inflight_mem_kib)` 自定义预算；`threads()`/`max_inflight_mem_kib()` 只读访问；`validate()` 对 `threads == 0` 报 `E_ARG`；`effective_slots(reserve_kib)` 受 `threads`、`MAX_WRITE_SLOTS = 64` 与预算约束，至少 1（`threads > 0` 时）。实际槽数还受按 codec/档位/帧上限计算的单帧峰值预留（`raw` + 过滤/输出副本 + 编码器工作集 + 探测 scratch + 分配余量，暂定保守值）限制；预算只够 1 槽时自动走原同步路径，不创建半满线程池。纯 `STORE`（`codec == Store && !compete`）即使 `threads > 1` 也旁路、不启动 worker。固定元数据/清单下 `threads > 1` 与 `threads = 1` 归档逐字节一致；不改变 codec/档位/过滤/加密参数或错误码。
 
 ### 6.5 函数与 `ArchiveReader` 细节
 
@@ -469,9 +470,13 @@ pub struct PaktError {
 | `NAME_POLICY_LOOSE` / `NAME_POLICY_PORTABLE` | `0` / `1` | 归档名称策略常量 |
 | `SigningKeyPair` | re-export 自 `pakt-crypto::signature::SigningKeyPair` | `generate()`、`from_file_bytes(&[u8])`、`fingerprint()`；文件生成/加载优先用 `keygen_signing_key`/`read_signing_key`（`PAKSIGN1`，80 B） |
 | `PackOptions` | 字段：`codec: Codec`（默认 `Store`）、`xz_profile: XzProfile`（默认 `Max`）、`compete: bool`、`content_hash: bool`（默认 `true`）、`filters: Vec<FilterSpec>`、`dict_auto: bool`、`isolate: bool`、`fec: Option<FecParams>`、`name_policy: u8`（默认 portable）、`signing_key: Option<SigningKeyPair>`；`Default` + 脱敏 `Debug`（只显示签名密钥指纹） | 写侧全部选项；后续新增字段走 `Default` 扩展（调用方用 `..Default::default()` 构造）。当 `codec == PaktLz && !compete` 时 >64 KiB 数据帧自动 STORE 预检/回退（见 §9 #15）；`compete` 时统一 4 MiB 帧并适用 >64 KiB 帧样本 STORE 快速退出（见 §9 #16）；`xz_profile` 作用于显式 `Xz` 与 `compete` 的 XZ 候选，显式 `Xz` 的 >64 KiB 帧还适用 `xz_profile` 驱动的样本预检与 STORE 回退（见 §9 #17/#18） |
+| `WriteOptions` | `#[non_exhaustive]`；私有字段 `threads: usize`、`max_inflight_mem_kib: u64`；`Default`、`sequential()`、`with_threads(n)`、`new(threads, budget)`、`threads()`、`max_inflight_mem_kib()`、`validate()`、`effective_slots(reserve_kib)` | 写侧并发上限与有界窗口预算（P1，预算与单帧预留暂定，待 P0 实测冻结）；`threads == 0` 报 `E_ARG` |
+| `DEFAULT_WRITE_THREADS` / `MAX_WRITE_SLOTS` / `DESKTOP_WRITE_WINDOW_BUDGET_KIB` | `1` / `64` / `262_144` KiB | 写侧默认并发、槽位上限与暂定桌面窗口预算 |
 | `PackSummary` | `archive_len`、`entry_count`、`total_bricks`、`data_bricks`、`manifest_brick`、`manifest_brick_count`、`logical_input_bytes`、`merkle_root`、`dictionary_bytes`、`dict_auto_fallback: Option<&'static str>`、`signed: bool` | 成功打包摘要；`dict_auto_fallback` 供调用方转发回退原因 |
 | `pack_paths` | `fn(out_path: &Path, inputs: &[impl AsRef<Path>], secret: Secret<'_>, options: &PackOptions) -> Result<PackSummary, EngineError>` | 收集路径（排序、NFC/loose、拒 symlink）、可选 dict auto 训练/FEC/签名，流式写入并原子发布；目标已存在 `E_PATH` |
-| `pack_paths_with_control` | 同 `pack_paths` 加 `control: OperationControl<'_>` | S4 受控路径打包：每 1 MiB 读取块检查取消并发 `Pack` 事件；取消清理临时文件、不创建目标 |
+| `pack_paths_with_write_options` | 同 `pack_paths` 加 `write_options: WriteOptions` | 显式写并发；先用 `WriteOptions::validate()` 校验，再走 `pack_paths_with_control_and_write_options` |
+| `pack_paths_with_control` | 同 `pack_paths` 加 `control: OperationControl<'_>` | S4 受控路径打包：每 1 MiB 读取块检查取消并发 `Pack` 事件；取消清理临时文件、不创建目标；固定使用 `WriteOptions::sequential()` |
+| `pack_paths_with_control_and_write_options` | 同 `pack_paths` 加 `write_options: WriteOptions` 与 `control: OperationControl<'_>` | 写并发与 S4 控制同时启用；CLI `pack --threads N` 的薄封装转发目标 |
 | `ExtractOptions` | 字段 `read: ReadOptions`（默认 `ReadOptions::sequential()`）；`Default` | 提取读取并发/预算 |
 | `ExtractedKind` | `File` / `Directory` | 提取结果条目类型 |
 | `ExtractedEntry` | `path: String`、`kind: ExtractedKind`、`bytes: u64` | 按清单/选择顺序成功落盘的条目 |
@@ -556,7 +561,7 @@ pub struct PaktError {
 | `rekey_archive_with_control` / `write_rekey_archive_with_control` | 同 S3 函数加 `OperationControl` | 受控 verify、64 KiB 复制检查发 `Rekey` 事件、提交前最终检查；路径版取消清理临时文件，通用版可能留部分输出 |
 | `repair_no_key_with_control` / `repair_keyed_with_control` | 同 S3 函数加 `OperationControl` | 临时副本/条带/64 KiB 循环检查发 `Repair` 事件；keyed 最终 verify 受控且提交前检查；取消清理临时副本、原档不变 |
 | `PackEntry` | 字段 `path`、`kind`（1 文件 / 2 目录）、`size`、`mode`、`mtime_ns`；`file(path, size, mtime_ns)`、`directory(path, mtime_ns)`、`with_mode(mode)` | push 写入前声明的清单条目；必须按 `path` 字节严格排序，目录 `size == 0` |
-| `PushArchiveWriter<W: Write>` | `new(writer, &[PackEntry], secret, &PackOptions)`、`begin_file`、`push_chunk`、`end_file`、`push_file(idx, &mut reader)`、`input_bytes()`、`emitted_brick_count()`、`finish() -> Result<(W, PackSummary), EngineError>` | 公开 push 流式写入器：从任意 `Read`/分块喂数据，无需输入路径；拒绝空 entries、`Secret::Identity` 与 `dict_auto`（`E_ARG`）；其余 `PackOptions` 能力（codec/compete/filters/FEC/内容哈希/名称策略/签名）沿用；调用方负责 sink 临时文件与发布，取消即停止 push 并丢弃 writer |
+| `PushArchiveWriter<W: Write>` | `new(writer, &[PackEntry], secret, &PackOptions)`（等价 `WriteOptions::sequential()`）、`new_with_write_options(..., WriteOptions)`、`begin_file`、`push_chunk`、`end_file`、`push_file(idx, &mut reader)`、`input_bytes()`、`emitted_brick_count()`、`finish() -> Result<(W, PackSummary), EngineError>` | 公开 push 流式写入器：从任意 `Read`/分块喂数据，无需输入路径；拒绝空 entries、`Secret::Identity`、`dict_auto` 与非法 `WriteOptions`（`E_ARG`）；其余 `PackOptions` 能力（codec/compete/filters/FEC/内容哈希/名称策略/签名）与写侧帧并行沿用；调用方负责 sink 临时文件与发布，取消即停止 push 并丢弃 writer |
 
 > **既有入口不变**：S3/S2 的无后缀函数保留原签名，内部调用对应 `*_with_control(..., OperationControl::default())`；v0 读 API 保持原返回类型。进度回调只做观察，不改变归档字节、错误码或确定性。
 >
@@ -572,7 +577,7 @@ pub struct PaktError {
 | `pakt verify ARCHIVE [--threads N] [--expect-root] [--trust]` | `verify_archive_source_with_options` | 根/指纹解析、`--trust` 信任判定、退出码、文本 |
 | `pakt list ARCHIVE` | `ArchiveReader::open` + `entries()` | 输出格式 |
 | `pakt extract ARCHIVE -C DIR MEMBER...` | `extract_archive`（安全 join、Windows loose 碰撞、原子写、mtime/mode 告警、`ExtractReport`） | 参数/口令解析、报告逐条打印、退出码 |
-| `pakt pack` | `pack_paths` + `PackOptions`（CLI 填默认 codec：无 `--compete` 时 `PaktLz` FAST 4 MiB；无 `--codec` 且 `--compete` 时 `Store`；显式 `--codec xz` 的 >64 KiB 帧适用 64 KiB 预检/STORE 回退，见 §9 #18；竞争模式统一 4 MiB 帧并启用 >64 KiB 帧样本 STORE 快速退出，见 §9 #16；`--xz-profile <max\|balanced\|fast>` 仅允许配 `--codec xz` 或 `--compete`，默认 `max`，见 §9 #17） | 参数解析、`--dedupe` no-op/冲突、`--dict auto` 回退 stderr 文案、stdout |
+| `pakt pack` | `pack_paths_with_control_and_write_options` + `PackOptions` + `WriteOptions`（CLI 填默认 codec：无 `--compete` 时 `PaktLz` FAST 4 MiB；无 `--codec` 且 `--compete` 时 `Store`；显式 `--codec xz` 的 >64 KiB 帧适用 64 KiB 预检/STORE 回退，见 §9 #18；竞争模式统一 4 MiB 帧并启用 >64 KiB 帧样本 STORE 快速退出，见 §9 #16；`--xz-profile <max\|balanced\|fast>` 仅允许配 `--codec xz` 或 `--compete`，默认 `max`，见 §9 #17；`--threads N` 省略/1 为原单线程，N>1 启用写侧帧并行/P1） | 参数解析、`--dedupe` no-op/冲突、`--dict auto` 回退 stderr 文案、stdout |
 | `pakt repair` / `pakt rekey` / `pakt sign` | `repair_no_key` / `repair_keyed`（`RepairOutcome`/`RepairMode`）、`rekey_archive`（`RekeyOptions`/`ShredOldSlots`）、`sign_archive`（`SignOptions`/`SignSummary`） | 参数解析与选项冲突、`--confirm`/`--no-key` 安全闸、密码文件读取、同路径参数检查顺序、无信息回显的报错、不可逆/降级警告、stdout/退出码 |
 | `pakt keygen` / `pakt sign-keygen` | `keygen_identity` / `keygen_signing_key`（`IdentityKeySummary`/`SigningKeySummary`） | 参数解析、重复/缺值/未知选项、stdout 公钥或指纹、退出码映射 |
 | 密钥文件加载（`--identity`/`--sign-key`/`--old-identity` 等） | `read_identity_key` / `read_signing_key` | 参数解析与口令文件/`PAKT_PASSWORD` 规则、CLI 退出码 |
@@ -674,6 +679,11 @@ pub struct PaktError {
 19. **`XzProfile::Balanced` 重定义为 Normal+HC4 中间档（2026-12-26，本地实验分支）**：初版 `Balanced`=preset 3（Fast 模式 + HC4）与 `Max`（Normal BT4 nice64）之间存在明显空档，且旧日志语料上体积代价曾达 +78%。多语料短探针比较了 Normal+BT4 preset 5/4 与 Normal+HC4（nice 32/64）后，选定 `Balanced`=Normal 模式 + HC4 匹配器 + `nice_len=32` + 自动深度（`depth_limit=0`，`lzma-rust2` 按 `4 + nice_len/4 = 12` 计算），以 preset 5 为种子、字典仍由帧/样本大小覆盖（与所有档位一致）；`Max`（preset 6 Normal BT4）与 `Fast`（preset 1 Fast HC4）不改。`preset()` 返回种子预设 6/5/1；新增内部 `xz_encoder_options` 统一构造并供单测断言字段。调用方需知：
     - 仅显式 `--xz-profile balanced` 的编码输出改变；仍写标准单 Block/LZMA2/CRC64 `.xz`，帧头/读取端/格式/向量/默认 `Max` 全不变，无新依赖/CLI 参数/公开字段，22 个错误码不变；`--compete` 默认仍 `Max`，只有显式 `balanced` 才改变 XZ 候选样本/整帧输出。本轮未推送/发版。
     - CLI 实测（Windows i5-10400、release、`--plaintext --no-progress`、热缓存、每档 n=3 中位，8 MiB 切片）：Rust 源码 `max` 2.456 s / 308,431 B、新 `balanced` 0.502 s / 337,103 B（+9.3% 字节，快 4.9×）、`fast` 0.247 s / 369,871 B（+19.9%，快 9.9×）；文档/文本 `max` 2.308 s / 971,983 B、新 `balanced` 1.131 s / 1,045,711 B（+7.6%，快 2.0×）、`fast` 0.425 s / 1,176,783 B（+21.1%，快 5.4×）；变化日志 `max` 4.260 s / 1,418,399 B、新 `balanced` 2.642 s / 1,471,647 B（+3.8%，快 1.6×）、`fast` 0.634 s / 1,799,327 B（+26.9%，快 6.7×）；同语料旧 `balanced`（preset 3）为 0.330 s / 345,295 B、0.683 s / 1,119,439 B、1.579 s / 1,741,983 B（新档在日志上比旧档小 15.5%、慢约 1.67×）。最终归档用新 `balanced` 打包后 `verify` 通过。
+20. **写侧统一多线程 P1（2026-12-26，本地实验分支）**：新增公开 `WriteOptions`（`#[non_exhaustive]`，构造器/getter）、`pack_paths_with_write_options`、`pack_paths_with_control_and_write_options`、`PushArchiveWriter::new_with_write_options` 与 CLI `pakt pack [--threads N]`；内部新增 `frame_window.rs` 有界动态有序窗口，以完整 `encode_data_frame` 帧任务为统一工作单元覆盖 PaktLZ FAST/HC、Zstd、XZ、`--compete`，worker 只做纯帧编码，协调线程独占归档状态并按提交顺序接收结果（错误顺序与单线程一致，高 seq 错误不抢先）；`threads=1`/缺省仍走原同步路径零额外调度，纯 `STORE`（`codec == Store && !compete`）即使 `threads > 1` 也旁路不建窗口。调用方需知：
+    - `encode_m1_frame_with_dict_profile` 增加空过滤链零拷贝快路径（空过滤直接以 `raw` 作为编码输入，不再复制整帧；字节由单测锁定一致）；worker panic 映射 `E_FORMAT`，线程拉起失败清理已建线程并返回 `E_LOCAL_BUDGET`，`FrameWindow` Drop 置 closed、清空队列并 join，不 detach；窗口槽位/任务结构由内部 `frame_window.rs` 管理，不把线程锁逻辑堆入 `stream.rs`。
+    - 固定元数据/清单时 `threads > 1` 与 `threads = 1` 归档逐字节一致（覆盖 PaktLz/Zstd/Xz Fast/`Store+compete` 单测），不改变冻结格式、`vectors/v0..v9`、22 个错误码、默认 codec/档位/过滤/加密参数与 `Cargo.lock`；无新依赖、无 `unsafe`、无 async runtime/全局线程池/work-stealing/帧内并行/运行中途扩缩线程/隐式跑分。
+    - 桌面写窗口预算 `DESKTOP_WRITE_WINDOW_BUDGET_KIB = 256 MiB` 与单帧预留估算（`write_task_reserve_kib` / `encoder_workspace_upper_kib`：raw、过滤副本、输出/最佳候选、编码器工作集、探测 scratch、分配余量）为**暂定保守值**，P0 峰值实测（RSS/堆探针）尚未做，常数表尚未冻结；预算不是严格 RSS 上限，只限制窗口内任务峰值预留之和。`threads` 只是上限，实际槽数受预算/64 槽限制，预算只够 1 槽时自动回退同步路径。
+    - 当前仅 P1 并发机制与显式 API；P2 `tuning` 设备自适应规划器（`DeviceProfile`/`WorkloadHint`/`ExecutionPolicy`/`ExecutionPlan`/`PlanReason`/`plan_execution`）、P3 封砖流水线/scratch 复用/feeder 预读/统计快照、P4 单砖多帧并行均未实现。未推送/未发版，Opakt 继续 pin crates.io `0.0.0-preview.2` 不受影响。
 
 ---
 
@@ -697,13 +707,14 @@ pub struct PaktError {
 | `repair.rs` | 原地 FEC 修复（带密钥/无密钥）、临时副本整档 verify、原子替换、`RepairMode`/`RepairOutcome` | 承诺（S3） |
 | `rekey.rs` / `rekey/history.rs` | 换密/换钥、世代链、硬链接无覆盖发布、`RekeyOptions`/`RekeySummary`/`ShredOldSlots` | 承诺（S3） |
 | `source.rs` | `BrickSource`、`MemorySource`、`FileSource`、内部 `is_source_io_error` | 承诺（除内部项） |
-| `pipeline.rs` | `ReadOptions`、并发调度窗口 | 承诺（除内部项） |
+| `pipeline.rs` | `ReadOptions` / `WriteOptions`、读写侧并发常量与读写调度窗口 | 承诺（除内部项） |
+| `frame_window.rs` | 写侧有界动态有序窗口、worker 线程管理与槽位 Drop 守卫、单帧预留估算 `write_task_reserve_kib` | 内部（不公开） |
 | `layout.rs` | 静态布局校验、内部 `VerifyPhase` | 内部 |
 | `codec.rs` / `paktlz.rs` / `fec_writer.rs` | 压缩编解码、PaktLZ FAST、实验性 PaktLZ-HC（`0x02`，CLI 隐藏、`parse_cli` 拒绝）、FEC 写出 | 内部（`Codec`/`XzProfile`/`FecParams` 根导出值类型；`Codec::PaktLzHc` 为实验变体，见 §9 #14；XZ 档位见 §9 #17） |
 | `signature.rs` | 签名块封装/验证、内部 `seal_superblock`/`verify_signed_superblock` | 内部 |
 | `hexutil.rs` / `rand.rs` | 十六进制/随机字节小工具 | 内部 |
 | `testutil.rs` | 测试用夹具构建器（feature `testutil`，`#[doc(hidden)]`） | 内部 |
-| `tests/v0_public_api.rs` / `tests/s2_public_api.rs` / `tests/s3_public_api.rs` / `tests/keys_public_api.rs` / `tests/s4_public_api.rs` | 只走 crate 根导出的 v0/S2/S3/密钥文件/S4+push 公共面集成测试 | 门禁 |
+| `tests/v0_public_api.rs` / `tests/s2_public_api.rs` / `tests/s3_public_api.rs` / `tests/keys_public_api.rs` / `tests/s4_public_api.rs` / `tests/write_options_public_api.rs` | 只走 crate 根导出的 v0/S2/S3/密钥文件/S4+push/写侧并发公共面集成测试 | 门禁 |
 
 `pakt-cli` 已无宿主实现：`fsutil.rs` 只是 `pakt_engine::host` 外壳；`cmd/` 只做参数解析、输出、退出码；`paths.rs` 是 CLI 路径/口令辅助；`error.rs` 做退出码映射。`pakt-conformance`/`pakt-fuzz` 的 repair/rekey/sign 断言已直接依赖 `pakt-engine`。
 
@@ -848,3 +859,4 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 | v1.15 | 2026-12-26 | XZ 系统化改造第一步（本地实验分支 `experiment/xz-tuning`）：新增根导出 `XzProfile`（`Max`/`Balanced`/`Fast` → preset 6/3/1）与 `PackOptions::xz_profile`，`--xz-profile` 仅配 `--codec xz`/`--compete`，默认 `Max` 保持历史字节；模式/字典/CRC64/单 Block/`0x11` 读取端均不变。补 §6.6 `XzProfile`/`PackOptions`、§7 CLI 表与 §9 #17，同步 M1 勘误实现注、README、CHANGELOG 与定向测试；本轮未改默认竞争策略、未实现显式 XZ 样本 STORE 回退、未推送/发版。 |
 | v1.16 | 2026-12-26 | XZ 系统化改造第二步（同分支 `experiment/xz-tuning`）：非竞争显式 `Codec::Xz` 对 `>64 KiB` 数据帧增加 64 KiB 前缀预检（64 KiB 字典、当前 `xz_profile`）与整帧 STORE 回退；仅完整 XZ 帧严格小于无过滤 STORE 帧才保留，平局归 STORE；`<=64 KiB` 小帧、`--compete`、其他 codec、纯编码器/`bench codec`、格式/读取端/向量不变。补 §6.6、§7、§9 #18 与 M3 勘误 E-M3-01.2.3，同步 README/预览报告/CLI 帮助/CHANGELOG，新增单元与公开 API 回退测试；未推送/发版。 |
 | v1.17 | 2026-12-26 | XZ 系统化改造第三步（同分支 `experiment/xz-tuning`）：`XzProfile::Balanced` 从初版 preset 3（Fast+HC4）重定义为 Normal 模式 + HC4 + `nice_len=32` + 自动深度（seed preset 5，字典按帧/样本覆盖），`Max`/`Fast`/默认档不变；`preset()` 返回种子 6/5/1。补 §6.6、§9 #19 与 M3 勘误 E-M3-01.2.4，同步 M1 勘误、README、CLI 帮助、rustdoc、预览报告与 CHANGELOG；补单测字段断言与三语料 CLI 短 A/B；格式/读取端/向量/API 字段不变，未推送/发版。 |
+| v1.18 | 2026-12-26 | 写侧统一多线程 P1（同分支 `experiment/xz-tuning`）：新增公开 `WriteOptions`/`DEFAULT_WRITE_THREADS`/`MAX_WRITE_SLOTS`/`DESKTOP_WRITE_WINDOW_BUDGET_KIB`、`pack_paths_with_write_options`、`pack_paths_with_control_and_write_options`、`PushArchiveWriter::new_with_write_options`、CLI `pakt pack --threads N`；内部 `frame_window.rs` 有界有序窗口、worker panic/拉起失败/Drop 收口、空过滤零拷贝快路径；`threads=1` 原路径、纯 STORE 旁路、固定元数据下多线程字节一致。补 §6.4/§6.6/§7/§9 #20/§10.1 与单测/公开 API/CLI 测试；写窗口预算与单帧预留仍为暂定值（P0 实测未做），P2 tuning/P3/P4 未实现，未推送/发版。 |

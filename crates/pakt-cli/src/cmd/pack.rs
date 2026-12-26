@@ -4,12 +4,13 @@
 //! output only. Input walking, dictionary planning, the streaming writer and
 //! atomic output publication live in `pakt_engine::pack_paths`.
 
-use crate::cmd::{resolve_secret, set_once};
+use crate::cmd::{parse_write_options, resolve_secret, set_once};
 use crate::error::CliError;
 use crate::progress::{set_progress_mode, ProgressMode, ProgressReporter};
 use pakt_engine::{
-    pack_paths_with_control, read_signing_key, CancelToken, Codec, FecParams, FilterSpec,
-    PackOptions, XzProfile, FEC_DEFAULT_K, FEC_DEFAULT_R, NAME_POLICY_LOOSE, NAME_POLICY_PORTABLE,
+    pack_paths_with_control_and_write_options, read_signing_key, CancelToken, Codec, FecParams,
+    FilterSpec, PackOptions, XzProfile, FEC_DEFAULT_K, FEC_DEFAULT_R, NAME_POLICY_LOOSE,
+    NAME_POLICY_PORTABLE,
 };
 use pakt_spec::consts::{
     FILTER_ID_BCJ_ARM64, FILTER_ID_BCJ_X86, FILTER_ID_DELTA, FILTER_ID_NONE, FILTER_ID_SHUFFLE,
@@ -17,7 +18,7 @@ use pakt_spec::consts::{
 };
 use std::path::Path;
 
-const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--sign-key FILE] [--loose-names] [--codec <store|paktlz|zstd|xz>] [--xz-profile <max|balanced|fast>] [--compete] [--content-hash | --no-content-hash] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] [--dict auto] [--isolate] [--dedupe] [--fec | --fec=K,R] [--progress | --no-progress] INPUT...\nnote: --sign-key FILE emits an M3-S1 dual-algorithm SignatureBlock (Ed25519 + ML-DSA-65); --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); without --compete, --codec defaults to paktlz FAST (4 MiB frames, 8 MiB window; data frames >64 KiB probe 64 KiB and fall back to STORE when PaktLZ is not smaller, <=64 KiB frames unchanged); explicit --codec xz applies the same >64 KiB 64 KiB probe and STORE fallback (full XZ kept only when its complete frame is strictly smaller than STORE; <=64 KiB frames unchanged); use --codec store for no compression; with --compete the codec is selected per 4 MiB data frame; >64 KiB frames compare a 64 KiB sample and are written as STORE without whole-frame candidate encodes when no non-STORE candidate beats the STORE sample frame; --xz-profile selects the standard XZ encoder search effort for --codec xz or the XZ candidate under --compete (max=history preset 6 default (Normal BT4), balanced=Normal HC4 nice_len 32, fast=preset 1 (Fast HC4); all emit the same 0x11 XZ stream and remain readable); --content-hash is the default and --no-content-hash opts out; --filter may repeat up to 8 in frame-header order; --dict auto trains a shared dictionary and one solid group when >=64 small files, >=1 MiB eligible data and >=30% of manifest entries (paktlz/zstd only; otherwise one-line fallback); --isolate disables shared dictionary, solid groups and dedupe and conflicts with --dedupe; --dedupe is accepted as a no-op in M2; --fec enables Reed-Solomon FEC (bare --fec = 16,2; --fec=K,R requires k in 4..=64, r in 1..=8, k+r<=255; at least one complete stripe is required)";
+const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--sign-key FILE] [--loose-names] [--codec <store|paktlz|zstd|xz>] [--xz-profile <max|balanced|fast>] [--compete] [--threads N] [--content-hash | --no-content-hash] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] [--dict auto] [--isolate] [--dedupe] [--fec | --fec=K,R] [--progress | --no-progress] INPUT...\nnote: --sign-key FILE emits an M3-S1 dual-algorithm SignatureBlock (Ed25519 + ML-DSA-65); --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --threads N uses up to N ordered frame-encoding workers within a bounded memory window (omitted or 1 keeps the original single-thread path; pure STORE has no frame-level parallelism and stays on the existing path; output is byte-identical for a fixed manifest/metadata); without --compete, --codec defaults to paktlz FAST (4 MiB frames, 8 MiB window; data frames >64 KiB probe 64 KiB and fall back to STORE when PaktLZ is not smaller, <=64 KiB frames unchanged); explicit --codec xz applies the same >64 KiB 64 KiB probe and STORE fallback (full XZ kept only when its complete frame is strictly smaller than STORE; <=64 KiB frames unchanged); use --codec store for no compression; with --compete the codec is selected per 4 MiB data frame; >64 KiB frames compare a 64 KiB sample and are written as STORE without whole-frame candidate encodes when no non-STORE candidate beats the STORE sample frame; --xz-profile selects the standard XZ encoder search effort for --codec xz or the XZ candidate under --compete (max=history preset 6 default (Normal BT4), balanced=Normal HC4 nice_len 32, fast=preset 1 (Fast HC4); all emit the same 0x11 XZ stream and remain readable); --content-hash is the default and --no-content-hash opts out; --filter may repeat up to 8 in frame-header order; --dict auto trains a shared dictionary and one solid group when >=64 small files, >=1 MiB eligible data and >=30% of manifest entries (paktlz/zstd only; otherwise one-line fallback); --isolate disables shared dictionary, solid groups and dedupe and conflicts with --dedupe; --dedupe is accepted as a no-op in M2; --fec enables Reed-Solomon FEC (bare --fec = 16,2; --fec=K,R requires k in 4..=64, r in 1..=8, k+r<=255; at least one complete stripe is required)";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
     run_with_cancel(args, &CancelToken::new())
@@ -42,6 +43,7 @@ pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliE
     let mut dedupe = false;
     let mut sign_key: Option<String> = None;
     let mut fec: Option<FecParams> = None;
+    let mut threads: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
@@ -188,6 +190,13 @@ pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliE
                     .ok_or_else(|| CliError::arg("missing value for --sign-key"))?;
                 set_once(&mut sign_key, value.clone(), "--sign-key")?;
             }
+            "--threads" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --threads"))?;
+                set_once(&mut threads, value.clone(), "--threads")?;
+            }
             "--fec" => {
                 if fec.is_some() {
                     return Err(CliError::arg("duplicate option --fec"));
@@ -254,12 +263,14 @@ pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliE
         signing_key,
     };
     let out_path = Path::new(&output);
+    let write_options = parse_write_options(threads)?;
     let progress = ProgressReporter::new(progress_mode);
-    let result = pack_paths_with_control(
+    let result = pack_paths_with_control_and_write_options(
         out_path,
         &positionals,
         secret.as_secret(),
         &options,
+        write_options,
         progress.control(cancel),
     );
     progress.finish(result.is_ok());

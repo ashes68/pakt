@@ -15,6 +15,7 @@ use crate::archive::{
 use crate::codec::{effective_mem_limit, M1Codec};
 use crate::control::{OperationControl, ProgressPhase};
 use crate::fec_writer::{FecParams, FecWriter, FecWriterError};
+use crate::frame_window::{write_task_reserve_kib, FrameEncoder, FrameWindow};
 use crate::layout::{
     brick_mem_need_kib_for_encoded_frames, decode_dictionary_frame, decode_single_frame_raw,
     parse_brick_frames_observed, parse_brick_frames_with_dicts,
@@ -22,7 +23,7 @@ use crate::layout::{
     read_manifest_bytes_with_directory, validate_generation_chain, validate_static_directory,
     FrameSpan, ParsedBrick,
 };
-use crate::pipeline::{self, ReadOptions};
+use crate::pipeline::{self, ReadOptions, WriteOptions};
 use crate::source::{BrickSource, FileSource};
 use pakt_crypto::brick::{open_brick, seal_brick};
 use pakt_crypto::derive;
@@ -50,6 +51,7 @@ use pakt_spec::superblock::{
 };
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 fn err(code: ErrorCode, context: &'static str) -> PaktError {
@@ -230,12 +232,33 @@ pub fn train_shared_dictionary(corpus: &[u8]) -> Result<Vec<u8>, PaktError> {
     Ok(dict)
 }
 
+struct PackFrameEncoder {
+    options: M1PackOptions,
+    dict: Option<Arc<[u8]>>,
+    dict_ref: u64,
+    max_brick_plain: usize,
+}
+
+impl FrameEncoder for PackFrameEncoder {
+    fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, PaktError> {
+        encode_data_frame(
+            &self.options,
+            raw,
+            self.dict.as_deref(),
+            self.dict_ref,
+            self.max_brick_plain,
+        )
+    }
+}
+
 /// Bounded-memory streaming archive writer. Only the current brick's encoded
 /// frames, the current file's pending frame buffer, brick directory entries
 /// and Merkle leaves are retained in memory.
 pub struct M1StreamingArchive<W: Write> {
     writer: W,
     options: M1PackOptions,
+    write_options: WriteOptions,
+    frame_window: Option<FrameWindow>,
     entries: Vec<M1StreamEntry>,
     created_ns: i64,
     archive_uuid: [u8; 16],
@@ -293,6 +316,25 @@ impl<W: Write> M1StreamingArchive<W> {
         meta: M1StreamMeta<'_>,
         plan: M1ArchivePlan,
     ) -> Result<Self, PaktError> {
+        Self::new_with_plan_and_write_options(
+            writer,
+            entries,
+            options,
+            meta,
+            plan,
+            WriteOptions::sequential(),
+        )
+    }
+
+    pub(crate) fn new_with_plan_and_write_options(
+        writer: W,
+        entries: &[M1StreamEntry],
+        options: &M1PackOptions,
+        meta: M1StreamMeta<'_>,
+        plan: M1ArchivePlan,
+        write_options: WriteOptions,
+    ) -> Result<Self, PaktError> {
+        write_options.validate()?;
         options.validate_competition()?;
         if !pakt_spec::consts::PAD_UNITS.contains(&options.pad_unit) {
             return Err(format_err("pad_unit is not an allowed power of two"));
@@ -382,6 +424,8 @@ impl<W: Write> M1StreamingArchive<W> {
         let archive = Self {
             writer,
             options: *options,
+            write_options,
+            frame_window: None,
             entries: entries.to_vec(),
             created_ns: meta.created_ns,
             archive_uuid: meta.uuid,
@@ -438,6 +482,95 @@ impl<W: Write> M1StreamingArchive<W> {
 
     fn decoder_limit_kib(&self) -> u64 {
         u64::from(effective_mem_limit(self.options.max_decoder_mem_kib))
+    }
+
+    fn pure_store_bypass(&self) -> bool {
+        self.options.codec == M1Codec::Store && !self.options.compete
+    }
+
+    fn parallel_capacity(&self) -> usize {
+        if self.pure_store_bypass() || self.write_options.threads() <= 1 {
+            return 1;
+        }
+        self.write_options
+            .effective_slots(write_task_reserve_kib(&self.options))
+    }
+
+    fn should_parallelize(&self) -> bool {
+        self.write_options.threads() > 1 && self.parallel_capacity() > 1
+    }
+
+    fn ensure_frame_window(&mut self) -> Result<(), StreamError> {
+        if self.frame_window.is_some() {
+            return Ok(());
+        }
+        let capacity = self.parallel_capacity();
+        if capacity <= 1 {
+            return Ok(());
+        }
+        let encoder: Arc<dyn FrameEncoder> = Arc::new(PackFrameEncoder {
+            options: self.options,
+            dict: self
+                .dict_bytes
+                .as_ref()
+                .map(|bytes| Arc::<[u8]>::from(bytes.as_slice())),
+            dict_ref: self.dict_ref,
+            max_brick_plain: self.max_brick_plain,
+        });
+        self.frame_window = Some(FrameWindow::new(capacity, encoder)?);
+        Ok(())
+    }
+
+    fn submit_or_finalize_frame(
+        &mut self,
+        entry_index: usize,
+        raw: Vec<u8>,
+    ) -> Result<(), StreamError> {
+        if !self.should_parallelize() {
+            return self.finalize_frame_sync(entry_index, &raw);
+        }
+        self.ensure_frame_window()?;
+        let full = self
+            .frame_window
+            .as_ref()
+            .is_some_and(|window| window.in_flight() >= window.capacity());
+        if full {
+            self.drain_front()?;
+        }
+        let window = self
+            .frame_window
+            .as_mut()
+            .ok_or_else(|| format_err("frame window is not active"))?;
+        window.submit(entry_index, raw.len() as u64, raw)?;
+        Ok(())
+    }
+
+    fn drain_front(&mut self) -> Result<(), StreamError> {
+        let output = self
+            .frame_window
+            .as_mut()
+            .ok_or_else(|| format_err("frame window is not active"))?
+            .wait_next()?;
+        match output.result {
+            Ok(frame) => self.accept_encoded_frame(output.entry_index, output.raw_len, frame),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn drain_all_frames(&mut self) -> Result<(), StreamError> {
+        loop {
+            let Some(window) = self.frame_window.as_ref() else {
+                return Ok(());
+            };
+            if window.in_flight() == 0 {
+                break;
+            }
+            self.drain_front()?;
+        }
+        if let Some(mut window) = self.frame_window.take() {
+            window.close();
+        }
+        Ok(())
     }
 
     fn ensure_dictionary_emitted(&mut self) -> Result<(), StreamError> {
@@ -554,7 +687,7 @@ impl<W: Write> M1StreamingArchive<W> {
                 rest = tail;
                 if self.pending.len() == self.max_raw {
                     let frame_raw = std::mem::take(&mut self.pending);
-                    self.finalize_frame(entry_index, &frame_raw)?;
+                    self.submit_or_finalize_frame(entry_index, frame_raw)?;
                 }
             }
         }
@@ -606,7 +739,7 @@ impl<W: Write> M1StreamingArchive<W> {
         } else {
             if !self.pending.is_empty() {
                 let frame_raw = std::mem::take(&mut self.pending);
-                self.finalize_frame(entry_index, &frame_raw)?;
+                self.submit_or_finalize_frame(entry_index, frame_raw)?;
             }
             self.active = None;
             self.finished[entry_index] = true;
@@ -674,7 +807,7 @@ impl<W: Write> M1StreamingArchive<W> {
         Ok(())
     }
 
-    fn finalize_frame(&mut self, entry_index: usize, raw: &[u8]) -> Result<(), StreamError> {
+    fn finalize_frame_sync(&mut self, entry_index: usize, raw: &[u8]) -> Result<(), StreamError> {
         let chunk_len =
             u64::try_from(raw.len()).map_err(|_| format_err("chunk length overflow"))?;
         if chunk_len == 0 || chunk_len > self.max_raw_u64 {
@@ -687,6 +820,18 @@ impl<W: Write> M1StreamingArchive<W> {
             self.dict_ref,
             self.max_brick_plain,
         )?;
+        self.accept_encoded_frame(entry_index, chunk_len, encoded_frame)
+    }
+
+    fn accept_encoded_frame(
+        &mut self,
+        entry_index: usize,
+        chunk_len: u64,
+        encoded_frame: Vec<u8>,
+    ) -> Result<(), StreamError> {
+        if chunk_len == 0 || chunk_len > self.max_raw_u64 {
+            return Err(format_err("frame raw length out of range").into());
+        }
         let frame_plain = encoded_frame.len();
         let candidate_raw = self
             .current_raw
@@ -847,6 +992,7 @@ impl<W: Write> M1StreamingArchive<W> {
         if self.solid_members.len() != self.solid_finished {
             return Err(format_err("not all planned solid members were streamed").into());
         }
+        self.drain_all_frames()?;
         self.ensure_dictionary_emitted()?;
         self.flush_brick()?;
         self.extents
@@ -2781,6 +2927,7 @@ mod tests {
         build_m1_archive_with_options, M1PackEntry, M1PackInput, M1_DIR_MODE, M1_FILE_MODE,
         M1_MAX_DECODER_MEM_KIB, M1_MAX_FRAME_RAW, M1_PAD_UNIT,
     };
+    use crate::codec::XzProfile;
     use crate::source::MemorySource;
     use pakt_spec::frame::FilterSpec;
     use std::sync::Mutex;
@@ -4408,5 +4555,149 @@ mod tests {
             expected_prefix.extend_from_slice(&chunks[original_pos]);
         }
         assert_eq!(partial, expected_prefix);
+    }
+
+    fn parallel_stream_bytes(
+        entries: &[M1StreamEntry],
+        payloads: &[&[u8]],
+        options: &M1PackOptions,
+        write_options: WriteOptions,
+    ) -> Vec<u8> {
+        let mut archive = M1StreamingArchive::new_with_plan_and_write_options(
+            Vec::new(),
+            entries,
+            options,
+            M1StreamMeta {
+                created_ns: TS,
+                uuid: UUID,
+                salt: SALT,
+                dek: &DEK,
+                secret: Secret::Plaintext,
+                signing_key: None,
+            },
+            M1ArchivePlan::default(),
+            write_options,
+        )
+        .unwrap();
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.kind == 1 {
+                archive.begin_file(idx).unwrap();
+                archive.push_file_chunk(payloads[idx]).unwrap();
+                archive.end_file().unwrap();
+            }
+        }
+        let (bytes, _) = archive.finish().unwrap();
+        bytes
+    }
+
+    #[test]
+    fn parallel_frame_window_output_is_byte_identical_across_codecs() {
+        let data_a: Vec<u8> = (0..300_000usize)
+            .map(|i| {
+                if i % 7 == 0 {
+                    b'A' + (i % 26) as u8
+                } else {
+                    (i * 31 % 251) as u8
+                }
+            })
+            .collect();
+        let data_b = vec![b'z'; 220_000];
+        let data_c: Vec<u8> = (0..180_000usize).map(|i| (i % 13) as u8).collect();
+        let entries = vec![
+            M1StreamEntry {
+                path: "a.bin".to_string(),
+                kind: 1,
+                size: data_a.len() as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+            M1StreamEntry {
+                path: "b.bin".to_string(),
+                kind: 1,
+                size: data_b.len() as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+            M1StreamEntry {
+                path: "c.bin".to_string(),
+                kind: 1,
+                size: data_c.len() as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+        ];
+        let payloads: Vec<&[u8]> = vec![&data_a, &data_b, &data_c];
+        let cases = [
+            (M1Codec::PaktLz, false, XzProfile::Max),
+            (M1Codec::Zstd, false, XzProfile::Max),
+            (M1Codec::Xz, false, XzProfile::Fast),
+            (M1Codec::Store, true, XzProfile::Fast),
+        ];
+        for (codec, compete, xz_profile) in cases {
+            let options = M1PackOptions {
+                codec,
+                compete,
+                xz_profile,
+                max_frame_raw: 64 * 1024,
+                ..M1PackOptions::default()
+            };
+            let sequential =
+                parallel_stream_bytes(&entries, &payloads, &options, WriteOptions::sequential());
+            let parallel =
+                parallel_stream_bytes(&entries, &payloads, &options, WriteOptions::with_threads(2));
+            assert_eq!(
+                parallel, sequential,
+                "output mismatch for codec={codec:?} compete={compete}"
+            );
+        }
+    }
+
+    #[test]
+    fn pure_store_never_starts_frame_window_but_compressing_modes_do() {
+        let payload: Vec<u8> = (0..200_000usize).map(|i| (i % 17) as u8).collect();
+        let entries = vec![M1StreamEntry {
+            path: "data.bin".to_string(),
+            kind: 1,
+            size: payload.len() as u64,
+            mode: M1_FILE_MODE,
+            mtime_ns: TS,
+        }];
+        for (codec, compete, expect_window) in [
+            (M1Codec::Store, false, false),
+            (M1Codec::PaktLz, false, true),
+            (M1Codec::Store, true, true),
+        ] {
+            let options = M1PackOptions {
+                codec,
+                compete,
+                max_frame_raw: 64 * 1024,
+                ..M1PackOptions::default()
+            };
+            let mut archive = M1StreamingArchive::new_with_plan_and_write_options(
+                Vec::new(),
+                &entries,
+                &options,
+                M1StreamMeta {
+                    created_ns: TS,
+                    uuid: UUID,
+                    salt: SALT,
+                    dek: &DEK,
+                    secret: Secret::Plaintext,
+                    signing_key: None,
+                },
+                M1ArchivePlan::default(),
+                WriteOptions::with_threads(2),
+            )
+            .unwrap();
+            archive.begin_file(0).unwrap();
+            archive.push_file_chunk(&payload).unwrap();
+            archive.end_file().unwrap();
+            assert_eq!(
+                archive.frame_window.is_some(),
+                expect_window,
+                "codec={codec:?} compete={compete}"
+            );
+            let (_bytes, _) = archive.finish().unwrap();
+        }
     }
 }
