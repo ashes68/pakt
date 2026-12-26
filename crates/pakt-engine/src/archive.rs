@@ -755,6 +755,34 @@ impl FrameCandidate {
     }
 }
 
+/// Prefix sample size for non-competing PaktLZ STORE pre-check (64 KiB).
+const PAKTLZ_STORE_PROBE_U32: u32 = 64 * 1024;
+const PAKTLZ_STORE_PROBE_BYTES: usize = PAKTLZ_STORE_PROBE_U32 as usize;
+
+/// Non-competing PaktLZ prefix pre-check: frames no larger than 64 KiB always
+/// go to full PaktLZ; larger frames are skipped straight to STORE only when
+/// PaktLZ does not make the filtered 64 KiB prefix smaller than itself.
+/// Probe errors are not treated as a skip so full encoding stays authoritative.
+fn paktlz_probe_accepts(options: &M1PackOptions, raw: &[u8], dict: Option<&[u8]>) -> bool {
+    if raw.len() <= PAKTLZ_STORE_PROBE_BYTES {
+        return true;
+    }
+    let mut sample = raw[..PAKTLZ_STORE_PROBE_BYTES].to_vec();
+    if pakt_filters::apply_chain(&options.filters, &mut sample).is_err() {
+        return true;
+    }
+    match encode_frame_body_with_dict(M1Codec::PaktLz, &sample, PAKTLZ_STORE_PROBE_U32, dict) {
+        Ok(body) => body.len() < sample.len(),
+        Err(_) => true,
+    }
+}
+
+/// PaktLZ is kept only when its complete encoded frame is strictly smaller
+/// than the STORE frame for the same input bytes; ties go to STORE.
+fn prefer_paktlz_over_store(paktlz_frame: &[u8], store_frame: &[u8]) -> bool {
+    paktlz_frame.len() < store_frame.len()
+}
+
 pub(crate) fn encode_data_frame(
     options: &M1PackOptions,
     raw: &[u8],
@@ -781,14 +809,29 @@ pub(crate) fn encode_data_frame(
         codec: options.codec,
         filters: options.filters,
     };
-    if !options.compete {
-        return encode(selected, raw);
-    }
-    const SAMPLE: usize = 64 * 1024;
     let store = FrameCandidate {
         codec: M1Codec::Store,
         filters: FilterChain::empty(),
     };
+    if !options.compete {
+        // Only data frames larger than 64 KiB opt into PaktLZ probe / STORE
+        // fallback. Smaller frames (small files, tail fragments, tiny solid
+        // groups) keep byte-identical legacy PaktLZ output.
+        if selected.codec == M1Codec::PaktLz && raw.len() > PAKTLZ_STORE_PROBE_BYTES {
+            if !paktlz_probe_accepts(options, raw, dict) {
+                return encode(store, raw);
+            }
+            let paktlz_frame = encode(selected, raw)?;
+            let store_frame = encode(store, raw)?;
+            return Ok(if prefer_paktlz_over_store(&paktlz_frame, &store_frame) {
+                paktlz_frame
+            } else {
+                store_frame
+            });
+        }
+        return encode(selected, raw);
+    }
+    const SAMPLE: usize = 64 * 1024;
     let mut candidates = Vec::new();
     for codec in [M1Codec::Store, M1Codec::PaktLz, M1Codec::Zstd, M1Codec::Xz] {
         if codec == M1Codec::PaktLz && raw.len() > M2_FAST_MAX_FRAME_RAW as usize {
@@ -2640,6 +2683,365 @@ mod tests {
         .unwrap();
         pakt_filters::invert_chain(&header.filters, &mut decoded).unwrap();
         assert_eq!(decoded, raw);
+    }
+
+    fn store_fallback_prng_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let mut x = state;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            state = x;
+            let word = x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+            let take = (len - out.len()).min(8);
+            out.extend_from_slice(&word[..take]);
+        }
+        out
+    }
+
+    fn store_fallback_data_headers(bytes: &[u8], dek: &[u8; 32]) -> Vec<FrameHeader> {
+        let sb = select_from_tail(&bytes[bytes.len() - SUPERBLOCK_TAIL_LEN..])
+            .expect("superblock")
+            .superblock;
+        let source = MemorySource::new(bytes);
+        let pad = usize::try_from(sb.pad_unit).expect("pad_unit");
+        let mut headers = Vec::new();
+        for index in 0..sb.manifest_brick {
+            let (handle, payload) = crate::layout::read_brick(&source, &sb, index).expect("brick");
+            if handle.header.flags & pakt_spec::brick::BRICK_FLAG_PARITY != 0 {
+                continue;
+            }
+            let opened = open_brick(dek, &handle.header, &payload).expect("open brick");
+            let mut pos = 0usize;
+            while pos < opened.len() {
+                let remaining = &opened[pos..];
+                if remaining.len() < pad && remaining.iter().all(|&b| b == 0) {
+                    break;
+                }
+                let (header, header_len) =
+                    FrameHeader::decode_m1_with_dict(remaining, u64::from(sb.max_frame_raw))
+                        .expect("frame header");
+                pos += header_len + usize::try_from(header.body_len).expect("body_len");
+                headers.push(header);
+            }
+        }
+        headers
+    }
+
+    fn assert_store_fallback_frame(options: &M1PackOptions, frame: &[u8], raw: &[u8]) {
+        let (header, header_len) =
+            FrameHeader::decode_m1_with_dict(frame, u64::from(options.max_frame_raw))
+                .expect("store frame header");
+        assert_eq!(header.codec_id, M1Codec::Store.codec_id());
+        assert_eq!(header.dict_ref, 0);
+        assert!(header.filters.as_slice().is_empty());
+        assert_eq!(header.body_len, raw.len() as u64);
+        assert_eq!(header.raw_len, raw.len() as u64);
+        assert_eq!(&frame[header_len..], raw);
+        let direct_store = encode_m1_frame_with_dict(
+            M1Codec::Store,
+            raw,
+            options.max_frame_raw,
+            FilterChain::empty(),
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(frame, direct_store.as_slice());
+    }
+
+    fn assert_encoded_data_frame_roundtrip(
+        options: &M1PackOptions,
+        frame: &[u8],
+        raw: &[u8],
+        dict: Option<&[u8]>,
+    ) {
+        let (header, header_len) =
+            FrameHeader::decode_m1_with_dict(frame, u64::from(options.max_frame_raw))
+                .expect("frame header");
+        let decode_dict = if header.dict_ref == 0 { None } else { dict };
+        let mut decoded = crate::codec::decode_frame_body_with_dict(
+            header.codec_id,
+            header.raw_len,
+            &frame[header_len..],
+            decode_dict,
+            options.max_decoder_mem_kib,
+        )
+        .expect("decode body");
+        pakt_filters::invert_chain(&header.filters, &mut decoded).expect("invert filters");
+        assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn paktlz_noncompete_store_probe_and_fallback_rules() {
+        assert!(prefer_paktlz_over_store(&[0u8; 9], &[0u8; 10]));
+        assert!(!prefer_paktlz_over_store(&[0u8; 10], &[0u8; 10]));
+        assert!(!prefer_paktlz_over_store(&[0u8; 11], &[0u8; 10]));
+
+        let mut options = m1_options(4 * 1024 * 1024);
+        options.codec = M1Codec::PaktLz;
+        let max_brick_plain = usize::try_from(MAX_BRICK_STORED - 16).unwrap();
+
+        // Large incompressible frame: skipped by 64 KiB pre-check -> STORE.
+        let random = store_fallback_prng_bytes(512 * 1024, 0xA11CE);
+        let frame =
+            encode_data_frame(&options, &random, None, 0, max_brick_plain).expect("random encode");
+        assert_store_fallback_frame(&options, &frame, &random);
+
+        // Compressible frame: full PaktLZ kept and byte-identical to the legacy encoder call.
+        let text: Vec<u8> = (0..2000usize)
+            .flat_map(|i| {
+                format!(
+                    "2026-12-26T01:02:03Z INFO worker={} status=ok bytes={}\n",
+                    i % 16,
+                    i * 37
+                )
+                .into_bytes()
+            })
+            .collect();
+        assert!(text.len() > 64 * 1024);
+        let frame =
+            encode_data_frame(&options, &text, None, 0, max_brick_plain).expect("text encode");
+        let direct_paktlz = encode_m1_frame_with_dict(
+            M1Codec::PaktLz,
+            &text,
+            options.max_frame_raw,
+            options.filters,
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(frame, direct_paktlz);
+        assert_encoded_data_frame_roundtrip(&options, &frame, &text, None);
+
+        // Small frames (<=64 KiB) are completely unchanged from legacy PaktLZ,
+        // even when PaktLZ is larger than STORE (protects tiny solid/dict groups
+        // and frozen vectors such as V3.02).
+        for small in [
+            store_fallback_prng_bytes(180, 77),
+            b"pakt small compressible line\n".repeat(160),
+            vec![0u8; 1024],
+        ] {
+            let small_frame =
+                encode_data_frame(&options, &small, None, 0, max_brick_plain).unwrap();
+            let legacy_paktlz = encode_m1_frame_with_dict(
+                M1Codec::PaktLz,
+                &small,
+                options.max_frame_raw,
+                options.filters,
+                None,
+                0,
+            )
+            .unwrap();
+            assert_eq!(small_frame, legacy_paktlz);
+        }
+
+        // Exact 64 KiB boundary stays byte-identical to legacy PaktLZ; 64 KiB + 1 enters policy.
+        let exact_sample = store_fallback_prng_bytes(64 * 1024, 101);
+        let exact_frame =
+            encode_data_frame(&options, &exact_sample, None, 0, max_brick_plain).unwrap();
+        let exact_legacy = encode_m1_frame_with_dict(
+            M1Codec::PaktLz,
+            &exact_sample,
+            options.max_frame_raw,
+            options.filters,
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(exact_frame, exact_legacy);
+
+        // Exact 64 KiB boundary and 64 KiB + 1 both round-trip.
+        for raw in [
+            store_fallback_prng_bytes(64 * 1024, 101),
+            store_fallback_prng_bytes(64 * 1024 + 1, 102),
+            text[..64 * 1024].to_vec(),
+            text[..64 * 1024 + 1].to_vec(),
+        ] {
+            let frame = encode_data_frame(&options, &raw, None, 0, max_brick_plain).unwrap();
+            assert_encoded_data_frame_roundtrip(&options, &frame, &raw, None);
+            assert_eq!(
+                frame,
+                encode_data_frame(&options, &raw, None, 0, max_brick_plain).unwrap(),
+                "deterministic data frame"
+            );
+        }
+
+        // Prefix passes probe but tail is random: whichever side wins, bytes round-trip.
+        let mut mixed = text[..64 * 1024].to_vec();
+        mixed.extend_from_slice(&store_fallback_prng_bytes(256 * 1024, 0xBEEF));
+        let mixed_frame =
+            encode_data_frame(&options, &mixed, None, 0, max_brick_plain).expect("mixed encode");
+        assert_encoded_data_frame_roundtrip(&options, &mixed_frame, &mixed, None);
+    }
+
+    #[test]
+    fn paktlz_noncompete_store_fallback_mixed_archive_headers_and_tier() {
+        let text: Vec<u8> = (0..16_000usize)
+            .map(|i| b"2026-12-26 pakt lz text payload line\n"[i % 36])
+            .collect();
+        let random = store_fallback_prng_bytes(700 * 1024, 0x1234_5678);
+        let entries = vec![
+            m1_entry("a.log", 1, &text, TS + 1),
+            m1_entry("b.mp4", 1, &random, TS + 2),
+            m1_entry("empty.bin", 1, b"", TS + 3),
+        ];
+        let input = m1_input(&entries, Secret::Plaintext);
+        let options = M1PackOptions {
+            codec: M1Codec::PaktLz,
+            max_frame_raw: 256 * 1024,
+            content_hash: true,
+            ..m1_options(256 * 1024)
+        };
+        let bytes1 = build_m1_archive_with_options(&input, &options).expect("archive 1");
+        let bytes2 = build_m1_archive_with_options(&input, &options).expect("archive 2");
+        assert_eq!(
+            bytes1, bytes2,
+            "fixed meta archive bytes must be reproducible"
+        );
+
+        let verified = verify_and_open(&bytes1, Secret::Plaintext, None).expect("verify mixed");
+        assert_eq!(verified.entries.len(), 3);
+        for (got, expected) in
+            verified
+                .entries
+                .iter()
+                .zip([text.as_slice(), random.as_slice(), &[][..]])
+        {
+            assert_eq!(got.data, expected);
+        }
+
+        let headers = store_fallback_data_headers(&bytes1, &DEK_ZERO);
+        assert!(headers
+            .iter()
+            .any(|h| h.codec_id == M1Codec::PaktLz.codec_id()));
+        assert!(headers
+            .iter()
+            .any(|h| h.codec_id == M1Codec::Store.codec_id()));
+        for h in &headers {
+            if h.codec_id == M1Codec::Store.codec_id() {
+                assert_eq!(h.dict_ref, 0);
+                assert!(h.filters.as_slice().is_empty());
+            }
+        }
+
+        // Explicit filter chain: PaktLZ frames use it, STORE fallback strips it and still round-trips.
+        let mut filtered_options = options;
+        filtered_options.filters = FilterChain::new(&[FilterSpec::new(0x01, 1).unwrap()]).unwrap();
+        let filtered_input = m1_input(&entries, Secret::Plaintext);
+        let filtered_bytes =
+            build_m1_archive_with_options(&filtered_input, &filtered_options).expect("filtered");
+        let filtered_verified =
+            verify_and_open(&filtered_bytes, Secret::Plaintext, None).expect("verify filtered");
+        for got in &filtered_verified.entries {
+            let expected = entries.iter().find(|e| e.path == got.path).unwrap().data;
+            assert_eq!(got.data, expected);
+        }
+        for h in store_fallback_data_headers(&filtered_bytes, &DEK_ZERO) {
+            if h.codec_id == M1Codec::Store.codec_id() {
+                assert!(h.filters.as_slice().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn paktlz_noncompete_store_fallback_streaming_dict_solid_password_fec() {
+        use crate::fec_writer::FecParams;
+        use crate::stream::{M1ArchivePlan, M1StreamEntry, M1StreamingArchive};
+
+        let dict =
+            b"2026-12-22T00:00:00Z INFO worker=1 service=index status=done bytes=8192\n".to_vec();
+        let payloads: Vec<Vec<u8>> = (0..4u8)
+            .map(|suffix| {
+                let mut v = format!("item{suffix}: 2026-12-22T00:00:00Z INFO worker=1 service=index status=done bytes=8192\n").into_bytes();
+                v.extend(std::iter::repeat_n(b'x', 1024));
+                v
+            })
+            .collect();
+        // 3 MiB incompressible file at 512 KiB max_frame_raw yields 6 STORE data
+        // bricks, which with 1 solid brick exceeds the k=4 FEC stripe minimum.
+        let random_file = store_fallback_prng_bytes(3 * 1024 * 1024, 0x55AA);
+        let mut all_data: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        all_data.push(&random_file);
+
+        let mut entries: Vec<M1StreamEntry> = Vec::new();
+        for (i, data) in all_data.iter().enumerate() {
+            entries.push(M1StreamEntry {
+                path: format!("file_{i}.bin"),
+                kind: 1,
+                size: data.len() as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            });
+        }
+        let options = M1PackOptions {
+            codec: M1Codec::PaktLz,
+            max_frame_raw: 512 * 1024,
+            content_hash: true,
+            ..M1PackOptions::default()
+        };
+        let build_once = |secret: Secret<'_>| {
+            let plan = M1ArchivePlan {
+                dictionary: Some(dict.clone()),
+                solid_members: vec![0, 1, 2, 3],
+                fec: Some(FecParams::new(4, 1).unwrap()),
+            };
+            let meta = crate::stream::M1StreamMeta {
+                created_ns: TS,
+                uuid: UUID_VEC,
+                salt: SALT_VEC,
+                dek: &DEK_ZERO,
+                secret,
+                signing_key: None,
+            };
+            let mut writer =
+                M1StreamingArchive::new_with_plan(Vec::new(), &entries, &options, meta, plan)
+                    .expect("writer");
+            for (i, data) in all_data.iter().enumerate() {
+                writer.begin_file(i).expect("begin");
+                for part in data.chunks(4096) {
+                    writer.push_file_chunk(part).expect("push");
+                }
+                writer.end_file().expect("end");
+            }
+            writer.finish().expect("finish").0
+        };
+        let archive_a = build_once(Secret::Plaintext);
+        let archive_b = build_once(Secret::Plaintext);
+        assert_eq!(
+            archive_a, archive_b,
+            "streaming archive with fallback is deterministic"
+        );
+
+        let verified =
+            verify_and_open(&archive_a, Secret::Plaintext, None).expect("verify fec dict");
+        assert_eq!(verified.entries.len(), all_data.len());
+        for (got, expected) in verified.entries.iter().zip(&all_data) {
+            assert_eq!(got.data, *expected);
+        }
+
+        let headers = store_fallback_data_headers(&archive_a, &DEK_ZERO);
+        assert!(headers
+            .iter()
+            .any(|h| h.codec_id == M1Codec::PaktLz.codec_id()));
+        assert!(headers
+            .iter()
+            .any(|h| h.codec_id == M1Codec::Store.codec_id()));
+        for h in &headers {
+            if h.codec_id == M1Codec::Store.codec_id() {
+                assert_eq!(h.dict_ref, 0);
+                assert!(h.filters.as_slice().is_empty());
+            }
+        }
+
+        let encrypted = build_once(Secret::Password("store-fallback-pw"));
+        let verified_pw = verify_and_open(&encrypted, Secret::Password("store-fallback-pw"), None)
+            .expect("verify password archive");
+        for (got, expected) in verified_pw.entries.iter().zip(&all_data) {
+            assert_eq!(got.data, *expected);
+        }
     }
 
     #[test]

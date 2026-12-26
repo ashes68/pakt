@@ -31,6 +31,11 @@ const STREAM_READ_BUF: usize = 1024 * 1024;
 /// omitted and `--compete` is not set).
 pub struct PackOptions {
     /// Compression codec (`Store` by default).
+    ///
+    /// With `M1Codec::PaktLz` and `compete: false`, data frames larger than
+    /// 64 KiB automatically fall back to `STORE` when the 64 KiB sample probe
+    /// does not shrink the sample or the complete PaktLZ frame is not strictly
+    /// smaller than `STORE` (see [`M1Codec::PaktLz`]).
     pub codec: M1Codec,
     /// Per-frame competition across codecs (archives compete in `--compete`).
     pub compete: bool,

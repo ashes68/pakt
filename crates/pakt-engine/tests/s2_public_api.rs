@@ -407,3 +407,102 @@ fn extract_refuses_overwrite_and_tampered_full_archive_never_touches_output() {
     assert_eq!(report.extracted.len(), 1);
     assert!(report.warnings.is_empty());
 }
+
+fn xorshift_incompressible(len: usize, mut state: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    state |= 1;
+    while out.len() < len {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let word = state.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+        let take = (len - out.len()).min(8);
+        out.extend_from_slice(&word[..take]);
+    }
+    out
+}
+
+#[test]
+fn paktlz_pack_paths_auto_store_roundtrip_and_dict_auto_mix() {
+    let tmp = TestDir::new("paktlz-auto-store");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let video = xorshift_incompressible(3 * 1024 * 1024, 0xC0FFEE);
+    fs::write(src.join("movie.mp4"), &video).unwrap();
+    for i in 0..80u32 {
+        let body = format!(
+            "2026-12-26T08:00:00Z INFO worker={} file={i} request_ok=true\n",
+            i % 8
+        );
+        fs::write(src.join(format!("log_{i:03}.log")), body.repeat(400)).unwrap();
+    }
+
+    // Single incompressible video: PaktLZ must fall back to STORE frames and stay
+    // within tiny framing distance of pure STORE.
+    let only_video = tmp.path().join("video-only.pakt");
+    pack_paths(
+        &only_video,
+        std::slice::from_ref(&src.join("movie.mp4")),
+        Secret::Plaintext,
+        &PackOptions {
+            codec: Codec::PaktLz,
+            ..PackOptions::default()
+        },
+    )
+    .unwrap();
+    let store_only = tmp.path().join("video-store.pakt");
+    pack_paths(
+        &store_only,
+        std::slice::from_ref(&src.join("movie.mp4")),
+        Secret::Plaintext,
+        &PackOptions {
+            codec: Codec::Store,
+            ..PackOptions::default()
+        },
+    )
+    .unwrap();
+    let paktlz_len = fs::metadata(&only_video).unwrap().len();
+    let store_len = fs::metadata(&store_only).unwrap().len();
+    assert!(
+        paktlz_len <= store_len + 16 * 1024,
+        "video PaktLZ+STORE fallback ({paktlz_len}) should stay close to pure STORE ({store_len})"
+    );
+
+    // --dict auto with 80 small logs + one random video: logs compress, video falls back.
+    for (tag, dict_auto) in [("plain", false), ("dict", true)] {
+        let archive = tmp.path().join(format!("mixed-{tag}.pakt"));
+        pack_paths(
+            &archive,
+            std::slice::from_ref(&src),
+            Secret::Plaintext,
+            &PackOptions {
+                codec: Codec::PaktLz,
+                dict_auto,
+                ..PackOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(verify(&archive, Secret::Plaintext).is_ok());
+        let out_dir = tmp.path().join(format!("out-{tag}"));
+        extract_archive(
+            &archive,
+            &out_dir,
+            Secret::Plaintext,
+            &[],
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(out_dir.join("src").join("movie.mp4")).unwrap(),
+            video
+        );
+        for i in 0..80u32 {
+            let name = format!("log_{i:03}.log");
+            assert_eq!(
+                fs::read(out_dir.join("src").join(&name)).unwrap(),
+                fs::read(src.join(&name)).unwrap()
+            );
+        }
+    }
+}

@@ -20,6 +20,7 @@
 
 - 2026-12-23 M3-S4a：E-M3-01.1 记录当时的 CLI 默认 STORE 与 BALANCED 档默认 XZ；该次仅澄清表述。
 - 2026-12-23：用户明确选定 PaktLZ FAST 作为普通 CLI 默认；E-M3-01.2 登记该有意变更，只替换普通 CLI 默认，不重定义 BALANCED。
+- 2026-12-26：在 E-M3-01.2 下补登 **E-M3-01.2.1**：非竞争 PaktLZ 下大于 64 KiB 的数据帧增加 64 KiB 预检与整帧 STORE 回退（平局归 STORE）；≤64 KiB 数据帧、`--compete`、纯 codec 编码器、PZL1 位流、格式字节、冻结向量、公开选项结构体字段与依赖均不变。
 
 ## 1. 基线与适用范围
 
@@ -50,6 +51,20 @@
 - 用户明确选择默认压缩，采用已支持的 `0x01 PaktLZ FAST`（`META.tier_id=1`，最大帧 4 MiB、窗口 8 MiB）。未传 `--codec` 且未启用 `--compete` 时，行为与显式 `--codec paktlz` 相同；新归档字节和数据帧布局可与原默认不同。`--dict auto` 仍需显式开启；在此默认下按 PaktLZ 规则处理。
 - 显式 `--codec store` 仍选 `0x00 STORE`，`zstd`、`xz` 等显式选项不变。启用 `--compete` 时保留原候选和 `tier_id=2`；未指定 `--codec` 时保留原内部 STORE 选择（含 `--dict auto` 时的回退），不隐式启用 PaktLZ 字典。BALANCED 设计档仍为 `0x11 XZ-PASSTHRU`。
 - 只切换 CLI 默认；库 `M1PackOptions::default()`、既有归档读取、冻结格式及向量 v0–v9、错误码和依赖不改。回归覆盖默认/显式 PaktLZ 的帧头和压缩 payload 一致、显式 STORE、竞争模式仍用原帧上限和隐式字典回退，以及校验/提取往返。
+
+##### E-M3-01.2.1 非竞争 PaktLZ 的 STORE 预检与整帧回退（2026-12-26）
+
+- **动机与边界**：PaktLZ FAST 面向通用可压语料；对已编码的 H.264/H.265/AV1 视频、JPEG 或已压缩流，逐 4 MiB 帧跑完整 PaktLZ 编码既慢（实测 8.82 GiB 已编码媒体混排文件仅省约 0.63%，耗时却是直接存储的数倍），又因 PZL1 固定头/熵编码开销产生约千分之几的体积膨胀。PAKT-1 砖内本来就允许逐帧不同 `codec_id`（`--compete` 即如此），无需改格式即可让压不动的帧写 `STORE`。
+- **生效条件（同时满足）**：非竞争（`options.compete == false`）、当前选定 codec 为 `M1Codec::PaktLz`（CLI 未传 `--codec` 的默认 `pack`、显式 `--codec paktlz`，以及库 `PackOptions { codec: Codec::PaktLz, compete: false, .. }`）、且当前数据帧原始长度 `raw.len() > 65,536`（64 KiB）。作用入口为唯一数据帧编码函数 `encode_data_frame`，因此覆盖 `pack_paths`（及 `*_with_control`）、`PushArchiveWriter`（流式普通帧与固实组帧）和内存构建器。
+- **两步确定性规则**：
+  1. **64 KiB 预检**：取 `raw[..65536]`，先应用 `options.filters`（与正式编码相同的过滤器链），再按当前字典引用 `dict` 调用 PaktLZ FAST 帧体编码（`window_log` 等参数与正式一致）；若所得压缩体长度 **严格小于 65,536 字节**则放行完整 PaktLZ 编码，否则直接写 `STORE` 帧。预检过滤器或预检编码返回错误时不跳过、吞掉预检结果并走完整正式编码路径，让正式编码给出权威结果（错误映射不变化）。默认不使用百分比魔数阈值（避免把有真实约 3% 收益的临界文本误判为不可压）。
+  2. **整帧比较回退**：预检通过后，分别编码完整 PaktLZ 帧 `paktlz_frame` 与 `STORE` 帧 `store_frame`，**仅当 `paktlz_frame.len() < store_frame.len()`（完整帧字节长度，含各自帧头，严格 `<`）才选 PaktLZ，平局或更大一律选 `STORE`**。`STORE` 候选始终按 `FilterChain::empty()`、`dict=None`（`dict_ref=0`）编码，因此回退帧头满足 `codec_id=0x00`、`filter_count=0`、`dict_ref=0`、`body_len == raw_len`，帧字节与同样原始数据的直接 `STORE` 编码完全一致。
+- **明确不变项**：
+  - `raw.len() <= 65,536` 的小数据帧完全走原 `encode(selected, raw)`，与改动前 PaktLZ 逐字节一致。设这条界线的原因：64 KiB 以下的帧从固定 PZL1 表头开销中获益极小，而既有黄金向量 `vectors/v3/V3.02` 的小固实帧（约 235 B，带字典）恰因 PZL1 表头略大于 STORE；设 64 KiB 界线后 `vectors/v0..v9` 无需任何修改、重生成逐字节相同，同时视频/大文件产生的 4 MiB 数据帧全部落在优化区间。
+  - 库默认 `PackOptions`/`M1PackOptions` 的 `codec` 仍为 `Store`；`--codec store/zstd/xz`、`--compete`（自带 STORE/PaktLZ/Zstd/XZ 候选与 64 KiB 样本排名）、实验变体 `PaktLzHc`（`0x02`，不进任何自动候选）均不变。
+  - `paktlz::encode_fast*`、`encode_frame_body*`、`encode_m1_frame*` 纯 codec 函数与 `pakt bench codec` 基准完全不变（编码器 Oracle 字节摘要不变）；`META.tier_id` 仍为 `1`（档位/策略标签，读取端按各帧自身帧头 `codec_id` 分派，与 `--compete` 混合 codec 砖同理；`manifest.rs` 仅校验 `tier_id <= 3`）。CLI 默认 `pack` 与显式 `--codec paktlz` 仍走同一分支，同输入与相同 META（含创建时间戳字段）下归档逐字节相同；CLI 每次运行会写入当前 META 创建时间戳，因此两次独立 CLI 打包的整归档字节与整档 SHA-256 通常不同，但各数据帧的编码结果（帧头参数与压缩码流）逐字节确定可复现。
+  - 公开选项结构体（`PackOptions`/`M1PackOptions`）不新增字段（`M1PackOptions` 保持 `Copy`）、无新 CLI 参数、无新第三方 crate、`Cargo.lock` 不变；22 个冻结错误码、AEAD/Merkle/content_hash、字典表 `DICTS` 与 FEC 布局均不改。
+  - **容器开销说明**：非竞争 PaktLZ 的分帧粒度仍为 `max_frame_raw = 4 MiB`（砖原始跨度上限也按该参数累计），所以整包全是 STORE 回退帧时，数据砖数量仍多于 `--codec store`（后者按 8 MiB 帧/砖切分），归档总字节可能比纯 `--codec store` 多出部分砖对齐填充/砖目录开销（按 4096 B 对齐填充估算上限约每多 1 砖 +4 KiB、4 MiB 粒度下约 +0.05% 量级；因保留的可压帧仍会节省字节，实测整包在视频语料上反而小于纯 STORE）。**帧体本身零压缩膨胀**（回退帧 `body_len == raw_len`），若调用方要求字节级最小体积与最少砖数，显式 `--codec store` 仍是最佳路径。
 
 ### E-M3-02 M3 子步验收与证据口径（M3-S0 冻结）
 

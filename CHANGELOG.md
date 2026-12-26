@@ -2,6 +2,38 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 非竞争 PaktLZ 自动 STORE 预检与整帧回退（2026-12-26，本地开发）
+
+- **问题背景**：实测 108 个已编码媒体文件（43 个 H.264 MP4、4 个 HEVC MOV、61 张 JPEG，共 9,470,572,257 B ≈ 8.82 GiB）用普通 `pack`（默认 PaktLZ FAST）打包，归档体积只比输入小约 0.63%，却远比直接 `--codec store` 慢。原因是 H.264/HEVC 视频码流与 JPEG 本身已高度压缩，PaktLZ 在不可压帧上既产生少量 PZL1 表头/编码开销导致体积微胀，又白白消耗整帧匹配与 rANS 编码及后续解码时间。
+- **改动内容（只动归档数据帧层 `encode_data_frame` 的非竞争 PaktLZ 分支）**：当 `!options.compete && codec == PaktLz && raw.len() > 65,536` 时：先用前 64 KiB（同样应用 `filters` 与 `dict`）做 PaktLZ 预检，样本压缩体不小于 64 KiB 则直接写 STORE 帧、跳过整帧 PaktLZ 编码；预检通过的，完整 PaktLZ 帧**严格小于**完整 STORE 帧才保留 PaktLZ，平局归 STORE。回退帧为标准 STORE 帧（`codec_id=0x00`、空过滤链、`dict_ref=0`），因此 STORE 回退帧字节与直接 STORE 编码完全相同。
+- **明确边界与不变承诺**：`raw.len() <= 65,536` 小数据帧逐字节保持原 PaktLZ 编码（因此含小固实帧的冻结向量 `vectors/v3/V3.02` 等 `vectors/v0..v9` 全部无需修改、逐字节重生成一致）；库默认 `PackOptions` 仍为 `Codec::Store`；显式 `--codec store/zstd/xz`、`--compete`、`PaktLzHc`、纯编码器 `paktlz::encode_fast*` 与 `pakt bench codec`（编码器 Oracle 字节不变）均不变。`META.tier_id` 保持策略标签 `1`，读取端按每帧帧头 `codec_id` 分派，新旧版本双向读写兼容；CLI 默认 `pack` 与显式 `--codec paktlz` 产出一致；相同输入与相同 META（含创建时间戳）下归档逐字节可复现（CLI 每次独立运行写入新的创建时间戳，外层整档 SHA-256 随之不同，但数据帧编码序列确定一致）。公开 API 选项结构体不新增字段、无新 CLI 参数、无新第三方 crate、`Cargo.toml`/`Cargo.lock` 不变。
+- **容器开销说明**：PaktLZ 模式 `max_frame_raw` 仍为 4 MiB（STORE 为 8 MiB），因此即使全部数据帧回退为 STORE，非竞争 PaktLZ 归档也会因砖数约为纯 STORE 两倍、多出少量砖头与 4096 B 对齐填充而比纯 `--codec store` 归档大万分之几（帧体零膨胀）；追求纯 STORE 最小容器开销可显式 `--codec store`。
+- **口径与文档同步**：`pakt --help` / `pakt pack` USAGE 与 rustdoc（`M1Codec::PaktLz`、`PackOptions::codec`）、README、`docs/pakt-engine-开发指南-v1.md`（v1.13）、`docs/Pakt-M2-勘误-v0.2.md`（E-M2-11 补充）、`docs/Pakt-M3-勘误-v0.3.md`（新增 E-M3-01.2.1）、`docs/预览版功能与风险报告-v1.md` 已同步；精确规范见 E-M3-01.2.1。预检的 64 KiB 判据（不另设百分比阈值）来自真实视频内部样本与不同熵临界数据标定：纯随机与 HEVC 内部样本 100% 直接跳过完整编码，代码/日志/JSON/PE 与有真实约 3% 收益的临界文本 100% 放行到完整编码（其中临界文本再由第 2 步整帧比较决定是否保留 PaktLZ）。
+- **A/B 实测摘要**（本机 Intel Core i5-10400、15.8 GiB 内存、NVMe C:（NTFS）release 构建，`--plaintext` 排除口令 KDF 干扰，`pack` 子进程墙钟中位数；非竞争各模式按 A/B/C 轮转交错，`pack` 次数 `n` 逐组标明（3 个小视频小样、纯代码与混合语料为 n=5，9 视频子集与 108 文件混排组为控制单次基准时长采用 n=3 轮转交错中位）；原始逐次记录与二进制 SHA-256 保存在本地内部基准目录，不随公开仓库提交）：
+
+  | 语料（输入字节） | 模式 | n | 归档中位字节（相对输入） | `pack` 中位 s [最小–最大] | 相对旧 PaktLZ |
+  | --- | --- | ---: | --- | ---: | --- |
+  | 108 个媒体混排（43 H.264 MP4 + 4 HEVC MOV + 61 JPEG，共 9,470,572,257 B ≈ 8.820 GiB） | 旧 PaktLZ | 3 | 9,410,544,127（0.99366×） | 124.54 [122.56–126.53] | 基线 |
+  | 同上 | **新 PaktLZ** | 3 | **9,468,314,111（0.99976×）** | **39.15 [38.89–42.10]** | **提速 3.18×**；体积 +55.09 MiB（相对旧归档 +0.61%） |
+  | 同上 | `--codec store` | 3 | 9,475,251,311（1.00049×） | 37.71 [37.67–40.32] | — |
+  | 9 个视频子集（1,658,489,689 B ≈ 1.545 GiB） | 旧 PaktLZ | 3 | 1,658,887,999（1.00024×） | 21.13 [20.96–21.15] | 基线 |
+  | 同上 | **新 PaktLZ** | 3 | **1,658,781,503（1.00018×）** | **7.33 [7.26–7.34]** | **提速 2.88×，体积还小 0.10 MiB** |
+  | 同上 | `--codec store` | 3 | 1,659,312,719（1.00050×） | 6.31 [6.23–6.33] | — |
+  | 3 个小视频小样（233,837,681 B ≈ 0.218 GiB） | 旧 PaktLZ | 5 | 231,366,431（0.98943×） | 3.24 [3.20–3.31] | 基线 |
+  | 同上 | **新 PaktLZ** | 5 | **233,008,927（0.99646×）** | **1.57 [1.52–1.58]** | **提速 2.06×**；体积 +1.57 MiB（+0.71%） |
+  | 同上 | `--codec store` / `--compete`（基线二进制参考） | 5 / 5 | 233,957,855（1.00051×） / 230,726,111（0.98669×） | 1.00 [0.98–1.06] / 92.53 [91.73–93.39] | `--compete` 比旧 PaktLZ 仅多省 0.61 MiB，却慢约 29 倍、比新 PaktLZ 慢约 59 倍 |
+  | 纯 Rust 源码切片（60×4 MiB = 251,658,240 B） | 旧 / 新 PaktLZ | 5 / 5 | **21,147,567 / 21,147,567（0.08403×，完全相等）** | 6.42 [6.36–6.47] / 6.97 [6.91–7.35] | 编码逐字节不变；`pack` 常数开销 +0.55 s（+8.6%） |
+  | 代码+PE 动态库+视频混合（562,826,137 B ≈ 0.524 GiB） | 旧 / 新 PaktLZ | 5 / 5 | 299,724,367（0.53253×） / 301,366,863（0.53545×） | 21.56 [21.46–22.26] / 21.33 [21.24–21.57] | 区间重叠基本持平；比纯 STORE（563,114,383 B / 2.35 s）小约 46.5% |
+
+  读表要点（均为实测事实，不做夸大承诺）：
+  - **视频打包提速显著且贴近直接存储**：108 个媒体混排组从 124.54 s 降到 39.15 s（单次省约 85.4 s，吞吐 72.5 → 230.7 MiB/s），仅比纯 STORE 的 37.71 s 慢约 3.8%；第 3 轮单轮整档 `verify` 参考耗时（n=1，读取端统一新版本二进制）由旧版 36.70 s 降到新版 22.17 s（纯 STORE 26.72 s），9 个视频子集组单轮 `verify` 由 6.45 s 降到 3.99 s。原因是新版 108 文件组 2,340 个数据帧里有 **2,264 帧直接写成 STORE**（覆盖 **97.9%** 原文，原文共 8,840.6 MiB），只剩 76 帧（191.2 MiB 原文）走 PaktLZ；9 个视频子集组 399 帧里 384 帧（96.5% 原文）走 STORE。
+  - **消除体积膨胀的真实边界**：三组视频语料上**新 PaktLZ 归档都比纯 `--codec store` 更小**（保留的少量可压元数据帧省下的字节超过多出的砖/填充开销），相对原文件输入最大偏差仅 `+0.018%`（9 视频组 +291,814 B 纯容器填充），108 文件组和小样组甚至比原文件更小。代价是预检只看每帧前 64 KiB：前 64 KiB 像高熵码流、后半段略可压的少量帧被跳过完整 PaktLZ，因此小样组比旧 PaktLZ 大 1.57 MiB（+0.71%，小样组归档仍小于输入与 STORE）、108 文件混排组比旧 PaktLZ 大约 55.09 MiB（即旧版多花约 85 s 多压出的那部分尾部收益，但旧版相对输入也只省了 0.63%）。**对纯视频追求最小容器开销或最快打包，显式 `--codec store` 依然是直接选择**。
+  - **可压数据零体积损失、有小的常数时间代价**：纯代码组 60 个数据帧 100% 保留 PaktLZ，新旧全部 10 次独立运行经独立 Python 按砖 AEAD 解密后，数据砖明文 SHA-256 与逐帧头参数/长度序列哈希**只有一个唯一值**（证明码流与帧头逐字节等于基线）。但预检通过帧在实现上会构造一份完整 STORE 候选帧做长度比较，导致每帧多一次约 4 MiB 的分配与拷贝，240 MiB 代码 `pack` 中位增加约 0.55 s（区间不重叠，属真实常数开销而非采样误差）；后续可在不改变任何编码字节的前提下按 STORE 帧头编码长度直接比较帧长、只在选中 STORE 时才生成 STORE 帧来消掉这部分分配拷贝。混合语料里代码与 DLL 占约 2/3 且正常保留 PaktLZ（92 帧 / 356.6 MiB 原文，另有 46 帧 / 180.2 MiB 视频落 STORE），所以总打包耗时基本持平（21.33 s vs 21.56 s，区间重叠），体积仍远小于纯 STORE。
+  - **正确性核验**：所有计时运行产出的归档都通过 `pakt verify`；`new-paktlz` 在全部 5 个场景均做了完整 `extract` 并与源文件逐文件 SHA-256 比对一致（其中 108 文件组在第 3 轮把 8.82 GiB 全量解包核对 108/108 文件一致），`old-paktlz` 在前三个场景也做了同样核验；`--threads` 默认单线程口径。CLI 每次运行写入新的 `META.created_ns` 时间戳，因此整归档文件 SHA-256 每次不同属正常，编码确定性由上述解砖明文哈希与单元测试验证；页缓存因 15.8 GiB 内存容纳不下 8.82 GiB 全集而存在冷热混合，已用交错顺序抵消顺序漂移。
+
+- **门禁验证（最终源码同一状态下实测通过）**：Windows（Rust 1.100.1 MSVC）与 WSL2 Ubuntu-26.04（Rust 1.100.1）的 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 全部通过（`--list` 口径 Windows **401** 项、WSL **407** 项，较基线各新增 6 项，0 失败；两平台相差 6 项为既有 `cfg(unix)` 用例）；`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked -p pakt-engine` 通过。`pakt-vectors check` 对 `vectors/v0`–`v9` 全部通过（`vectors/` 与 `Cargo.lock` 零改动，`paktlz_fast_encoder_output_is_byte_exact` 编码器 Oracle 字节不变）。干净 Python venv 下 10 个 `tools/verify_vectors*.py` 独立向量脚本、`--codec store` 归档的 `tools/verify_content_hash.py` 与 `tools/check_publish_metadata.py`（本地未提交工作区加 `--allow-dirty`）全部通过。WSL 下完整 CI smoke（CLI、外部 `pakt-engine-smoke` 消费端各 API smoke 与篡改负向、禁止依赖 `pakt-cli` 断言）以及 100,000 次 `fuzz-fec-table` / `fuzz-fec-repair` / `fuzz-rekey-history` 冒烟通过。MSRV Rust **1.92.0**：WSL `cargo +1.92.0 build --workspace --release --locked` 及 CI MSRV pack/verify/extract smoke 通过，Windows `cargo +1.92.0 check --workspace --all-targets --locked` 通过。新增 6 个测试函数覆盖内存构建器、`pack_paths`（含 `--dict auto` 混排）、流式 `PushArchiveWriter` 与 CLI 端到端，涵盖字典、固实组、FEC（含 PARITY 砖跳过）、口令加密、64 KiB 边界与双向兼容性。以上为本地门禁结果；远端 GitHub Actions 需推送后在干净环境中另行运行确认。
+
+
 ## 公开文档精简（2026-12-25）
 
 - 公开仓库 `docs/` 仅保留对外核心文档：PAKT-1 格式规范、M1–M3 勘误、`pakt-engine` 开发指南、预览版功能与风险报告、路线图；内部过程文档（131 个文件，含实施与证据记录、工程质量标准、规划/进度/backlog、基准原始数据、fuzz/回归证据、里程碑冻结与签核记录等）已从当前公开版本移除，完整保留在 Git 历史提交中。

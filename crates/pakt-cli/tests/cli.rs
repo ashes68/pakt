@@ -1104,6 +1104,96 @@ fn cli_pack_defaults_to_paktlz_fast_and_preserves_overrides() {
 }
 
 #[test]
+fn cli_paktlz_noncompete_auto_store_on_video_like_data() {
+    use pakt_cli::layout::read_brick;
+    use pakt_cli::source::FileSource;
+    use pakt_crypto::brick::open_brick;
+    use pakt_spec::consts::{CODEC_ID_PAKTLZ, CODEC_ID_STORE};
+    use pakt_spec::frame::FrameHeader;
+
+    let dir = TestDir::new("paktlz-auto-store");
+    let video = dir.path().join("clip.mp4");
+    let log = dir.path().join("app.log");
+    let mut state = 0x1234_5678_9ABCu64;
+    let mut vdata = Vec::with_capacity(2 * 1024 * 1024 + 4096);
+    while vdata.len() < 2 * 1024 * 1024 + 4096 {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let word = state.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+        let take = (2 * 1024 * 1024 + 4096 - vdata.len()).min(8);
+        vdata.extend_from_slice(&word[..take]);
+    }
+    let ldata = b"2026-12-26T12:00:00Z INFO service=video request processed ok\n".repeat(4000);
+    fs::write(&video, &vdata).unwrap();
+    fs::write(&log, &ldata).unwrap();
+
+    let first_frame = |archive: &Path| {
+        let source = FileSource::open(archive).unwrap();
+        let reader = pakt_cli::stream::ArchiveReader::open(
+            &source,
+            source.len(),
+            pakt_cli::archive::Secret::Plaintext,
+        )
+        .unwrap();
+        let sb = *reader.superblock();
+        let (handle, payload) = read_brick(&source, &sb, 0).unwrap();
+        let opened = open_brick(&[0; 32], &handle.header, &payload).unwrap();
+        let (header, header_len) =
+            FrameHeader::decode_m1(&opened, sb.max_frame_raw.into()).unwrap();
+        assert!(opened.len() >= header_len + header.body_len as usize);
+        header
+    };
+
+    for extra in [&[][..], &["--codec", "paktlz"][..]] {
+        let archive = dir.path().join(format!("video-{}.pakt", extra.len()));
+        let mut args = vec!["pack", "-o", archive.to_str().unwrap(), "--plaintext"];
+        args.extend_from_slice(extra);
+        args.push(video.to_str().unwrap());
+        let out = run(&args, &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+
+        let header = first_frame(&archive);
+        assert_eq!(header.codec_id, CODEC_ID_STORE);
+        assert_eq!(header.body_len, vdata.len() as u64);
+        assert_eq!(header.dict_ref, 0);
+        assert!(header.filters.as_slice().is_empty());
+
+        let out = run(&["verify", archive.to_str().unwrap(), "--plaintext"], &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let dest = dir.path().join(format!("out-video-{}", extra.len()));
+        let out = run(
+            &[
+                "extract",
+                archive.to_str().unwrap(),
+                "-C",
+                dest.to_str().unwrap(),
+                "--plaintext",
+            ],
+            &[],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(fs::read(dest.join("clip.mp4")).unwrap(), vdata);
+    }
+
+    let log_archive = dir.path().join("log.pakt");
+    let out = run(
+        &[
+            "pack",
+            "-o",
+            log_archive.to_str().unwrap(),
+            "--plaintext",
+            log.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let log_header = first_frame(&log_archive);
+    assert_eq!(log_header.codec_id, CODEC_ID_PAKTLZ);
+    assert!(log_header.body_len < log_header.raw_len);
+}
+
+#[test]
 fn cli_filter_chain_roundtrip_and_argument_errors() {
     let dir = TestDir::new("filters");
     let input_dir = dir.path().join("tree");

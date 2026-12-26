@@ -458,3 +458,49 @@ fn repair_cancel_removes_temporary_copy_and_keeps_archive() {
     assert_eq!(names, vec!["fec.pakt".to_string()]);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn push_paktlz_noncompete_auto_store_roundtrip() {
+    use pakt_engine::extract_archive;
+    let dir = temp_dir("push-paktlz-auto-store");
+    let mut state = 0x9E37_79B9u64;
+    let mut random_payload = Vec::with_capacity(2 * 1024 * 1024);
+    while random_payload.len() < 2 * 1024 * 1024 {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let word = state.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+        let take = (2 * 1024 * 1024 - random_payload.len()).min(8);
+        random_payload.extend_from_slice(&word[..take]);
+    }
+    let text_payload =
+        b"2026-12-26T09:00:00Z INFO stream line for paktlz compression check\n".repeat(30_000);
+    let entries = [
+        PackEntry::file("stream.log", text_payload.len() as u64, 0),
+        PackEntry::file("video.bin", random_payload.len() as u64, 0),
+    ];
+    let payloads = vec![text_payload.clone(), random_payload.clone()];
+    let options = PackOptions {
+        codec: Codec::PaktLz,
+        ..PackOptions::default()
+    };
+    let bytes = push_archive(&entries, &payloads, &options);
+    let archive = dir.join("push.pakt");
+    fs::write(&archive, &bytes).unwrap();
+    let out = dir.join("out");
+    extract_archive(
+        &archive,
+        &out,
+        Secret::Plaintext,
+        &[],
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(out.join("stream.log")).unwrap(), text_payload);
+    assert_eq!(fs::read(out.join("video.bin")).unwrap(), random_payload);
+    assert!(
+        bytes.len() < payloads.iter().map(Vec::len).sum::<usize>(),
+        "mixed push archive should compress text while storing video"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

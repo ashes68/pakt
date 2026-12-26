@@ -11,7 +11,7 @@ Pakt 是一个离线归档格式与命令行工具：把文件和目录打成单
 ## 能力概览
 
 - **单文件离线归档**：64 B 文件头、自包含清单、按砖（brick）校验与可校验跳读。
-- **压缩与过滤器**：默认 PaktLZ FAST，另支持 STORE、Zstd、XZ 与逐帧竞争选择；支持强制预压缩过滤器、字典与固实组。
+- **压缩与过滤器**：默认 PaktLZ FAST（非竞争下大于 64 KiB 的数据帧会自动做 STORE 预检与回退，压不动的帧直接按 STORE 存储）；另支持 STORE、Zstd、XZ 与逐帧竞争选择；支持强制预压缩过滤器、字典与固实组。
 - **加密与签名**：口令或收件人公钥加密；可选 Ed25519 + ML-DSA-65 双算法归档签名。
 - **完整性与修复**：BLAKE3 链与逐砖 AEAD；可选 FEC 冗余与 `pakt repair` 原地修复；`pakt rekey` 支持换密换钥。
 - **CLI 体验**：7 个长耗时命令支持进度条与 Ctrl+C / Ctrl+Break 协作式取消（退出码 130），进度只写 stderr，不污染 stdout。
@@ -31,6 +31,10 @@ Set-Content -Path hello.txt -Value 'Hello, Pakt' -Encoding UTF8
 ```
 
 示例使用不加密的 `--plaintext`。普通 `pack` 默认使用 PaktLZ FAST；需要不压缩时显式传入 `--codec store`。其他命令见 `pakt --help`。
+
+关于已经压缩过的视频/图片等大文件：无损压缩本来就压不动 H.264/H.265/AV1 或 JPEG 的内部码流，但非竞争 PaktLZ 会自动避免“白忙一场”——大于 64 KiB 的数据帧先取前 64 KiB 做 PaktLZ 预检，采样压不小就直接写 STORE 帧、跳过整帧 PaktLZ 编码；预检通过的再比较完整帧大小，只有严格小于 STORE 才保留 PaktLZ（平局也归 STORE）。因此视频帧体不会再因压缩而膨胀，实测整包体积都比纯 STORE 更小（相对原文件最多只剩容器对齐填充的极微量固定开销），打包耗时也贴近直接存储；≤64 KiB 小帧、显式 `--codec store/zstd/xz` 与 `--compete` 规则不变。若明确只存视频并追求最短打包时间，仍可直接加 `--codec store`。
+
+实测参考（同机 release、不加密的 `--plaintext`，详细口径见 [CHANGELOG](CHANGELOG.md)）：108 个 H.264/HEVC 视频与 JPEG 图片共约 8.82 GiB 混排时，默认 PaktLZ 打包中位耗时从 **124.5 s 降到 39.2 s（约 3.2 倍，接近纯 `--codec store` 的 37.7 s）**，归档比纯 STORE 小且不比原文件膨胀；另一组 1.54 GiB 视频从 21.1 s 降到 7.3 s（约 2.9 倍）。可压源码的压缩码流和帧头与改动前逐字节一致，但因每帧多做 STORE 候选比较会多花少量常数时间（240 MiB 纯代码 `pack` 中位 6.42 s→6.97 s）；少数“前 64 KiB 不可压、后半段略可压”的视频帧会比旧 PaktLZ 略少省一点空间（详见 CHANGELOG）。
 
 长耗时命令（`pack`、`extract`、`verify`、`list`、`sign`、`rekey`、`repair`）在终端 stderr 默认显示进度条，脚本/管道下默认关闭；可用 `--progress` 强制开启（管道下按行输出快照）或 `--no-progress` 强制关闭。按 **Ctrl+C**（Windows 也支持 **Ctrl+Break**）在下一个数据块/条带边界协作取消并退出码 **130**（stderr `pakt: cancelled`），不会发布半成品归档；再按一次会立即强制退出（退出码 130，可能留下 `.pakt-tmp-*` 临时文件需手动清理）。
 
@@ -61,6 +65,8 @@ pakt-engine = { path = "../pakt/crates/pakt-engine" }
 - **错误模型**：`EngineError::{Pakt, Io, Arg, Cancelled}`；`Pakt` 透传 22 个冻结 `ErrorCode`。
 
 库不依赖 `pakt-cli`。`Codec::PaktLzHc`（`0x02`）为实验性变体：CLI 不暴露、`Codec::parse_cli("paktlz-hc")` 返回 `None`、不推荐新归档使用，仅保留 `0x02` 解码与库内显式实验。
+
+库默认 `PackOptions::codec` 仍是 `Codec::Store`；库调用方若显式设置 `Codec::PaktLz` 且 `compete: false`（对应 CLI 默认或 `--codec paktlz`），同样适用上述“大于 64 KiB 数据帧的 64 KiB 预检与整帧 STORE 回退”规则，回退帧为普通 `STORE` 帧（`codec_id=0x00`、空过滤链、`dict_ref=0`），格式、读取兼容性与 `paktlz::encode_fast*` 纯编码器函数均不变。
 
 ```rust
 use pakt_engine::{inspect_archive_source, verify_archive_source_with_options, ArchiveReader, FileSource, ReadOptions, Secret};

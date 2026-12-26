@@ -42,6 +42,24 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum M1Codec {
     Store,
+    /// PaktLZ FAST (`0x01`).
+    ///
+    /// When writing archives (`pack_paths`, `PushArchiveWriter`, in-memory
+    /// builders) with `compete == false` (CLI default `pack` and explicit
+    /// `--codec paktlz` included), data frames larger than 64 KiB first run a
+    /// 64 KiB PaktLZ pre-check on the first 64 KiB (after applying the
+    /// configured pre-compression filter chain and dictionary reference):
+    /// if the sample body is not strictly smaller than 64 KiB, the frame is
+    /// written directly as `STORE` (`codec_id=0x00`, empty filter chain,
+    /// `dict_ref=0`) without encoding the whole frame. If the pre-check
+    /// passes, PaktLZ is kept only when its complete encoded frame is strictly
+    /// smaller than the `STORE` frame (ties prefer `STORE`).
+    ///
+    /// Data frames of at most 64 KiB, `compete == true` (`--compete`), other
+    /// codecs, and pure codec entry points (`paktlz::encode_fast*`,
+    /// `pakt bench codec`) are unchanged. The PZL1 bitstream and `META.tier_id`
+    /// (`1`, policy label) are unchanged; readers dispatch each frame by its
+    /// own frame-header `codec_id`.
     PaktLz,
     /// Experimental PaktLZ-HC encoder (PAKT-1 codec id `0x02`).
     ///

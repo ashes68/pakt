@@ -20,7 +20,7 @@ usage:
   pakt bench   codec --input FILE --codec <paktlz> [--runs N] [--json]
   pakt --help | --version
 
-Without --compete, pack defaults to --codec paktlz (FAST); use --codec store for no compression.
+Without --compete, pack defaults to --codec paktlz (FAST; data frames >64 KiB probe 64 KiB and fall back to STORE when PaktLZ is not smaller); use --codec store for no compression.
 Password may also be supplied via PAKT_PASSWORD when no secret flag is given (not used by repair or rekey).
 For pack/extract/verify/list/sign/rekey/repair, progress renders on a TTY stderr (or with --progress), never on stdout. Ctrl+C cancels cooperatively (exit 130; second Ctrl+C forces exit).";
 

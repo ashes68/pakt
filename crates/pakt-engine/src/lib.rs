@@ -76,6 +76,11 @@
 //!   PaktLz FAST default); [`pack_paths`] writes to a same-directory temporary
 //!   file and atomically publishes only a complete archive, refusing an
 //!   existing destination (`E_PATH`).
+//! * Non-competing [`Codec::PaktLz`] archive writing (`compete == false`) stores
+//!   data frames larger than 64 KiB as `STORE` when a 64 KiB sample probe does
+//!   not shrink it or the full PaktLZ frame is not strictly smaller than
+//!   `STORE`; frames of at most 64 KiB and the pure `paktlz` encoder functions
+//!   are unchanged.
 //! * [`Codec::PaktLzHc`] is an experimental `0x02` codec retained for decoding
 //!   existing frames and internal experiments. [`Codec::parse_cli`] rejects
 //!   `paktlz-hc`, the CLI does not expose it, and it is excluded from the
