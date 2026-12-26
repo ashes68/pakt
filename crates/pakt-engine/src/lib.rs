@@ -142,13 +142,17 @@
 //!   ordered window (`frame_window.rs`) runs complete pure frame encodes on
 //!   `pakt-pack-worker` threads while the coordinator remains the only writer
 //!   of archive state; results and errors are consumed strictly in submission
-//!   order. The default and `threads = 1` keep the original synchronous path;
-//!   pure STORE (`codec == Store && !compete`) bypasses the frame window even
-//!   when `threads > 1`. For fixed metadata/manifest, `threads > 1` produces
-//!   byte-identical archives to `threads = 1`. The desktop write-window budget
-//!   and per-task reservation are provisional until P0 allocation measurements
-//!   freeze the table; this layer does not change codecs, profiles, filters,
-//!   encryption, frozen format/vectors, or error codes.
+//!   order. The default and `threads = 1` keep the original synchronous path.
+//!   Pure STORE (`codec == Store && !compete`) with `threads > 1` does not use
+//!   the frame encoder window; it uses a bounded ordered seal pipeline that
+//!   runs brick sealing/authentication and leaf hashing on the same worker
+//!   threads while the coordinator remains the only archive state writer.
+//!   FEC observes data bricks in submission order. For fixed metadata/manifest,
+//!   `threads > 1` produces byte-identical archives to `threads = 1`. The
+//!   desktop write-window budget (256 MiB) and per-task reservations follow
+//!   the P0 record in `frame_window.rs`; the pure STORE seal task reserve is
+//!   `store_seal_task_reserve_kib`. This layer does not change codecs,
+//!   profiles, filters, encryption, frozen format/vectors, or error codes.
 
 #![forbid(unsafe_code)]
 
@@ -175,7 +179,9 @@ pub mod stream;
 pub mod tuning;
 
 mod frame_window;
+mod ordered_window;
 mod rand;
+mod seal_window;
 
 #[cfg(any(test, feature = "testutil"))]
 #[doc(hidden)]

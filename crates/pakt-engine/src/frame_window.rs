@@ -1,17 +1,15 @@
 //! Bounded dynamic ordered window and worker pool for parallel frame encoding.
 //!
-//! This module owns only scheduling: jobs are submitted by the coordinator,
-//! workers run the pure frame encoder, and results become consumable strictly
-//! in submission order. It deliberately knows nothing about archive state,
-//! writers, keys, bricks, or concrete codecs.
+//! This module owns the frame-specific contract and memory reservation; the
+//! shared scheduling machinery lives in [`crate::ordered_window`]. It
+//! deliberately knows nothing about archive state, writers, bricks, or
+//! concrete codecs.
 
 use crate::archive::M1PackOptions;
 use crate::codec::{encoder_workspace_upper_kib, M1Codec, XzProfile};
-use pakt_spec::error::{ErrorCode, PaktError};
-use std::collections::VecDeque;
-use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{Builder, JoinHandle};
+use crate::ordered_window::OrderedWindow;
+use pakt_spec::error::PaktError;
+use std::sync::Arc;
 
 /// P0-frozen scratch reservation: 64 KiB sample probes (including filtered
 /// sample copies), temporary buffers and small per-task allocations.
@@ -69,6 +67,25 @@ pub(crate) fn write_task_reserve_kib(options: &M1PackOptions) -> u64 {
     )
 }
 
+/// Working-memory reservation for one in-flight STORE brick sealing job.
+///
+/// The worker receives encoded STORE frames, builds the padded brick
+/// plaintext, drops the frames, seals the brick and computes its Merkle leaf.
+/// Peak residency is therefore `frames + plaintext` or `plaintext + payload`,
+/// each bounded by `max_brick_plain`; the reservation covers two whole brick
+/// buffers plus allocator slack and fixed bookkeeping. It intentionally limits
+/// the sum of in-flight task reservations, not process RSS.
+pub(crate) fn store_seal_task_reserve_kib(max_brick_plain: usize) -> u64 {
+    let plain_kib = u64::try_from(max_brick_plain)
+        .unwrap_or(u64::MAX)
+        .div_ceil(1024);
+    let allocator_slack_kib = plain_kib.div_ceil(8).saturating_add(16);
+    plain_kib
+        .saturating_mul(2)
+        .saturating_add(allocator_slack_kib)
+        .saturating_add(FIXED_FRAME_TASK_OVERHEAD_KIB)
+}
+
 /// Pure per-frame encoder used by workers. It must not touch archive state or
 /// external I/O; all mutable encoder state is local to one call.
 pub(crate) trait FrameEncoder: Send + Sync + 'static {
@@ -85,206 +102,55 @@ where
 }
 
 struct FrameJob {
-    seq: u64,
     entry_index: usize,
     raw_len: u64,
     raw: Vec<u8>,
 }
 
+struct FrameResult {
+    entry_index: usize,
+    raw_len: u64,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
 pub(crate) struct FrameOutput {
     pub(crate) entry_index: usize,
     pub(crate) raw_len: u64,
     pub(crate) result: Result<Vec<u8>, PaktError>,
-    seq: u64,
 }
 
-struct WindowState {
-    queue: VecDeque<FrameJob>,
-    done: Vec<Option<FrameOutput>>,
-    closed: bool,
-}
-
-struct Shared {
-    state: Mutex<WindowState>,
-    ready: Condvar,
-    encoder: Arc<dyn FrameEncoder>,
-    capacity: usize,
-}
-
-struct SlotGuard {
-    shared: Arc<Shared>,
-    seq: u64,
-    entry_index: usize,
-    raw_len: u64,
-    armed: bool,
-}
-
-impl Drop for SlotGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let slot = (self.seq % self.shared.capacity as u64) as usize;
-        if state.done[slot].is_none() {
-            state.done[slot] = Some(FrameOutput {
-                entry_index: self.entry_index,
-                raw_len: self.raw_len,
-                result: Err(PaktError::new(
-                    ErrorCode::Format,
-                    "frame worker aborted before publishing a result",
-                )),
-                seq: self.seq,
-            });
-            self.shared.ready.notify_all();
-        }
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_FAIL_SPAWN_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
-
-fn run_worker(shared: Arc<Shared>) {
-    loop {
-        let job = {
-            let mut state = shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            loop {
-                if state.closed {
-                    return;
-                }
-                if let Some(job) = state.queue.pop_front() {
-                    break job;
-                }
-                state = shared
-                    .ready
-                    .wait(state)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
-        };
-        let mut guard = SlotGuard {
-            shared: Arc::clone(&shared),
-            seq: job.seq,
-            entry_index: job.entry_index,
-            raw_len: job.raw_len,
-            armed: true,
-        };
-        let result = catch_unwind(AssertUnwindSafe(|| shared.encoder.encode(&job.raw)))
-            .unwrap_or_else(|_| {
-                Err(PaktError::new(
-                    ErrorCode::Format,
-                    "frame worker panicked during encode",
-                ))
-            });
-        {
-            let mut state = shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let slot = (job.seq % shared.capacity as u64) as usize;
-            if state.done[slot].is_none() {
-                state.done[slot] = Some(FrameOutput {
-                    entry_index: job.entry_index,
-                    raw_len: job.raw_len,
-                    result,
-                    seq: job.seq,
-                });
-                shared.ready.notify_all();
-            }
-            guard.armed = false;
-        }
-    }
-}
-
-/// Dynamic bounded ordered window. The coordinator submits at most
-/// `capacity` jobs and consumes results strictly in sequence order.
+/// Dynamic bounded ordered window for complete frame encodes.
 pub(crate) struct FrameWindow {
-    shared: Arc<Shared>,
-    workers: Vec<JoinHandle<()>>,
-    capacity: usize,
-    next_seq: u64,
-    next_consume: u64,
+    inner: OrderedWindow<FrameJob, FrameResult>,
 }
 
 impl FrameWindow {
     pub(crate) fn new(capacity: usize, encoder: Arc<dyn FrameEncoder>) -> Result<Self, PaktError> {
-        if capacity == 0 {
-            return Err(PaktError::new(
-                ErrorCode::Arg,
-                "frame window capacity must be at least 1",
-            ));
-        }
-        let shared = Arc::new(Shared {
-            state: Mutex::new(WindowState {
-                queue: VecDeque::new(),
-                done: (0..capacity).map(|_| None).collect(),
-                closed: false,
-            }),
-            ready: Condvar::new(),
-            encoder,
-            capacity,
+        let work = Arc::new(move |job: FrameJob| -> Result<FrameResult, PaktError> {
+            let FrameJob {
+                entry_index,
+                raw_len,
+                raw,
+            } = job;
+            let bytes = encoder.encode(&raw)?;
+            Ok(FrameResult {
+                entry_index,
+                raw_len,
+                bytes,
+            })
         });
-        let mut workers = Vec::with_capacity(capacity);
-        for attempt in 0..capacity {
-            #[cfg(not(test))]
-            let _ = attempt;
-            #[cfg(test)]
-            let inject_failure = TEST_FAIL_SPAWN_AT.with(|cell| cell.get() == Some(attempt));
-            #[cfg(not(test))]
-            let inject_failure = false;
-            let worker_shared = Arc::clone(&shared);
-            let spawned = if inject_failure {
-                Err(std::io::Error::other("injected frame worker spawn failure"))
-            } else {
-                Builder::new()
-                    .name("pakt-pack-worker".to_owned())
-                    .spawn(move || run_worker(worker_shared))
-            };
-            match spawned {
-                Ok(handle) => workers.push(handle),
-                Err(_) => {
-                    {
-                        let mut state = shared
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.closed = true;
-                        state.queue.clear();
-                        shared.ready.notify_all();
-                    }
-                    for handle in workers {
-                        let _ = handle.join();
-                    }
-                    return Err(PaktError::new(
-                        ErrorCode::LocalBudget,
-                        "failed to spawn frame worker thread",
-                    ));
-                }
-            }
-        }
         Ok(Self {
-            shared,
-            workers,
-            capacity,
-            next_seq: 0,
-            next_consume: 0,
+            inner: OrderedWindow::new(capacity, "pakt-pack-worker", work)?,
         })
     }
 
     pub(crate) const fn capacity(&self) -> usize {
-        self.capacity
+        self.inner.capacity()
     }
 
     pub(crate) fn in_flight(&self) -> usize {
-        (self.next_seq - self.next_consume) as usize
+        self.inner.in_flight()
     }
 
     pub(crate) fn submit(
@@ -293,117 +159,40 @@ impl FrameWindow {
         raw_len: u64,
         raw: Vec<u8>,
     ) -> Result<(), PaktError> {
-        if self.in_flight() >= self.capacity {
-            return Err(PaktError::new(
-                ErrorCode::LocalBudget,
-                "frame window is full",
-            ));
-        }
-        let seq = self.next_seq;
-        let slot = (seq % self.capacity as u64) as usize;
-        {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.closed {
-                return Err(PaktError::new(
-                    ErrorCode::LocalBudget,
-                    "frame window is closed",
-                ));
-            }
-            if state.done[slot].is_some() {
-                return Err(PaktError::new(
-                    ErrorCode::Format,
-                    "frame window slot is still occupied",
-                ));
-            }
-            state.queue.push_back(FrameJob {
-                seq,
-                entry_index,
-                raw_len,
-                raw,
-            });
-            self.shared.ready.notify_all();
-        }
-        self.next_seq += 1;
-        Ok(())
+        self.inner.submit(FrameJob {
+            entry_index,
+            raw_len,
+            raw,
+        })
     }
 
     pub(crate) fn wait_next(&mut self) -> Result<FrameOutput, PaktError> {
-        if self.next_consume >= self.next_seq {
-            return Err(PaktError::new(
-                ErrorCode::Format,
-                "no in-flight frame to wait for",
-            ));
-        }
-        let seq = self.next_consume;
-        let slot = (seq % self.capacity as u64) as usize;
-        let output = {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            loop {
-                if let Some(output) = state.done[slot].take() {
-                    break output;
-                }
-                if state.closed {
-                    return Err(PaktError::new(
-                        ErrorCode::Format,
-                        "frame window closed before result was published",
-                    ));
-                }
-                state = self
-                    .shared
-                    .ready
-                    .wait(state)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
-        };
-        if output.seq != seq {
-            return Err(PaktError::new(
-                ErrorCode::Format,
-                "frame window result sequence mismatch",
-            ));
-        }
-        self.next_consume += 1;
-        Ok(output)
+        let result = self.inner.wait_next()?;
+        Ok(FrameOutput {
+            entry_index: result.entry_index,
+            raw_len: result.raw_len,
+            result: Ok(result.bytes),
+        })
     }
 
     pub(crate) fn close(&mut self) {
-        if self.workers.is_empty() {
-            return;
-        }
-        {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.closed = true;
-            state.queue.clear();
-            self.shared.ready.notify_all();
-        }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for FrameWindow {
-    fn drop(&mut self) {
-        self.close();
+        self.inner.close();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ordered_window::TEST_FAIL_SPAWN_AT;
+    use pakt_spec::error::ErrorCode;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn store_seal_task_reserve_is_frozen() {
+        // MAX_BRICK_STORED - 16 = 20,971,504 bytes = 20,480 KiB.
+        assert_eq!(store_seal_task_reserve_kib(20 * 1024 * 1024 - 16), 43_600);
+    }
 
     #[test]
     fn results_follow_submission_order_despite_worker_completion_order() {
@@ -447,8 +236,7 @@ mod tests {
         });
         let mut window = FrameWindow::new(2, encoder).unwrap();
         window.submit(0, 5, b"panic".to_vec()).unwrap();
-        let output = window.wait_next().unwrap();
-        let error = output.result.unwrap_err();
+        let error = window.wait_next().unwrap_err();
         assert_eq!(error.code, ErrorCode::Format);
         assert!(error.context.contains("panicked"));
         window.close();

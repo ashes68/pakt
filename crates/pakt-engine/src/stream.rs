@@ -15,7 +15,9 @@ use crate::archive::{
 use crate::codec::{effective_mem_limit, M1Codec};
 use crate::control::{OperationControl, ProgressPhase};
 use crate::fec_writer::{FecParams, FecWriter, FecWriterError};
-use crate::frame_window::{write_task_reserve_kib, FrameEncoder, FrameWindow};
+use crate::frame_window::{
+    store_seal_task_reserve_kib, write_task_reserve_kib, FrameEncoder, FrameWindow,
+};
 use crate::layout::{
     brick_mem_need_kib_for_encoded_frames, decode_dictionary_frame, decode_single_frame_raw,
     parse_brick_frames_observed, parse_brick_frames_with_dicts,
@@ -24,6 +26,7 @@ use crate::layout::{
     FrameSpan, ParsedBrick,
 };
 use crate::pipeline::{self, ReadOptions, WriteOptions};
+use crate::seal_window::SealWindow;
 use crate::source::{BrickSource, FileSource};
 use pakt_crypto::brick::{open_brick, seal_brick};
 use pakt_crypto::derive;
@@ -259,6 +262,7 @@ pub struct M1StreamingArchive<W: Write> {
     options: M1PackOptions,
     write_options: WriteOptions,
     frame_window: Option<FrameWindow>,
+    seal_window: Option<SealWindow>,
     entries: Vec<M1StreamEntry>,
     created_ns: i64,
     archive_uuid: [u8; 16],
@@ -426,6 +430,7 @@ impl<W: Write> M1StreamingArchive<W> {
             options: *options,
             write_options,
             frame_window: None,
+            seal_window: None,
             entries: entries.to_vec(),
             created_ns: meta.created_ns,
             archive_uuid: meta.uuid,
@@ -488,7 +493,7 @@ impl<W: Write> M1StreamingArchive<W> {
         self.options.codec == M1Codec::Store && !self.options.compete
     }
 
-    fn parallel_capacity(&self) -> usize {
+    fn frame_parallel_capacity(&self) -> usize {
         if self.pure_store_bypass() || self.write_options.threads() <= 1 {
             return 1;
         }
@@ -496,15 +501,27 @@ impl<W: Write> M1StreamingArchive<W> {
             .effective_slots(write_task_reserve_kib(&self.options))
     }
 
+    fn seal_parallel_capacity(&self) -> usize {
+        if !self.pure_store_bypass() || self.write_options.threads() <= 1 {
+            return 1;
+        }
+        self.write_options
+            .effective_slots(store_seal_task_reserve_kib(self.max_brick_plain))
+    }
+
     fn should_parallelize(&self) -> bool {
-        self.write_options.threads() > 1 && self.parallel_capacity() > 1
+        self.write_options.threads() > 1 && self.frame_parallel_capacity() > 1
+    }
+
+    fn should_parallel_seal(&self) -> bool {
+        self.write_options.threads() > 1 && self.seal_parallel_capacity() > 1
     }
 
     fn ensure_frame_window(&mut self) -> Result<(), StreamError> {
         if self.frame_window.is_some() {
             return Ok(());
         }
-        let capacity = self.parallel_capacity();
+        let capacity = self.frame_parallel_capacity();
         if capacity <= 1 {
             return Ok(());
         }
@@ -518,6 +535,18 @@ impl<W: Write> M1StreamingArchive<W> {
             max_brick_plain: self.max_brick_plain,
         });
         self.frame_window = Some(FrameWindow::new(capacity, encoder)?);
+        Ok(())
+    }
+
+    fn ensure_seal_window(&mut self) -> Result<(), StreamError> {
+        if self.seal_window.is_some() {
+            return Ok(());
+        }
+        let capacity = self.seal_parallel_capacity();
+        if capacity <= 1 {
+            return Ok(());
+        }
+        self.seal_window = Some(SealWindow::new(capacity, &self.dek, self.pad)?);
         Ok(())
     }
 
@@ -590,7 +619,7 @@ impl<W: Write> M1StreamingArchive<W> {
         self.dict_brick_index = Some(dict_index);
         self.dict_ref = 1;
         if !self.solid_members.is_empty() {
-            self.fec_end_segment();
+            self.fec_end_segment()?;
         }
         Ok(())
     }
@@ -600,9 +629,26 @@ impl<W: Write> M1StreamingArchive<W> {
     }
 
     /// Number of data bricks emitted so far (excluding the final manifest
-    /// bricks, which are written by [`Self::finish`]).
+    /// bricks, which are written by [`Self::finish`]). Includes sealed bricks
+    /// still queued in the STORE seal window.
     pub fn emitted_brick_count(&self) -> u64 {
-        self.sealed_dir.len() as u64
+        (self.sealed_dir.len() as u64).saturating_add(
+            self.seal_window
+                .as_ref()
+                .map_or(0, |window| window.in_flight() as u64),
+        )
+    }
+
+    fn next_data_brick_index(&self) -> Result<u64, StreamError> {
+        let index = u64::try_from(self.sealed_dir.len())
+            .map_err(|_| format_err("brick index overflow"))?
+            .checked_add(
+                self.seal_window
+                    .as_ref()
+                    .map_or(0, |window| window.in_flight() as u64),
+            )
+            .ok_or_else(|| format_err("brick index overflow"))?;
+        Ok(index)
     }
 
     pub fn begin_file(&mut self, entry_index: usize) -> Result<(), StreamError> {
@@ -734,7 +780,7 @@ impl<W: Write> M1StreamingArchive<W> {
                     first_brick,
                     brick_count: self.solid_brick_count,
                 });
-                self.fec_end_segment();
+                self.fec_end_segment()?;
             }
         } else {
             if !self.pending.is_empty() {
@@ -785,7 +831,7 @@ impl<W: Write> M1StreamingArchive<W> {
             .into());
         }
         if self.solid_brick_count == 0 {
-            self.fec_end_segment();
+            self.fec_end_segment()?;
         }
         let brick_index = self.emit_data_brick(vec![frame])?;
         if self.solid_first_brick.is_none() {
@@ -888,8 +934,7 @@ impl<W: Write> M1StreamingArchive<W> {
             )
             .into());
         }
-        let brick_index =
-            u64::try_from(self.sealed_dir.len()).map_err(|_| format_err("brick index overflow"))?;
+        let brick_index = self.next_data_brick_index()?;
         let entry_index_u64 =
             u64::try_from(entry_index).map_err(|_| format_err("entry index overflow"))?;
         self.extents.push(Extent {
@@ -905,6 +950,16 @@ impl<W: Write> M1StreamingArchive<W> {
     }
 
     fn append_brick(&mut self, header: BrickHeader, payload: &[u8]) -> Result<u64, StreamError> {
+        let leaf = leaf_hash(&header, payload)?;
+        self.append_brick_with_leaf(header, payload, leaf)
+    }
+
+    fn append_brick_with_leaf(
+        &mut self,
+        header: BrickHeader,
+        payload: &[u8],
+        leaf: [u8; 32],
+    ) -> Result<u64, StreamError> {
         let index =
             u64::try_from(self.sealed_dir.len()).map_err(|_| format_err("brick index overflow"))?;
         if header.brick_index != index {
@@ -923,7 +978,7 @@ impl<W: Write> M1StreamingArchive<W> {
             flags: header.flags,
             reserved: header.reserved,
         });
-        self.leaves.push(leaf_hash(&header, payload)?);
+        self.leaves.push(leaf);
         self.next_offset = offset
             .checked_add(BRICK_HEADER_LEN as u64)
             .and_then(|v| v.checked_add(payload.len() as u64))
@@ -944,7 +999,55 @@ impl<W: Write> M1StreamingArchive<W> {
         Ok((index, sealed.payload))
     }
 
+    fn drain_sealed_front(&mut self) -> Result<(), StreamError> {
+        let sealed = self
+            .seal_window
+            .as_mut()
+            .ok_or_else(|| format_err("seal window is not active"))?
+            .wait_next()?;
+        let index = self.append_brick_with_leaf(sealed.header, &sealed.payload, sealed.leaf)?;
+        if let Some(fec) = self.fec_writer.as_mut() {
+            fec.observe_data_brick(index, &sealed.payload)
+                .map_err(FecWriterError::into_stream)?;
+        }
+        Ok(())
+    }
+
+    fn drain_all_sealed(&mut self) -> Result<(), StreamError> {
+        while self
+            .seal_window
+            .as_ref()
+            .is_some_and(|window| window.in_flight() > 0)
+        {
+            self.drain_sealed_front()?;
+        }
+        Ok(())
+    }
+
+    fn close_seal_window(&mut self) {
+        if let Some(mut window) = self.seal_window.take() {
+            window.close();
+        }
+    }
+
     fn emit_data_brick(&mut self, frames: Vec<Vec<u8>>) -> Result<u64, StreamError> {
+        if self.should_parallel_seal() {
+            self.ensure_seal_window()?;
+            let full = self
+                .seal_window
+                .as_ref()
+                .is_some_and(|window| window.in_flight() >= window.capacity());
+            if full {
+                self.drain_sealed_front()?;
+            }
+            let index = self.next_data_brick_index()?;
+            let window = self
+                .seal_window
+                .as_mut()
+                .ok_or_else(|| format_err("seal window is not active"))?;
+            window.submit(index, frames)?;
+            return Ok(index);
+        }
         let (index, payload) = self.seal_and_append_brick(frames)?;
         if let Some(fec) = self.fec_writer.as_mut() {
             fec.observe_data_brick(index, &payload)
@@ -967,10 +1070,12 @@ impl<W: Write> M1StreamingArchive<W> {
         self.append_brick(header, payload)
     }
 
-    fn fec_end_segment(&mut self) {
+    fn fec_end_segment(&mut self) -> Result<(), StreamError> {
+        self.drain_all_sealed()?;
         if let Some(fec) = self.fec_writer.as_mut() {
             fec.end_segment();
         }
+        Ok(())
     }
 
     fn flush_brick(&mut self) -> Result<(), StreamError> {
@@ -995,6 +1100,8 @@ impl<W: Write> M1StreamingArchive<W> {
         self.drain_all_frames()?;
         self.ensure_dictionary_emitted()?;
         self.flush_brick()?;
+        self.drain_all_sealed()?;
+        self.close_seal_window();
         self.extents
             .sort_unstable_by_key(|e| (e.entry_index, e.brick_index, e.raw_offset));
         let data_bricks = self.sealed_dir.len() as u64;
@@ -4563,6 +4670,22 @@ mod tests {
         options: &M1PackOptions,
         write_options: WriteOptions,
     ) -> Vec<u8> {
+        parallel_stream_bytes_with_plan(
+            entries,
+            payloads,
+            options,
+            M1ArchivePlan::default(),
+            write_options,
+        )
+    }
+
+    fn parallel_stream_bytes_with_plan(
+        entries: &[M1StreamEntry],
+        payloads: &[&[u8]],
+        options: &M1PackOptions,
+        plan: M1ArchivePlan,
+        write_options: WriteOptions,
+    ) -> Vec<u8> {
         let mut archive = M1StreamingArchive::new_with_plan_and_write_options(
             Vec::new(),
             entries,
@@ -4575,7 +4698,7 @@ mod tests {
                 secret: Secret::Plaintext,
                 signing_key: None,
             },
-            M1ArchivePlan::default(),
+            plan,
             write_options,
         )
         .unwrap();
@@ -4698,7 +4821,7 @@ mod tests {
     }
 
     #[test]
-    fn pure_store_never_starts_frame_window_but_compressing_modes_do() {
+    fn pure_store_uses_seal_window_but_not_frame_window_when_parallel() {
         let payload: Vec<u8> = (0..200_000usize).map(|i| (i % 17) as u8).collect();
         let entries = vec![M1StreamEntry {
             path: "data.bin".to_string(),
@@ -4707,10 +4830,10 @@ mod tests {
             mode: M1_FILE_MODE,
             mtime_ns: TS,
         }];
-        for (codec, compete, expect_window) in [
-            (M1Codec::Store, false, false),
-            (M1Codec::PaktLz, false, true),
-            (M1Codec::Store, true, true),
+        for (codec, compete, expect_frame_window, expect_seal_window) in [
+            (M1Codec::Store, false, false, true),
+            (M1Codec::PaktLz, false, true, false),
+            (M1Codec::Store, true, true, false),
         ] {
             let options = M1PackOptions {
                 codec,
@@ -4737,12 +4860,109 @@ mod tests {
             archive.begin_file(0).unwrap();
             archive.push_file_chunk(&payload).unwrap();
             archive.end_file().unwrap();
+            archive.flush_brick().unwrap();
             assert_eq!(
                 archive.frame_window.is_some(),
-                expect_window,
+                expect_frame_window,
+                "codec={codec:?} compete={compete}"
+            );
+            assert_eq!(
+                archive.seal_window.is_some(),
+                expect_seal_window,
                 "codec={codec:?} compete={compete}"
             );
             let (_bytes, _) = archive.finish().unwrap();
         }
+    }
+
+    #[test]
+    fn store_seal_window_output_is_byte_identical_for_multiple_bricks() {
+        let payload: Vec<u8> = (0..21 * 1024 * 1024)
+            .map(|i| ((i * 37 + (i >> 9)) & 0xff) as u8)
+            .collect();
+        let entries = vec![M1StreamEntry {
+            path: "store-multi.bin".to_string(),
+            kind: 1,
+            size: payload.len() as u64,
+            mode: M1_FILE_MODE,
+            mtime_ns: TS,
+        }];
+        let payloads: Vec<&[u8]> = vec![&payload];
+        let options = M1PackOptions {
+            codec: M1Codec::Store,
+            content_hash: false,
+            ..M1PackOptions::default()
+        };
+        let sequential =
+            parallel_stream_bytes(&entries, &payloads, &options, WriteOptions::sequential());
+        let parallel =
+            parallel_stream_bytes(&entries, &payloads, &options, WriteOptions::with_threads(4));
+        assert_eq!(parallel, sequential);
+        let source = MemorySource::new(&parallel);
+        let len = parallel.len() as u64;
+        let unlocked = unlock_source(&source, len, Secret::Plaintext).unwrap();
+        assert!(
+            unlocked.directory.len() >= 3,
+            "expected >=2 data bricks + manifest"
+        );
+        verify_archive_source_full(&source, len, Secret::Plaintext, None).unwrap();
+
+        // FEC parity must observe data bricks in submission order even when
+        // sealing completes out of order. Four explicitly flushed small bricks
+        // keep the spec's minimum FEC k=4 while staying fast in debug builds.
+        let fec_entries: Vec<M1StreamEntry> = (0..4)
+            .map(|idx| M1StreamEntry {
+                path: format!("fec-{idx}.bin"),
+                kind: 1,
+                size: 4096,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            })
+            .collect();
+        let fec_payloads: Vec<Vec<u8>> = (0..4u8)
+            .map(|slot| {
+                (0..4096usize)
+                    .map(|i| i.wrapping_add(slot as usize) as u8)
+                    .collect()
+            })
+            .collect();
+        let build_fec = |write_options: WriteOptions| -> Vec<u8> {
+            let mut archive = M1StreamingArchive::new_with_plan_and_write_options(
+                Vec::new(),
+                &fec_entries,
+                &M1PackOptions {
+                    codec: M1Codec::Store,
+                    ..M1PackOptions::default()
+                },
+                M1StreamMeta {
+                    created_ns: TS,
+                    uuid: UUID,
+                    salt: SALT,
+                    dek: &DEK,
+                    secret: Secret::Plaintext,
+                    signing_key: None,
+                },
+                M1ArchivePlan {
+                    fec: Some(FecParams::new(4, 1).unwrap()),
+                    ..M1ArchivePlan::default()
+                },
+                write_options,
+            )
+            .unwrap();
+            for (idx, payload) in fec_payloads.iter().enumerate() {
+                archive.begin_file(idx).unwrap();
+                archive.push_file_chunk(payload).unwrap();
+                archive.end_file().unwrap();
+                archive.flush_brick().unwrap();
+            }
+            let (bytes, _) = archive.finish().unwrap();
+            bytes
+        };
+        let fec_sequential = build_fec(WriteOptions::sequential());
+        let fec_parallel = build_fec(WriteOptions::with_threads(4));
+        assert_eq!(fec_parallel, fec_sequential);
+        let fec_source = MemorySource::new(&fec_parallel);
+        let fec_len = fec_parallel.len() as u64;
+        verify_archive_source_full(&fec_source, fec_len, Secret::Plaintext, None).unwrap();
     }
 }

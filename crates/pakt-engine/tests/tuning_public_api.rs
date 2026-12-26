@@ -215,14 +215,49 @@ fn auto_reason_priority_and_disable_branches() {
     .unwrap();
     assert_eq!(small_read.reason(), PlanReason::DisabledByWorkloadSize);
 
-    // Pure STORE pack is disabled; non-competing STORE read depends on storage.
-    let store_pack = plan_execution(
-        &device(8),
-        &pack_hint(Codec::Store, 64 * 1024 * 1024),
+    // Pure STORE pack and non-competing STORE read depend on storage: auto
+    // mode only enables them with an SSD/NVMe hint.
+    let store_pack_hint = pack_hint(Codec::Store, 64 * 1024 * 1024);
+    for storage in [
+        StorageClass::Unknown,
+        StorageClass::Hdd,
+        StorageClass::Removable,
+        StorageClass::Network,
+    ] {
+        let plan = plan_execution(
+            &device(8).with_storage_class(storage),
+            &store_pack_hint,
+            &ExecutionPolicy::auto(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.reason(),
+            PlanReason::DisabledByStorePack,
+            "storage={storage:?}"
+        );
+    }
+    for storage in [StorageClass::SataSsd, StorageClass::Nvme] {
+        let plan = plan_execution(
+            &device(8).with_storage_class(storage),
+            &store_pack_hint,
+            &ExecutionPolicy::auto(),
+        )
+        .unwrap();
+        assert_eq!(plan.reason(), PlanReason::Enabled { threads: 6 });
+        assert_eq!(plan.write().threads(), 6);
+        assert_eq!(plan.write().max_inflight_mem_kib(), 262_144);
+        assert_eq!(plan.read(), ReadOptions::sequential());
+    }
+    let single_brick_store = plan_execution(
+        &device(8).with_storage_class(StorageClass::Nvme),
+        &pack_hint(Codec::Store, 10 * 1024 * 1024),
         &ExecutionPolicy::auto(),
     )
     .unwrap();
-    assert_eq!(store_pack.reason(), PlanReason::DisabledByStorePack);
+    assert_eq!(
+        single_brick_store.reason(),
+        PlanReason::DisabledBySingleTask
+    );
     let store_read_hint = read_hint(Codec::Store, 4, 64 * 1024 * 1024);
     for storage in [
         StorageClass::Unknown,
@@ -432,12 +467,22 @@ fn fixed_mode_overrides_heuristics_but_respects_hard_caps() {
 
     let store = plan_execution(
         &device(8),
-        &pack_hint(Codec::Store, 16 * 1024),
+        &pack_hint(Codec::Store, 64 * 1024 * 1024),
         &ExecutionPolicy::fixed(4),
     )
     .unwrap();
-    assert_eq!(store.reason(), PlanReason::DisabledByStorePack);
-    assert_eq!(store.write(), WriteOptions::sequential());
+    assert_eq!(store.reason(), PlanReason::Enabled { threads: 4 });
+    assert_eq!(store.write().threads(), 4);
+    assert_eq!(store.read(), ReadOptions::sequential());
+
+    let store_memory_bound = plan_execution(
+        &device(8),
+        &pack_hint(Codec::Store, 64 * 1024 * 1024),
+        &ExecutionPolicy::fixed_with_memory(4, 32 * 1024),
+    )
+    .unwrap();
+    assert_eq!(store_memory_bound.reason(), PlanReason::DisabledByMemory);
+    assert_eq!(store_memory_bound.write(), WriteOptions::sequential());
 
     let store_read = plan_execution(
         &device(8).with_storage_class(StorageClass::Hdd),

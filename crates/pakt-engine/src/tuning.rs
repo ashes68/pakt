@@ -18,13 +18,14 @@
 
 use crate::archive::{M1_MAX_DECODER_MEM_KIB, M1_MAX_FRAME_RAW, M2_FAST_MAX_FRAME_RAW};
 use crate::codec::{M1Codec, XzProfile};
-use crate::frame_window::write_task_reserve_kib_parts;
+use crate::frame_window::{store_seal_task_reserve_kib, write_task_reserve_kib_parts};
 use crate::pack::PackOptions;
 use crate::pipeline::{
     effective_slot_cap, single_brick_limit_kib, ReadOptions, WriteOptions,
     DESKTOP_READ_WINDOW_BUDGET_KIB, DESKTOP_WRITE_WINDOW_BUDGET_KIB, MAX_READ_SLOTS,
     MAX_WRITE_SLOTS,
 };
+use pakt_spec::consts::MAX_BRICK_STORED;
 use pakt_spec::error::{ErrorCode, PaktError};
 
 /// P0-frozen auto-mode small-task cutoff: below 8 MiB the cost of starting
@@ -489,7 +490,7 @@ impl ExecutionPlan {
             }
             PlanReason::DisabledBySingleTask => "sequential: fewer than two parallel tasks".into(),
             PlanReason::DisabledByStorePack => {
-                "sequential: pure STORE path stays sequential for this workload or storage".into()
+                "sequential: pure STORE storage policy keeps this workload sequential".into()
             }
         }
     }
@@ -536,11 +537,6 @@ pub fn plan_execution(
     match policy.mode {
         ConcurrencyMode::Off => Ok(sequential(PlanReason::DisabledByPolicy)),
         ConcurrencyMode::Fixed { threads, .. } => {
-            // Explicit mode overrides power/thermal/CPU/size heuristics. The
-            // only functional exception is pure STORE pack (no frame work).
-            if is_pure_store_pack(workload) {
-                return Ok(sequential(PlanReason::DisabledByStorePack));
-            }
             let hard_thread_cap = policy.max_threads.unwrap_or(threads).min(threads);
             let requested_cap = hard_thread_cap.min(slot_cap_for(workload.operation));
             if requested_cap <= 1 {
@@ -590,12 +586,10 @@ pub fn plan_execution(
             {
                 return Ok(sequential(PlanReason::DisabledByWorkloadSize));
             }
-            if is_pure_store_pack(workload) {
-                return Ok(sequential(PlanReason::DisabledByStorePack));
-            }
-            if is_read_operation(workload.operation)
-                && workload.codec == Some(M1Codec::Store)
-                && !workload.compete
+            if (is_pure_store_pack(workload)
+                || (is_read_operation(workload.operation)
+                    && workload.codec == Some(M1Codec::Store)
+                    && !workload.compete))
                 && !matches!(
                     device.storage_class,
                     StorageClass::SataSsd | StorageClass::Nvme
@@ -773,8 +767,20 @@ fn hint_frame_cap(workload: &WorkloadHint) -> u32 {
     }
 }
 
+fn store_brick_plain_cap_bytes() -> u64 {
+    u64::from(MAX_BRICK_STORED) - 16
+}
+
 fn estimated_single_task(workload: &WorkloadHint) -> bool {
     if workload.operation == WorkloadOperation::Pack {
+        if is_pure_store_pack(workload) {
+            let bricks = workload.estimated_bricks.or_else(|| {
+                workload
+                    .input_bytes
+                    .map(|bytes| bytes.div_ceil(store_brick_plain_cap_bytes()))
+            });
+            return bricks.is_some_and(|count| count <= 1);
+        }
         let frames = workload.estimated_frames.or_else(|| {
             workload
                 .input_bytes
@@ -788,6 +794,11 @@ fn estimated_single_task(workload: &WorkloadHint) -> bool {
 
 fn task_reserve_kib(workload: &WorkloadHint) -> u64 {
     if workload.operation == WorkloadOperation::Pack {
+        if is_pure_store_pack(workload) {
+            let max_brick_plain =
+                usize::try_from(store_brick_plain_cap_bytes()).unwrap_or(usize::MAX);
+            return store_seal_task_reserve_kib(max_brick_plain);
+        }
         let codec = workload.codec.unwrap_or(M1Codec::Xz);
         let profile = workload.xz_profile.unwrap_or(XzProfile::Max);
         write_task_reserve_kib_parts(
@@ -891,6 +902,73 @@ mod tests {
             true,
         );
         assert_eq!(filtered, paktlz + 4097);
+    }
+
+    #[test]
+    fn pure_store_pack_uses_brick_reserve_and_storage_policy() {
+        let nvme = device(8).with_storage_class(StorageClass::Nvme);
+        let multi_brick = plan_execution(
+            &nvme,
+            &pack_hint(M1Codec::Store, 64 * 1024 * 1024),
+            &ExecutionPolicy::auto(),
+        )
+        .unwrap();
+        assert_eq!(multi_brick.reason(), PlanReason::Enabled { threads: 6 });
+        assert_eq!(multi_brick.write().threads(), 6);
+        assert_eq!(multi_brick.write().max_inflight_mem_kib(), 262_144);
+        assert_eq!(multi_brick.read(), ReadOptions::sequential());
+
+        let single_brick = plan_execution(
+            &nvme,
+            &pack_hint(M1Codec::Store, 10 * 1024 * 1024),
+            &ExecutionPolicy::auto(),
+        )
+        .unwrap();
+        assert_eq!(single_brick.reason(), PlanReason::DisabledBySingleTask);
+
+        let two_bricks = plan_execution(
+            &nvme,
+            &pack_hint(M1Codec::Store, 21 * 1024 * 1024),
+            &ExecutionPolicy::auto(),
+        )
+        .unwrap();
+        assert_eq!(two_bricks.reason(), PlanReason::Enabled { threads: 6 });
+
+        for storage in [
+            StorageClass::Unknown,
+            StorageClass::Hdd,
+            StorageClass::Removable,
+            StorageClass::Network,
+        ] {
+            let blocked = plan_execution(
+                &device(8).with_storage_class(storage),
+                &pack_hint(M1Codec::Store, 64 * 1024 * 1024),
+                &ExecutionPolicy::auto(),
+            )
+            .unwrap();
+            assert_eq!(
+                blocked.reason(),
+                PlanReason::DisabledByStorePack,
+                "storage={storage:?}"
+            );
+        }
+
+        let fixed = plan_execution(
+            &device(8),
+            &pack_hint(M1Codec::Store, 64 * 1024 * 1024),
+            &ExecutionPolicy::fixed(4),
+        )
+        .unwrap();
+        assert_eq!(fixed.reason(), PlanReason::Enabled { threads: 4 });
+        assert_eq!(fixed.write().threads(), 4);
+
+        let too_small = plan_execution(
+            &device(8),
+            &pack_hint(M1Codec::Store, 64 * 1024 * 1024),
+            &ExecutionPolicy::fixed_with_memory(4, 32 * 1024),
+        )
+        .unwrap();
+        assert_eq!(too_small.reason(), PlanReason::DisabledByMemory);
     }
 
     #[test]
