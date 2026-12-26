@@ -109,6 +109,8 @@ let write_options = plan.write();
 println!("{}", plan.explain());
 ```
 
+完整可编译调用范例（打包、流式写入、解压、校验与成员流式读取）见 [`crates/pakt-engine/examples/developer_integration.rs`](crates/pakt-engine/examples/developer_integration.rs)；该示例已通过 `cargo clippy -p pakt-engine --example developer_integration -- -D warnings`。
+
 四个库 crate 的职责与发布顺序为：
 
 | crate | 职责 |
