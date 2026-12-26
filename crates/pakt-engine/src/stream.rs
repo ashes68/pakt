@@ -20,10 +20,9 @@ use crate::frame_window::{
 };
 use crate::layout::{
     brick_mem_need_kib_for_encoded_frames, decode_dictionary_frame, decode_single_frame_raw,
-    parse_brick_frames_observed, parse_brick_frames_with_dicts,
-    read_brick_budgeted_with_directory_entry, read_brick_header_with_directory_entry,
-    read_manifest_bytes_with_directory, validate_generation_chain, validate_static_directory,
-    FrameSpan, ParsedBrick,
+    parse_brick_frames_parallel_observed, read_brick_budgeted_with_directory_entry,
+    read_brick_header_with_directory_entry, read_manifest_bytes_with_directory,
+    validate_generation_chain, validate_static_directory, FrameSpan, ParsedBrick,
 };
 use crate::pipeline::{self, ReadOptions, WriteOptions};
 use crate::seal_window::SealWindow;
@@ -2272,6 +2271,7 @@ fn decode_brick_verified<S: BrickSource + ?Sized>(
     context: &BrickVerifyContext<'_, S>,
     index: u64,
     observe: &mut impl FnMut(crate::layout::VerifyPhase),
+    frame_workers: usize,
 ) -> Result<BrickJobOutput, PaktError> {
     use crate::layout::VerifyPhase;
 
@@ -2339,7 +2339,8 @@ fn decode_brick_verified<S: BrickSource + ?Sized>(
             logical: Vec::new(),
         })
     } else {
-        let parsed = parse_brick_frames_observed(&opened, sb, dicts, &mut *observe)?;
+        let parsed =
+            parse_brick_frames_parallel_observed(&opened, sb, dicts, frame_workers, &mut *observe)?;
         observe(VerifyPhase::Other);
         let logical_len = parsed.logical.len() as u64;
         Ok(BrickJobOutput {
@@ -2418,6 +2419,25 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
     let slots = options
         .effective_slots(sb.total_bricks, reserve_kib)
         .min(brick_count);
+    let heavy_brick_count = directory
+        .iter()
+        .enumerate()
+        .filter(|(index, entry)| {
+            let index = *index as u64;
+            entry.flags & BRICK_FLAG_PARITY == 0
+                && !(index >= sb.manifest_brick && index < manifest_end)
+        })
+        .count();
+    // Manifest and PARITY bricks do little CPU work; only data bricks count
+    // toward useful brick-level parallelism. When fewer than two data bricks
+    // exist (or the window fits one brick), use those threads inside a
+    // multi-frame data brick instead of spawning idle brick workers.
+    let brick_workers = slots.min(heavy_brick_count.max(1));
+    let sequential_frame_workers = if options.threads > 1 {
+        options.threads
+    } else {
+        1
+    };
     let mut scan = VerifyScan::new(
         &manifest,
         hash_extents,
@@ -2435,10 +2455,11 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
         manifest_end,
     };
     let mut processed_bytes = 0u64;
-    if options.threads <= 1 || slots <= 1 {
+    if options.threads <= 1 || brick_workers <= 1 {
         for i in 0..sb.total_bricks {
             control.check_pakt()?;
-            let decoded = decode_brick_verified(&verify_context, i, &mut observe)?;
+            let decoded =
+                decode_brick_verified(&verify_context, i, &mut observe, sequential_frame_workers)?;
             processed_bytes = processed_bytes.saturating_add(decoded.shape.logical_len);
             scan.consume(i, decoded);
             control.emit(
@@ -2452,10 +2473,10 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
     } else {
         pipeline::for_each_ordered::<BrickJobOutput, _, _, PaktError>(
             brick_count,
-            slots,
+            brick_workers,
             |job| {
                 let mut ignore = |_phase: VerifyPhase| {};
-                decode_brick_verified(&verify_context, job as u64, &mut ignore)
+                decode_brick_verified(&verify_context, job as u64, &mut ignore, 1)
             },
             |job, decoded| {
                 control.check_pakt()?;
@@ -2582,6 +2603,7 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
             dek: &dek,
             directory: &directory,
             dicts: &dicts,
+            dict_table_bytes: dicts_table_bytes(&dicts)?,
         };
         let mut cache = None;
         for (entry_index, file) in manifest.files.iter().enumerate() {
@@ -2808,11 +2830,18 @@ impl<S: BrickSource> ArchiveReader<S> {
         let slots = options
             .effective_slots(self.sb.total_bricks, reserve_kib)
             .min(runs.len());
-        let source = &self.source;
-        let sb = &self.sb;
-        let dek: &[u8; 32] = &self.dek;
-        let directory = &self.directory;
-        let dicts = &self.dicts;
+        // With a single effective brick run, spend the requested thread count
+        // decoding that brick's frames concurrently. With multiple brick runs
+        // active, avoid nested parallelism and parallelize at brick level.
+        let frame_workers = if slots > 1 { 1 } else { options.threads.max(1) };
+        let read_context = BrickReadContext {
+            source: &self.source,
+            sb: &self.sb,
+            dek: &self.dek,
+            directory: &self.directory,
+            dicts: &self.dicts,
+            dict_table_bytes,
+        };
         let mut written = 0u64;
         let total_bricks = runs.len() as u64;
         pipeline::for_each_ordered::<ParsedBrick, _, _, StreamError>(
@@ -2820,16 +2849,9 @@ impl<S: BrickSource> ArchiveReader<S> {
             slots,
             |job| {
                 let (brick_index, _, _) = runs[job];
-                let directory_entry = directory[to_usize(brick_index, "brick index overflow")?];
-                decode_reader_brick(
-                    source,
-                    sb,
-                    dek,
-                    dicts,
-                    dict_table_bytes,
-                    brick_index,
-                    directory_entry,
-                )
+                let directory_entry =
+                    read_context.directory[to_usize(brick_index, "brick index overflow")?];
+                decode_reader_brick(&read_context, brick_index, directory_entry, frame_workers)
             },
             |job, parsed| {
                 control.check_pakt()?;
@@ -2877,35 +2899,39 @@ fn dicts_table_bytes(dicts: &[(u8, Vec<u8>)]) -> Result<u64, PaktError> {
 }
 
 fn decode_reader_brick<S: BrickSource + ?Sized>(
-    source: &S,
-    sb: &Superblock,
-    dek: &[u8; 32],
-    dicts: &[(u8, Vec<u8>)],
-    dict_table_bytes: u64,
+    context: &BrickReadContext<'_, S>,
     brick_index: u64,
     directory_entry: DirectoryEntry,
+    frame_workers: usize,
 ) -> Result<ParsedBrick, PaktError> {
     let (handle, payload) = read_brick_budgeted_with_directory_entry(
-        source,
-        sb,
+        context.source,
+        context.sb,
         brick_index,
         directory_entry,
-        dict_table_bytes,
+        context.dict_table_bytes,
     )?;
-    let opened = open_brick(dek, &handle.header, &payload)?;
+    let opened = open_brick(context.dek, &handle.header, &payload)?;
     drop(payload);
     let expected_len = handle
         .header
         .stored_len
         .checked_sub(16)
         .ok_or_else(|| format_err("brick stored_len underflow"))?;
-    let pad = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
+    let pad = to_usize(u64::from(context.sb.pad_unit), "pad_unit overflow")?;
     if opened.len() != to_usize(u64::from(expected_len), "brick plaintext overflow")?
         || opened.len() % pad != 0
     {
         return Err(err(ErrorCode::RawLen, "brick plaintext length mismatch"));
     }
-    parse_brick_frames_with_dicts(&opened, sb, dicts)
+    let mut observe = |_phase: crate::layout::VerifyPhase| {};
+    parse_brick_frames_parallel_observed(
+        &opened,
+        context.sb,
+        context.dicts,
+        frame_workers,
+        &mut observe,
+    )
 }
 
 fn visit_extent_slice<F, E>(parsed: &ParsedBrick, extent: &Extent, visit: &mut F) -> Result<(), E>
@@ -2946,6 +2972,7 @@ struct BrickReadContext<'a, S: BrickSource + ?Sized> {
     dek: &'a [u8; 32],
     directory: &'a [DirectoryEntry],
     dicts: &'a [(u8, Vec<u8>)],
+    dict_table_bytes: u64,
 }
 
 fn visit_extents<S: BrickSource + ?Sized, F, E>(
@@ -2958,7 +2985,6 @@ where
     E: From<PaktError>,
     F: FnMut(&[u8]) -> Result<(), E>,
 {
-    let dict_table_bytes = dicts_table_bytes(context.dicts)?;
     for extent in extents {
         let need_load = match cache {
             Some((index, _)) => *index != extent.brick_index,
@@ -2971,15 +2997,7 @@ where
                 .directory
                 .get(to_usize(extent.brick_index, "extent brick index overflow")?)
                 .ok_or_else(|| format_err("extent brick missing from directory"))?;
-            let parsed = decode_reader_brick(
-                context.source,
-                context.sb,
-                context.dek,
-                context.dicts,
-                dict_table_bytes,
-                extent.brick_index,
-                directory_entry,
-            )?;
+            let parsed = decode_reader_brick(context, extent.brick_index, directory_entry, 1)?;
             *cache = Some((extent.brick_index, parsed));
         }
         let (_, parsed) = cache
@@ -3285,6 +3303,91 @@ mod tests {
         let mut out = Vec::new();
         reader.stream_file(1, &mut out).unwrap();
         assert_eq!(out, data_b);
+    }
+
+    #[test]
+    fn single_brick_multi_frame_verify_and_stream_use_parallel_decoder() {
+        let make = |seed: u8| -> Vec<u8> {
+            b"pakt-single-brick-frame-stream-test-0123456789"
+                .iter()
+                .cycle()
+                .take(256 * 1024)
+                .enumerate()
+                .map(|(i, &byte)| byte.wrapping_add(seed.wrapping_add((i / 97) as u8)))
+                .collect()
+        };
+        let a = make(0x11);
+        let b = make(0x22);
+        let c = make(0x33);
+        let d = make(0x44);
+        let payloads = [a.as_slice(), b.as_slice(), c.as_slice(), d.as_slice()];
+        let entries: Vec<M1StreamEntry> = ["a.bin", "b.bin", "c.bin", "d.bin"]
+            .iter()
+            .zip(payloads.iter())
+            .map(|(path, data)| M1StreamEntry {
+                path: (*path).to_string(),
+                kind: 1,
+                size: data.len() as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            })
+            .collect();
+        let options = M1PackOptions {
+            codec: M1Codec::PaktLz,
+            max_frame_raw: 1024 * 1024,
+            ..M1PackOptions::default()
+        };
+        let bytes = stream_build(&entries, &payloads, &options, Secret::Plaintext);
+        let source = MemorySource::new(&bytes);
+        let len = bytes.len() as u64;
+        let info = inspect_archive_source(&source, len).unwrap();
+        assert_eq!(info.superblock.total_bricks, 2);
+        assert_eq!(info.superblock.manifest_brick_count, 1);
+
+        let before =
+            crate::layout::PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+        let sequential = verify_archive_source_with_options(
+            &source,
+            len,
+            Secret::Plaintext,
+            None,
+            ReadOptions::sequential(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::layout::PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed),
+            before
+        );
+        let parallel = verify_archive_source_with_options(
+            &source,
+            len,
+            Secret::Plaintext,
+            None,
+            ReadOptions::new(4, 98_304),
+        )
+        .unwrap();
+        assert_eq!(parallel.merkle_root, sequential.merkle_root);
+        assert!(
+            crate::layout::PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed)
+                > before,
+            "single-data-brick verify must use the intra-brick frame path"
+        );
+
+        let reader = ArchiveReader::open(&source, len, Secret::Plaintext).unwrap();
+        for (index, expected) in payloads.iter().enumerate() {
+            let mut out = Vec::new();
+            let before =
+                crate::layout::PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+            reader
+                .stream_file_with_options(index, &mut out, ReadOptions::new(4, 98_304))
+                .unwrap();
+            assert_eq!(&out, expected);
+            assert!(
+                crate::layout::PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed)
+                    > before,
+                "single-brick member stream must use the intra-brick frame path"
+            );
+        }
     }
 
     #[test]

@@ -51,6 +51,12 @@ fn tuning_public_surface_and_defaults() {
     assert!(profile.logical_cpus() >= 1);
     assert_eq!(profile.reserve_cores(), 0);
     assert_eq!(profile.storage_class(), StorageClass::Unknown);
+    assert!(!profile.cold_storage());
+    let cold = profile
+        .with_cold_storage(true)
+        .with_storage_class(StorageClass::Hdd);
+    assert!(cold.cold_storage());
+    assert_eq!(cold.storage_class(), StorageClass::Hdd);
     assert!(!profile.power_saver());
     assert!(!profile.thermal_limited());
 
@@ -288,14 +294,79 @@ fn auto_reason_priority_and_disable_branches() {
         assert_eq!(plan.read().threads, 4);
         assert_eq!(plan.read().max_inflight_mem_kib, 98_304);
     }
-    // Compressed reads ignore the slow-storage hint (CPU-bound).
-    let compressed_read = plan_execution(
+    // Compressed reads are CPU-bound on SSD/NVMe, but slow/removable storage
+    // caps read concurrency and a cold cache on spinning/removable media keeps
+    // reads sequential. Network/unknown get a latency-hiding cap.
+    let compressed_read = read_hint(Codec::Xz, 4, 64 * 1024 * 1024);
+    for storage in [StorageClass::SataSsd, StorageClass::Nvme] {
+        for cold in [false, true] {
+            let plan = plan_execution(
+                &device(8)
+                    .with_storage_class(storage)
+                    .with_cold_storage(cold),
+                &compressed_read,
+                &ExecutionPolicy::auto(),
+            )
+            .unwrap();
+            assert_eq!(plan.reason(), PlanReason::Enabled { threads: 4 });
+        }
+    }
+    for (storage, cold, expected) in [
+        (StorageClass::Unknown, false, Some(4)),
+        (StorageClass::Unknown, true, Some(2)),
+        (StorageClass::Hdd, false, Some(2)),
+        (StorageClass::Hdd, true, None),
+        (StorageClass::Removable, false, Some(2)),
+        (StorageClass::Removable, true, None),
+        (StorageClass::Network, false, Some(4)),
+        (StorageClass::Network, true, Some(2)),
+    ] {
+        let plan = plan_execution(
+            &device(8)
+                .with_storage_class(storage)
+                .with_cold_storage(cold),
+            &compressed_read,
+            &ExecutionPolicy::auto(),
+        )
+        .unwrap();
+        match expected {
+            Some(threads) => {
+                assert_eq!(
+                    plan.reason(),
+                    PlanReason::Enabled { threads },
+                    "storage={storage:?} cold={cold}"
+                );
+                assert_eq!(plan.read().threads, threads);
+            }
+            None => {
+                assert_eq!(
+                    plan.reason(),
+                    PlanReason::DisabledByStorage,
+                    "storage={storage:?} cold={cold}"
+                );
+                assert_eq!(plan.read(), ReadOptions::sequential());
+                assert!(plan.explain().contains("storage"));
+            }
+        }
+    }
+    // Fixed overrides the storage cap, and compressed packing stays CPU-bound
+    // on HDD (the STORE-only storage gate does not apply).
+    let fixed_cold_hdd = plan_execution(
+        &device(8)
+            .with_storage_class(StorageClass::Hdd)
+            .with_cold_storage(true),
+        &compressed_read,
+        &ExecutionPolicy::fixed(4),
+    )
+    .unwrap();
+    assert_eq!(fixed_cold_hdd.reason(), PlanReason::Enabled { threads: 4 });
+    let pack_on_hdd = plan_execution(
         &device(8).with_storage_class(StorageClass::Hdd),
-        &read_hint(Codec::Xz, 4, 64 * 1024 * 1024),
+        &pack_hint(Codec::PaktLz, 64 * 1024 * 1024),
         &ExecutionPolicy::auto(),
     )
     .unwrap();
-    assert_eq!(compressed_read.reason(), PlanReason::Enabled { threads: 4 });
+    assert_eq!(pack_on_hdd.reason(), PlanReason::Enabled { threads: 8 });
 
     // Small available memory shrinks the write budget below two slots.
     let low_memory = plan_execution(

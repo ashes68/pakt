@@ -8,7 +8,7 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
 use pakt_engine::tuning::{
-    plan_execution, DeviceProfile, ExecutionPolicy, WorkloadHint, WorkloadOperation,
+    plan_execution, DeviceProfile, ExecutionPolicy, StorageClass, WorkloadHint, WorkloadOperation,
 };
 use pakt_engine::{
     extract_archive, inspect_archive_source, pack_paths_with_control_and_write_options,
@@ -49,7 +49,6 @@ fn extract_auto(archive: &Path, dest: &Path, device: &DeviceProfile) -> Result<(
         .total_bricks
         .saturating_sub(u64::from(info.superblock.manifest_brick_count));
     let workload = WorkloadHint::new(WorkloadOperation::Extract)
-        .with_codec(Codec::Store)
         .with_estimated_bricks(data_bricks)
         .with_input_bytes(len);
     let plan = plan_execution(device, &workload, &ExecutionPolicy::auto())?;
@@ -73,7 +72,6 @@ fn verify_auto(archive: &Path, device: &DeviceProfile) -> Result<(), EngineError
         .total_bricks
         .saturating_sub(u64::from(info.superblock.manifest_brick_count));
     let workload = WorkloadHint::new(WorkloadOperation::Verify)
-        .with_codec(Codec::Store)
         .with_estimated_bricks(data_bricks)
         .with_input_bytes(len);
     let plan = plan_execution(device, &workload, &ExecutionPolicy::auto())?;
@@ -127,6 +125,9 @@ fn main() {
         .with_physical_cpus(6)
         .with_available_memory(8 * 1024 * 1024 * 1024)
         .with_reserve_cores(1)
-        .with_storage_class(pakt_engine::tuning::StorageClass::Nvme);
+        .with_storage_class(StorageClass::Nvme)
+        // Set true when the host detects spun-down disks, first-touch media or
+        // a freshly mounted network share; ignored for SSD/NVMe and Fixed plans.
+        .with_cold_storage(false);
     let _ = device;
 }

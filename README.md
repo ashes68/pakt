@@ -14,7 +14,7 @@ Pakt 是一个离线归档格式与命令行工具：把文件和目录打成单
 - **压缩与过滤器**：默认 PaktLZ FAST（非竞争下大于 64 KiB 的数据帧会自动做 64 KiB STORE 预检与回退，压不动的帧直接按 STORE 存储）；另支持 STORE、Zstd、XZ（显式 `--codec xz` 对大于 64 KiB 的帧同样先做 64 KiB 预检与整帧 STORE 回退；默认 preset 6（Normal BT4），`--codec xz` 或 `--compete` 下可用 `--xz-profile max|balanced|fast` 选择编码策略（`balanced`=Normal HC4 `nice_len=32` 中间档，`fast`=preset 1 Fast HC4），码流与读取端不变）与逐帧竞争选择（竞争统一 4 MiB 帧，大于 64 KiB 的帧先做 64 KiB 样本探测，所有候选样本都压不过 STORE 时直接写 STORE、不再整帧编码）；支持强制预压缩过滤器、字典与固实组。
 - **加密与签名**：口令或收件人公钥加密；可选 Ed25519 + ML-DSA-65 双算法归档签名。
 - **完整性与修复**：BLAKE3 链与逐砖 AEAD；可选 FEC 冗余与 `pakt repair` 原地修复；`pakt rekey` 支持换密换钥。
-- **CLI 体验**：7 个长耗时命令支持进度条与 Ctrl+C / Ctrl+Break 协作式取消（退出码 130），进度只写 stderr，不污染 stdout；`pakt pack --threads N` 可选启用写侧帧并行。
+- **CLI 体验**：7 个长耗时命令支持进度条与 Ctrl+C / Ctrl+Break 协作式取消（退出码 130），进度只写 stderr，不污染 stdout；`pakt pack --threads N` 可选启用写侧帧并行，`verify`/`extract` 等 `--threads N` 读侧除多砖并行外，在单砖多帧且声明解码预算允许时会启用帧级并行。
 - **Rust 库 API**：`pakt-engine` 提供读侧、写侧、提取、签名、修复、换钥、密钥文件、进度/取消与 push 式流写入器；写侧支持公开 `WriteOptions`/`pack_paths_with_write_options`/`PushArchiveWriter::new_with_write_options` 的有界有序帧并行，并提供 `tuning` 设备性能自适应规划 API（`DeviceProfile`/`WorkloadHint`/`ExecutionPolicy`/`plan_execution` → `ExecutionPlan`）；仅支持 64 位目标，最低 Rust `1.92`。
 - **实验与预研边界**：`Codec::PaktLzHc`（`0x02`）是实验性变体（CLI 不暴露、不推荐新归档）；PaktCM 仍是独立预研线，未纳入当前默认能力。
 
@@ -34,9 +34,9 @@ Set-Content -Path hello.txt -Value 'Hello, Pakt' -Encoding UTF8
 
 写侧并行（P1 + P3 STORE 封砖流水线，本地实验分支）：`pakt pack --threads N`（省略或 `1` 保持原单线程路径）把完整数据帧编码放入有界有序工作窗口，协调线程仍独占归档状态、按提交顺序接收结果并封砖写盘。支持 PaktLZ FAST/HC、Zstd、XZ 与 `--compete`，固定元数据/清单时与单线程归档**逐字节一致**；纯 STORE（`--codec store` 且未开 `--compete`）不走帧编码窗口，而是在 `threads > 1` 且预算至少 2 槽时走有界有序**封砖流水线**：worker 并行做砖明文组装、`seal_brick`（AEAD）与砖头/叶哈希，协调线程仍独占写盘、Merkle 目录与 FEC 顺序观察，砖索引/FEC 条带顺序与单线程一致；`threads = 1` 或预算不足 2 槽保持原同步路径。`--threads` 必须为正整数，缺值/重复/非法返回 `E_ARG`（退出码 2）。桌面写窗口预算已由 P0 实测冻结为 **256 MiB**（读窗口 96 MiB；预算只限制在途任务预留之和，不是进程 RSS 上限）；XZ 编码器工作集按 profile 用窗口 + `Hash234` + BT4/HC4 表估算（`lzma2_get_memory_usage` 是解码器口径，旧预留曾严重低估 XZ Max）。冻结后 256 MiB 写窗口可容纳 XZ Max 8 MiB 约 2 槽、XZ Balanced/Fast 约 3 槽、`--compete` 4 MiB 约 4 槽、PaktLZ/Zstd 4 MiB 约 11 槽；纯 STORE 封砖任务单槽预留 `43,600 KiB`（→6 槽，实际并发还受 `--threads` 与 CPU 数约束），预算只够 1 槽时自动走同步路径；当前不支持异步运行时或运行中途改线程数。架构细节与 P0 实测记录见 [三编码器统一多线程设计草案 v1](docs/三编码器统一多线程设计草案-v1.md)。
 
-设备性能自适应（P2，本地实验分支）：库新增 `pakt_engine::tuning` 纯函数规划 API（根导出 `plan_execution`、`DeviceProfile`、`WorkloadHint`、`ExecutionPolicy`、`ExecutionPlan` 等），第三方应用可按宿主提供的 CPU/内存/省电/热节流/存储类型与操作负载规划并发，自动在 CPU 不足、小任务（<8 MiB）、单帧/单砖、纯 STORE 且非 SSD/NVMe、预算不足或省电/热节流时关闭多线程，并把可用的 `ReadOptions`/`WriteOptions` 填进既有入口；规划器是纯函数、不改归档字节，不自动改 codec/XZ 档位/过滤/加密（`suggested_xz_profile` 仅在显式允许折衷时给出 `Balanced` 建议）。纯 STORE 写侧在自动模式下随封砖流水线一起在 `SataSsd`/`Nvme` 提示且为多砖时启用，其他存储提示保守关闭；`Fixed` 显式模式可覆盖存储/大小启发式（仍受 64 槽、请求线程数与预算约束）。CLI 尚未增加 `--threads auto`，现有 `--threads N` 与默认单线程不变；API 用法与规则见开发指南 §6.11。**解压/校验同样在设计内**：`WorkloadHint` 支持 `Verify`/`Extract`/`List`，`plan.read()` 可直接传给 `ExtractOptions { read, .. }` 与 `verify_archive_source_with_options`；纯 STORE 读自动模式仅在 SATA SSD/NVMe 提示下启用，其他存储默认保守关闭（Fixed 显式模式仍可强制）。
+设备性能自适应（P2 + P4 慢存储规则，本地实验分支）：库新增 `pakt_engine::tuning` 纯函数规划 API（根导出 `plan_execution`、`DeviceProfile`、`WorkloadHint`、`ExecutionPolicy`、`ExecutionPlan` 等），第三方应用可按宿主提供的 CPU/内存/省电/热节流/存储类型与冷热缓存提示（`with_storage_class` / `with_cold_storage`）和操作负载规划并发，自动在 CPU 不足、小任务（<8 MiB）、单帧/单砖、纯 STORE 且非 SSD/NVMe、预算不足或省电/热节流时关闭多线程，并把可用的 `ReadOptions`/`WriteOptions` 填进既有入口；规划器是纯函数、不改归档字节，不自动改 codec/XZ 档位/过滤/加密（`suggested_xz_profile` 仅在显式允许折衷时给出 `Balanced` 建议）。纯 STORE 写侧在自动模式下随封砖流水线一起在 `SataSsd`/`Nvme` 提示且为多砖时启用，其他存储提示保守关闭；`Fixed` 显式模式可覆盖存储/大小/冷盘启发式（仍受 64 槽、请求线程数与预算约束）。**读侧慢存储限流**：Auto 读操作（Verify/Extract/List）在热 HDD/移动盘上限 2 线程、冷 HDD/移动盘禁用（`DisabledByStorage`），网络盘热 4/冷 2，未知存储冷盘上限 2，SATA SSD/NVMe 不受额外限流；Pack 不受读上限影响。CLI 尚未增加 `--threads auto`，现有 `--threads N` 与默认单线程不变；API 用法与规则见开发指南 §6.11。**解压/校验同样在设计内**：`WorkloadHint` 支持 `Verify`/`Extract`/`List`，`plan.read()` 可直接传给 `ExtractOptions { read, .. }` 与 `verify_archive_source_with_options`；纯 STORE 读自动模式仅在 SATA SSD/NVMe 提示下启用，其他存储默认保守关闭（Fixed 显式模式仍可强制）。单砖多帧读侧并行（P4）受归档声明 `max_decoder_mem_kib` 约束，默认 24 MiB 下 XZ/Zstd 大工作集帧常回退顺序，实际主要受益于 PaktLZ 单砖多帧或显式抬高解码预算的归档。
 
-阶段剖析与 STORE 封砖流水线（P3，本地实验分支）：早期短测显示 PaktLZ/Zstd/XZ 写侧由编码主导，协调线程封砖/写盘/接收占比很小；纯 STORE 128 MiB 写侧 `seal` 约占 31%，是唯一较明显候选。本轮据此落地纯 STORE 封砖流水线（与帧编码窗口共用内部 `OrderedWindow` 调度，`frame_window` 与新增 `seal_window` 均为其薄封装）：worker 并行封砖/叶哈希，协调线程顺序 append 并观察 FEC，`threads=1` 保持原同步路径。Windows 本机 i5-10400 release CLI 对 128 MiB 随机数据（`--plaintext --no-progress --codec store`、热缓存）5 轮交错短测中位：`--threads 1` **607.9 ms** → `--threads 4` **385.4 ms**（约 **1.58×**，耗时约 -36.6%；归档均 134,289,263 B，双方 verify 通过）。已有砖级并行读在 32 MiB 归档短测中 t4 相对 t1 约 1.6–2.0x（含进程启动）。本轮不启动 P4 单砖多帧并行，不落地 scratch 复用/feeder 预读/统计快照；详情、固定元数据逐字节一致/FEC 顺序测试与边界见 [设计草案](docs/三编码器统一多线程设计草案-v1.md) §10 P3 小节。
+阶段剖析与 STORE 封砖流水线（P3，本地实验分支）：早期短测显示 PaktLZ/Zstd/XZ 写侧由编码主导，协调线程封砖/写盘/接收占比很小；纯 STORE 128 MiB 写侧 `seal` 约占 31%，是唯一较明显候选。本轮据此落地纯 STORE 封砖流水线（与帧编码窗口共用内部 `OrderedWindow` 调度，`frame_window` 与新增 `seal_window` 均为其薄封装）：worker 并行封砖/叶哈希，协调线程顺序 append 并观察 FEC，`threads=1` 保持原同步路径。Windows 本机 i5-10400 release CLI 对 128 MiB 随机数据（`--plaintext --no-progress --codec store`、热缓存）5 轮交错短测中位：`--threads 1` **607.9 ms** → `--threads 4` **385.4 ms**（约 **1.58×**，耗时约 -36.6%；归档均 134,289,263 B，双方 verify 通过）。已有砖级并行读在 32 MiB 归档短测中 t4 相对 t1 约 1.6–2.0x（含进程启动）。P3 当时未启动 P4；后续 P4 已落地单砖多帧并行解码与冷盘/HDD/网络盘读并发上限（正确性由定向测试与慢源/慢 sink 模拟测试锁定，真实 HDD/网络盘硬件与端到端加速比尚未实测；默认 24 MiB 解码预算下 XZ/Zstd 大工作集帧会回退顺序），仍不落地 scratch 复用/feeder 预读/统计快照；详情、固定元数据逐字节一致/FEC 顺序测试与边界见 [设计草案](docs/三编码器统一多线程设计草案-v1.md) §10 P3/P4 小节。
 
 关于已经压缩过的视频/图片等大文件：无损压缩本来就压不动 H.264/H.265/AV1 或 JPEG 的内部码流，但非竞争 PaktLZ 会自动避免“白忙一场”——大于 64 KiB 的数据帧先取前 64 KiB 做 PaktLZ 预检，采样压不小就直接写 STORE 帧、跳过整帧 PaktLZ 编码；预检通过的再比较完整帧大小，只有严格小于 STORE 才保留 PaktLZ（平局也归 STORE）。因此视频帧体不会再因压缩而膨胀，实测整包体积都比纯 STORE 更小（相对原文件最多只剩容器对齐填充的极微量固定开销），打包耗时也贴近直接存储；≤64 KiB 小帧与显式 `--codec store/zstd` 规则不变。显式 `--codec xz` 对大于 64 KiB 的数据帧套用同样的 64 KiB 预检与整帧 STORE 回退（预检用 64 KiB 字典与当前 `--xz-profile`；完整 XZ 帧严格小于 STORE 帧才保留，平局归 STORE），≤64 KiB 小帧仍直接走 XZ。`--compete`（竞争模式）自 2026-12-26 起改用 4 MiB 帧，让 PaktLZ、Zstd、XZ 都参与每帧竞争；超过 64 KiB 的帧先以 64 KiB 样本比较 STORE 与各非 STORE 候选，若没有任何候选的样本帧严格小于 STORE 样帧，就直接写 STORE 帧、不再整帧运行 Zstd/XZ/PaktLZ（平局同样归 STORE）。这样视频/图片开竞争也不会再像旧版那样慢几十倍，可压数据仍逐帧挑选更小的候选。若明确只存视频并追求最短打包时间，仍可直接加 `--codec store`。
 
@@ -69,7 +69,7 @@ pakt-engine = { path = "../pakt/crates/pakt-engine" }
 - **签名、修复与换钥**：`sign_archive`、`repair_keyed` / `repair_no_key`、`rekey_archive` / `write_rekey_archive`。
 - **密钥文件**：`keygen_identity` / `keygen_signing_key`、`read_identity_key` / `read_signing_key`、`Identity`。
 - **进度与取消**：`ProgressObserver`、`CancelToken`、`OperationControl` 与各 `*_with_control` 入口；取消返回 `EngineError::Cancelled`。
-- **并发与设备自适应**：`ReadOptions`/`WriteOptions` 显式并发与窗口预算；`tuning::{plan_execution, DeviceProfile, StorageClass, WorkloadOperation, WorkloadHint, ConcurrencyMode, ExecutionPolicy, PlanReason, ExecutionPlan}` 纯函数规划（`#[non_exhaustive]` + getter，详见开发指南 §6.11）。
+- **并发与设备自适应**：`ReadOptions`/`WriteOptions` 显式并发与窗口预算；`tuning::{plan_execution, DeviceProfile, StorageClass, WorkloadOperation, WorkloadHint, ConcurrencyMode, ExecutionPolicy, PlanReason, ExecutionPlan}` 纯函数规划（`#[non_exhaustive]` + getter；`DeviceProfile::with_cold_storage` 与 `PlanReason::DisabledByStorage` 覆盖冷盘/慢存储场景，详见开发指南 §6.11）。
 - **流式写入**：`PackEntry`、`PushArchiveWriter`。
 - **错误模型**：`EngineError::{Pakt, Io, Arg, Cancelled}`；`Pakt` 透传 22 个冻结 `ErrorCode`。
 
@@ -98,15 +98,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 设备性能自适应规划示例（纯函数，不改变 `PackOptions`；把 `plan.write()` 传给 `pack_paths_with_write_options` / `pack_paths_with_control_and_write_options` / `PushArchiveWriter::new_with_write_options` 即可，`plan.read()` 可传给 verify/extract/stream 的读选项）：
 
 ```rust
-use pakt_engine::{tuning::{plan_execution, DeviceProfile, ExecutionPolicy, WorkloadHint, WorkloadOperation}, Codec};
+use pakt_engine::{tuning::{plan_execution, DeviceProfile, ExecutionPolicy, StorageClass, WorkloadHint, WorkloadOperation}, Codec};
 
-let device = DeviceProfile::basic().with_available_memory(8 * 1024 * 1024 * 1024);
-let workload = WorkloadHint::new(WorkloadOperation::Pack)
-    .with_codec(Codec::Xz)
-    .with_input_bytes(512 * 1024 * 1024);
+let device = DeviceProfile::basic()
+    .with_available_memory(8 * 1024 * 1024 * 1024)
+    .with_storage_class(StorageClass::Hdd)
+    .with_cold_storage(true); // 冷 HDD 读会自动顺序执行；Fixed 可显式覆盖
+let workload = WorkloadHint::new(WorkloadOperation::Verify)
+    .with_codec(Codec::PaktLz)
+    .with_input_bytes(512 * 1024 * 1024)
+    .with_estimated_bricks(64);
 let plan = plan_execution(&device, &workload, &ExecutionPolicy::auto())?;
-let write_options = plan.write();
 println!("{}", plan.explain());
+let read_options = plan.read();
 ```
 
 完整可编译调用范例（打包、流式写入、解压、校验与成员流式读取）见 [`crates/pakt-engine/examples/developer_integration.rs`](crates/pakt-engine/examples/developer_integration.rs)；该示例已通过 `cargo clippy -p pakt-engine --example developer_integration -- -D warnings`。

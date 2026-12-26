@@ -2,6 +2,26 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## P4 单砖多帧并行解码 + 冷盘/HDD/网络盘/移动盘读并发自适应（2026-12-26，本地实验分支 `experiment/xz-tuning`）
+
+- **范围与背景**：承接 P3 后用户要求继续推进 P4，并把冷盘、HDD、网络盘、移动盘等慢存储场景纳入 `tuning` Auto 规划。本轮只改读侧解码调度与 `tuning` 规则，不改冻结格式/`vectors/v0..v9`/22 错误码/默认 `threads=1`/CLI 参数/默认 codec 档位过滤加密/`Cargo.lock`，无新依赖/无 `unsafe`；未推送/未发版，Opakt 仍 pin crates.io `0.0.0-preview.2`。
+- **P4 单砖多帧并行解码**：
+  - `crates/pakt-engine/src/layout.rs`：抽出 `parse_brick_frames_inner(..., max_frame_workers, observe)`；原 `parse_brick_frames_observed` 保持 1 个帧 worker；新增 `parse_brick_frames_parallel_observed`，在砖内通过 `pipeline::for_each_ordered` 并行解码/反过滤多个帧再按帧序聚合逻辑字节流与 `FrameSpan`。新增 `select_frame_workers` 按声明 `effective_mem_limit(sb.max_decoder_mem_kib)` 预算估算并发：先以原顺序整砖预算通过为前提，逐帧累加 `ceil(raw/1024) + max(workspace_kib, filter_kib)` 工作集；`MIN_FRAME_PARALLEL_BYTES = 512 KiB`；纯 STORE 且过滤链为空的帧保持顺序（`frame_workers = 1`）避免线程启动开销；`#[cfg(test)] PARALLEL_FRAME_DECODES` 原子计数用于断言真正走并行分支。
+  - `crates/pakt-engine/src/stream.rs`：`decode_brick_verified`、`decode_reader_brick` 增加 `frame_workers`；抽出 `BrickReadContext` 携带 `dict_table_bytes`（避免参数过多）。`verify_archive_source_core` 统计非 PARITY/非 manifest 的 `heavy_brick_count`，只有 1 个有效数据砖或有效窗口退化到 1 时把 `options.threads` 用于帧级并行，多砖仍砖级并行且 `frame_workers=1`，避免嵌套超订阅；`ArchiveReader::stream_file_core` 在单个砖 run 时用 `options.threads` 做帧级并行，多砖 run 用砖级并行；`extract_archive` 全量校验/成员流写出与指定成员提取复用这些入口。
+  - **边界**：单砖 raw 受 `max_frame_raw` 限制；默认 `max_decoder_mem_kib = 24 MiB` 下 XZ（8 MiB 字典单帧解码约 8.3 MiB 工作集）或 Zstd 多帧常无法容纳 2 个并发工作区，`select_frame_workers` 按预算回退为 1；当前实际主要受益于 PaktLZ 单砖多帧或显式抬高解码预算的归档。`Auto` 对 `< 8 MiB` 任务仍禁用并发。
+- **冷盘/慢存储自适应**：
+  - `crates/pakt-engine/src/tuning.rs`：`DeviceProfile` 新增 `cold_storage: bool`（默认 false）、`with_cold_storage(bool)`、`cold_storage()`；`PlanReason` 新增 `DisabledByStorage`（`explain()` 为 `sequential: storage class limits parallel I/O`）。
+  - `auto_read_storage_cap` 仅对 Auto 读操作（`Verify`/`Extract`/`List`）生效：`Hdd`/`Removable` 热缓存上限 2、冷缓存上限 1（→`DisabledByStorage`）；`Network` 热 4/冷 2；`Unknown` 热不额外限流、冷 2；`SataSsd`/`Nvme` 冷热均不限流；`Pack` 返回无上限。上限与后续 CPU/内存/硬上限取最小；纯 STORE 的 `DisabledByStorePack` 检查仍先于该规则；`Fixed` 完全绕过该启发式。规则为静态启发式，未用真实 HDD/网络盘硬件标定。
+  - `crates/pakt-engine/examples/developer_integration.rs`：补充 `StorageClass` 导入与 `with_cold_storage(false)` 示例注释，读侧示例不再假设 `Codec::Store`。
+- **验证（精简，定向短测）**：
+  - `layout::tests::parallel_multi_frame_parser_matches_sequential_for_compressed_frames`（4×256 KiB PaktLZ 压缩帧并行/顺序一致且计数器递增）、`layout::tests::plain_store_multi_frame_parser_stays_sequential_and_parallel_budget_is_clamped`（纯 STORE 不并行、预算把 2×3 MiB 帧 + 3 MiB workspace 在 24 MiB 预算压回 1）通过；
+  - `stream::tests::single_brick_multi_frame_verify_and_stream_use_parallel_decoder`（单数据砖 4×256 KiB PaktLZ 帧：verify 顺序不触发、显式 4 线程触发且 Merkle 相同、成员 `stream_file_with_options` 输出一致且触发）通过；
+  - 新增 `crates/pakt-engine/tests/storage_scenarios.rs` 2 项通过：慢源 `SlowSource` 注入 15 ms/read 延迟，覆盖 HDD/Removable/Network/Unknown 热冷 8 组 Auto 计划，核对 `PlanReason`/`plan.read().threads`、verify 输出一致并断言最大并发源读等于计划线程（冷 HDD/Removable 为 1/`DisabledByStorage`）；慢 sink `SlowSink` 1 ms/write 验证单线程与 `Fixed(4)` 的 `PushArchiveWriter` 归档均可 verify 且逐成员解包内容一致；
+  - `tests/tuning_public_api.rs` 6 项通过（默认 `!cold_storage()`、SATA/NVMe 冷热 4、HDD/Removable 热 2 冷 `DisabledByStorage`、Network 热 4/冷 2、Unknown 热 4/冷 2、Fixed 冷 HDD 仍 4、HDD 上 PaktLZ pack 仍 8、explain 含 `storage`）；`tuning::` 3 项通过；`cargo clippy -p pakt-engine --all-targets --locked --offline -- -D warnings` 通过；
+  - release CLI 短 A/B：Windows i5-10400、单数据砖 8×1 MiB XZ Fast 归档（2.26 MB）verify `--threads 1` vs `--threads 8` 各 9 轮中位 166.2 ms vs 166.6 ms（含进程启动，无差异；该语料单帧 XZ 解码工作集 ~8.3 MiB，24 MiB 预算仅够 1 个帧工作区，按设计回退顺序）。未取得 P4 端到端加速比，不宣称性能提升。
+- **未覆盖/边界**：真实 HDD/网络盘/移动盘硬件、真实媒体矩阵、P4 多帧峰值内存未实测；慢源/慢 sink 为进程内可控延迟模拟，不是硬件实测；未跑 workspace 全量、WSL、fuzz、rustdoc。默认 `threads=1` 与 CLI `--threads N` 不变，未新增 `--threads auto`。
+- **文档同步**：`README.md`、`docs/pakt-engine-开发指南-v1.md`（v1.22：§6.4/§6.11/§9 #24/§10.1/修订记录）、`docs/三编码器统一多线程设计草案-v1.md`（状态/实施进展/§6/§7/§9.2/§9.3/§10 P4）与本 CHANGELOG。
+
 ## P3 纯 STORE 封砖并行流水线 + `tuning` 自适应同步（2026-12-26，本地实验分支 `experiment/xz-tuning`）
 
 - **范围与背景**：承接顶部下方 P3 短时剖析记录——纯 STORE 128 MiB 写侧 `seal` 约占 31% wall，是唯一较明显优化候选。本轮落地纯 STORE（`codec == Store && !compete`）写侧封砖流水线，并把 `tuning` 对纯 STORE pack 的规则从“始终禁用”改为与封砖能力一致；本条目取代下方 P1/P2/P3 条目中“纯 STORE 旁路、STORE 封砖流水线未实现、纯 STORE pack 自动规划始终 `DisabledByStorePack`、Fixed 唯一例外纯 STORE”等旧表述。不改变冻结格式/`vectors/v0..v9`/22 错误码/默认 codec 档位过滤加密/`Cargo.lock`，无新依赖/无 `unsafe`；未推送/未发版。

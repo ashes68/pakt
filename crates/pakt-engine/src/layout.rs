@@ -696,10 +696,42 @@ pub enum VerifyPhase {
     Aggregate,
 }
 
+/// Minimum decoded bytes before intra-brick frame parallelism is considered.
+/// Below this, thread setup costs more than decoding a handful of small frames.
+const MIN_FRAME_PARALLEL_BYTES: usize = 512 * 1024;
+
+#[cfg(test)]
+pub(crate) static PARALLEL_FRAME_DECODES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 pub(crate) fn parse_brick_frames_observed(
     opened: &[u8],
     sb: &Superblock,
     dicts: &[(u8, Vec<u8>)],
+    observe: &mut impl FnMut(VerifyPhase),
+) -> Result<ParsedBrick, PaktError> {
+    parse_brick_frames_inner(opened, sb, dicts, 1, observe)
+}
+
+/// Parse a brick, decoding up to `max_frame_workers` frames concurrently while
+/// still aggregating in frame order. Concurrency is clamped so the declared
+/// per-brick decoder budget covers all simultaneously live workspace/output
+/// buffers; baseline sequential budget checks and error codes are unchanged.
+pub(crate) fn parse_brick_frames_parallel_observed(
+    opened: &[u8],
+    sb: &Superblock,
+    dicts: &[(u8, Vec<u8>)],
+    max_frame_workers: usize,
+    observe: &mut impl FnMut(VerifyPhase),
+) -> Result<ParsedBrick, PaktError> {
+    parse_brick_frames_inner(opened, sb, dicts, max_frame_workers, observe)
+}
+
+fn parse_brick_frames_inner(
+    opened: &[u8],
+    sb: &Superblock,
+    dicts: &[(u8, Vec<u8>)],
+    max_frame_workers: usize,
     observe: &mut impl FnMut(VerifyPhase),
 ) -> Result<ParsedBrick, PaktError> {
     let pad = to_usize(u64::from(sb.pad_unit), "pad_unit overflow")?;
@@ -834,6 +866,21 @@ pub(crate) fn parse_brick_frames_observed(
     } else {
         0
     };
+    let has_frame_decode_work = pending
+        .iter()
+        .any(|item| item.header.codec_id != 0 || !item.header.filters.as_slice().is_empty());
+    let frame_workers = if has_frame_decode_work {
+        select_frame_workers(
+            sb,
+            opened.len(),
+            dict_table_bytes,
+            total_raw,
+            &parts,
+            max_frame_workers.min(pending.len()),
+        )?
+    } else {
+        1
+    };
     // Multi-frame bricks reserve exact logical capacity up front so
     // aggregation never relies on allocator-specific realloc transients.
     let mut logical = if multi_frame {
@@ -842,6 +889,52 @@ pub(crate) fn parse_brick_frames_observed(
         Vec::new()
     };
     let mut frames: Vec<FrameSpan> = Vec::with_capacity(pending.len());
+    if frame_workers > 1 {
+        #[cfg(test)]
+        PARALLEL_FRAME_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        observe(VerifyPhase::Decode);
+        crate::pipeline::for_each_ordered::<Vec<u8>, _, _, PaktError>(
+            pending.len(),
+            frame_workers,
+            |index| {
+                let item = pending
+                    .get(index)
+                    .ok_or_else(|| format_err("frame job index out of range"))?;
+                let raw_len = to_usize(item.header.raw_len, "frame raw_len overflow")?;
+                let body = opened
+                    .get(item.body_start..item.body_end)
+                    .ok_or_else(|| PaktError::new(ErrorCode::RawLen, "frame body out of range"))?;
+                let dict = item.dict_index.map(|index| dicts[index].1.as_slice());
+                let mut decoded = decode_frame_body_with_dict(
+                    item.header.codec_id,
+                    item.header.raw_len,
+                    body,
+                    dict,
+                    sb.max_decoder_mem_kib,
+                )?;
+                invert_chain(&item.header.filters, &mut decoded)?;
+                if decoded.len() != raw_len {
+                    return Err(PaktError::new(
+                        ErrorCode::RawLen,
+                        "decoded frame length mismatch",
+                    ));
+                }
+                Ok(decoded)
+            },
+            |_index, decoded| {
+                let raw_start = u64::try_from(logical.len()).map_err(|_| {
+                    PaktError::new(ErrorCode::RawLen, "logical stream offset overflow")
+                })?;
+                let raw_len = u64::try_from(decoded.len())
+                    .map_err(|_| PaktError::new(ErrorCode::RawLen, "frame raw_len overflow"))?;
+                logical.extend_from_slice(&decoded);
+                frames.push(FrameSpan { raw_start, raw_len });
+                observe(VerifyPhase::Aggregate);
+                Ok(())
+            },
+        )?;
+        return Ok(ParsedBrick { logical, frames });
+    }
     for item in pending {
         let raw_len = to_usize(item.header.raw_len, "frame raw_len overflow")?;
         let body = opened
@@ -878,6 +971,71 @@ pub(crate) fn parse_brick_frames_observed(
         });
     }
     Ok(ParsedBrick { logical, frames })
+}
+
+fn select_frame_workers(
+    sb: &Superblock,
+    plaintext_len: usize,
+    dict_table_bytes: u64,
+    total_raw: usize,
+    parts: &[(u64, u64, u64)],
+    requested: usize,
+) -> Result<usize, PaktError> {
+    if requested <= 1 || total_raw < MIN_FRAME_PARALLEL_BYTES {
+        return Ok(1);
+    }
+    let limit_kib = u64::from(crate::codec::effective_mem_limit(sb.max_decoder_mem_kib));
+    let plaintext_kib =
+        ceil_kib(u64::try_from(plaintext_len).map_err(|_| format_err("brick length overflow"))?);
+    let dict_kib = ceil_kib(dict_table_bytes);
+    let total_raw_kib =
+        ceil_kib(u64::try_from(total_raw).map_err(|_| format_err("brick raw length overflow"))?);
+    let base_kib = plaintext_kib
+        .checked_add(dict_kib)
+        .and_then(|v| v.checked_add(total_raw_kib))
+        .ok_or_else(|| {
+            err(
+                ErrorCode::LocalBudget,
+                "brick parallel decode budget overflow",
+            )
+        })?;
+    let mut frame_costs: Vec<u64> = parts
+        .iter()
+        .map(|&(raw_len, workspace_kib, filter_kib)| {
+            ceil_kib(raw_len).saturating_add(workspace_kib.max(filter_kib))
+        })
+        .collect();
+    frame_costs.sort_unstable_by(|a, b| b.cmp(a));
+    // Baseline already proved one frame fits. Add the largest remaining frame
+    // costs one by one while the declared per-brick decoder limit allows.
+    let mut workers = 1usize;
+    let top = frame_costs.first().copied().unwrap_or(0);
+    let mut extra = 0u64;
+    for cost in frame_costs.iter().skip(1).take(requested - 1) {
+        let candidate = extra.checked_add(*cost).ok_or_else(|| {
+            err(
+                ErrorCode::LocalBudget,
+                "brick parallel decode budget overflow",
+            )
+        })?;
+        let need = base_kib
+            .checked_add(top)
+            .and_then(|v| v.checked_add(candidate))
+            .and_then(|v| v.checked_add(BRICK_DECODER_OVERHEAD_KIB))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::LocalBudget,
+                    "brick parallel decode budget overflow",
+                )
+            })?;
+        if need <= limit_kib {
+            extra = candidate;
+            workers += 1;
+        } else {
+            break;
+        }
+    }
+    Ok(workers)
 }
 
 /// Assemble manifest raw bytes from already decoded slices, enforcing M1-E01
@@ -1445,6 +1603,82 @@ mod tests {
         let pad = TEST_PAD_UNIT as usize;
         out.resize(out.len().div_ceil(pad) * pad, 0);
         out
+    }
+
+    #[test]
+    fn plain_store_multi_frame_parser_stays_sequential_and_parallel_budget_is_clamped() {
+        let fixture = build_m1_fixture(false).expect("fixture");
+        let mut sb = fixture.superblock;
+        sb.max_frame_raw = 1024 * 1024;
+        sb.max_decoder_mem_kib = 24 * 1024;
+        let frame: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        let frames = [
+            frame.as_slice(),
+            frame.as_slice(),
+            frame.as_slice(),
+            frame.as_slice(),
+        ];
+        let plain = multi_frame_plaintext(&frames);
+        let sequential = parse_brick_frames(&plain, &sb).expect("sequential");
+        let before = PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+        let same = parse_brick_frames_parallel_observed(&plain, &sb, &[], 4, &mut |_| {})
+            .expect("store only");
+        assert_eq!(same.logical, sequential.logical);
+        assert_eq!(same.frames, sequential.frames);
+        assert_eq!(
+            PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "plain STORE copies must not pay worker spawn overhead"
+        );
+
+        // Baseline sequential layout fits, but two 3 MiB frames with 3 MiB
+        // workspaces each would exceed the 24 MiB declared decoder budget.
+        let mib = 1024 * 1024u64;
+        let parts = [(3 * mib, 3 * mib, 0), (3 * mib, 3 * mib, 0)];
+        assert_eq!(
+            select_frame_workers(&sb, 6 * mib as usize, 0, 6 * mib as usize, &parts, 2).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn parallel_multi_frame_parser_matches_sequential_for_compressed_frames() {
+        use crate::codec::{encode_frame_body, M1Codec};
+        let fixture = build_m1_fixture(false).expect("fixture");
+        let mut sb = fixture.superblock;
+        sb.max_frame_raw = 1024 * 1024;
+        sb.max_decoder_mem_kib = 24 * 1024;
+        let pad = TEST_PAD_UNIT as usize;
+        let raw: Vec<u8> = (0..256 * 1024)
+            .map(|i| b"pakt-parallel-frame-pattern-0123456789"[(i / 7) % 37])
+            .collect();
+        let mut brick = Vec::new();
+        for _ in 0..4 {
+            let body = encode_frame_body(M1Codec::PaktLz, &raw, sb.max_frame_raw).unwrap();
+            let header = FrameHeader {
+                codec_id: M1Codec::PaktLz.codec_id(),
+                filters: FilterChain::empty(),
+                dict_ref: 0,
+                raw_len: raw.len() as u64,
+                body_len: body.len() as u64,
+            };
+            let mut hdr = [0u8; 32];
+            let n = header.encode_m1(&mut hdr).unwrap();
+            brick.extend_from_slice(&hdr[..n]);
+            brick.extend_from_slice(&body);
+        }
+        brick.resize(brick.len().div_ceil(pad) * pad, 0);
+        let sequential = parse_brick_frames(&brick, &sb).expect("sequential compressed");
+        let before = PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+        let parallel = parse_brick_frames_parallel_observed(&brick, &sb, &[], 4, &mut |_| {})
+            .expect("parallel compressed");
+        assert_eq!(parallel.logical, sequential.logical);
+        assert_eq!(parallel.frames, sequential.frames);
+        assert_eq!(parallel.logical.len(), 4 * raw.len());
+        assert!(
+            PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed) > before,
+            "compressed fixture must exercise the parallel frame path"
+        );
     }
 
     #[test]

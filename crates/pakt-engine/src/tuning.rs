@@ -5,7 +5,10 @@
 //! performs no system probes, environment reads or benchmarks, so the same
 //! input always yields the same plan. `DeviceProfile::basic()` only samples
 //! `std::thread::available_parallelism()` once at construction; hosts should
-//! supply battery/thermal/available-memory/storage hints themselves.
+//! supply battery/thermal/available-memory/storage hints themselves. Auto read
+//! operations also apply conservative concurrency caps for HDD/removable/network
+//! and cold-cache storage (`with_cold_storage`), while explicit `Fixed` plans
+//! and pack operations bypass those read storage caps.
 //!
 //! The auto mode is conservative: it only selects concurrency when CPU,
 //! memory, workload size and task count all make parallel work worthwhile,
@@ -73,6 +76,7 @@ pub struct DeviceProfile {
     power_saver: bool,
     thermal_limited: bool,
     storage_class: StorageClass,
+    cold_storage: bool,
 }
 
 impl DeviceProfile {
@@ -87,6 +91,7 @@ impl DeviceProfile {
             power_saver: false,
             thermal_limited: false,
             storage_class: StorageClass::Unknown,
+            cold_storage: false,
         }
     }
 
@@ -137,6 +142,15 @@ impl DeviceProfile {
         self
     }
 
+    /// Host hint that the archive/input storage cache is cold (first touch,
+    /// spun-down disk, or freshly mounted network share). Auto mode applies
+    /// stricter read concurrency caps for slow storage; SSD/NVMe and explicit
+    /// `Fixed` plans are unaffected.
+    pub const fn with_cold_storage(mut self, cold_storage: bool) -> Self {
+        self.cold_storage = cold_storage;
+        self
+    }
+
     pub const fn logical_cpus(&self) -> usize {
         self.logical_cpus
     }
@@ -163,6 +177,10 @@ impl DeviceProfile {
 
     pub const fn storage_class(&self) -> StorageClass {
         self.storage_class
+    }
+
+    pub const fn cold_storage(&self) -> bool {
+        self.cold_storage
     }
 }
 
@@ -415,6 +433,7 @@ pub enum PlanReason {
     DisabledByWorkloadSize,
     DisabledBySingleTask,
     DisabledByStorePack,
+    DisabledByStorage,
 }
 
 impl PlanReason {
@@ -492,6 +511,7 @@ impl ExecutionPlan {
             PlanReason::DisabledByStorePack => {
                 "sequential: pure STORE storage policy keeps this workload sequential".into()
             }
+            PlanReason::DisabledByStorage => "sequential: storage class limits parallel I/O".into(),
         }
     }
 }
@@ -597,9 +617,14 @@ pub fn plan_execution(
             {
                 return Ok(sequential(PlanReason::DisabledByStorePack));
             }
+            let storage_cap = auto_read_storage_cap(device, workload.operation);
+            if storage_cap <= 1 {
+                return Ok(sequential(PlanReason::DisabledByStorage));
+            }
             let thread_cap = cpu_cap
                 .min(policy.max_threads.unwrap_or(cpu_cap))
-                .min(slot_cap_for(workload.operation));
+                .min(slot_cap_for(workload.operation))
+                .min(storage_cap);
             let planned = effective_slot_cap(
                 thread_cap,
                 slot_cap_for(workload.operation),
@@ -730,6 +755,44 @@ fn is_pure_store_pack(workload: &WorkloadHint) -> bool {
     workload.operation == WorkloadOperation::Pack
         && workload.codec == Some(M1Codec::Store)
         && !workload.compete
+}
+
+/// Auto-mode concurrency ceiling for read operations on slower storage.
+///
+/// Read workers issue positional reads directly, so many concurrent workers on
+/// a spinning/removable disk cause seek interleaving, while network shares
+/// benefit from a few outstanding requests to hide latency. `Unknown` is only
+/// capped when the host explicitly reports a cold cache; this preserves the
+/// previous hot/unknown default. Pack is CPU/sequential-write bound and its
+/// only storage policy is the pure-STORE SSD/NVMe gate above.
+fn auto_read_storage_cap(device: &DeviceProfile, operation: WorkloadOperation) -> usize {
+    if !is_read_operation(operation) {
+        return usize::MAX;
+    }
+    match device.storage_class {
+        StorageClass::Hdd | StorageClass::Removable => {
+            if device.cold_storage {
+                1
+            } else {
+                2
+            }
+        }
+        StorageClass::Network => {
+            if device.cold_storage {
+                2
+            } else {
+                4
+            }
+        }
+        StorageClass::Unknown => {
+            if device.cold_storage {
+                2
+            } else {
+                usize::MAX
+            }
+        }
+        StorageClass::SataSsd | StorageClass::Nvme => usize::MAX,
+    }
 }
 
 fn effective_budget_kib(
