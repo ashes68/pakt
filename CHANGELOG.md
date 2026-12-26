@@ -2,6 +2,23 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 可选异步接口 `async` feature（P6，2026-12-26，本地实验分支 `experiment/xz-tuning`）
+
+- **范围与约束**：按用户“async 接口现在能做就直接做”的要求，在不引入 async runtime 依赖/全局线程池/动态 Permit 账本/第三方依赖的前提下提供 std-only、runtime-agnostic 的异步卸载适配层；默认关闭 `async` feature，不改归档字节/冻结格式/`vectors/v0..v9`/22 错误码/默认 `threads=1`/CLI 参数/既有同步公开 API/`Cargo.lock`，未推送/未发版。
+- **公共 API（`pakt-engine`，仅 `features = ["async"]` 时编译/导出）**：
+  - 新增 `pakt_engine::future` 模块与根导出：`spawn_blocking<F, T>(f) -> Result<BlockingTask<T>, JoinError>`（每次调用启动名为 `pakt-async` 的 OS 线程、自实现 `Mutex + Waker` 唤醒、`catch_unwind` 捕获 panic）、`BlockingTask<T>: Future<Output = Result<T, JoinError>>`、`#[non_exhaustive] JoinError { Spawn(io::Error), Panicked }`、`#[non_exhaustive] AsyncError<E> { Operation(E), Join(JoinError) }`（`From<JoinError>`、`Display`/`Error`）。
+  - `OwnedSecret`：`'static` 所有权凭据，构造器 `plaintext()`/`password(impl Into<String>)`/`recipient_public_keys(Vec<[u8; 32]>)`/`identity(Identity)` 与 `as_secret() -> Secret<'_>`；口令存于 `Zeroizing<String>`，`Debug` 脱敏且不输出密钥材料；`Identity` 装箱以控制枚举大小；因 `Identity` 不可 `Clone`，`OwnedSecret` 不实现 `Clone`。
+  - `AsyncOperationControl`（`Clone + Default + Debug`）：`new()`、`with_progress(Fn(ProgressEvent) + Send + Sync + 'static)`、`with_progress_arc(Arc<dyn ProgressObserver>)`、`with_cancel_token(CancelToken)`、`with_recorder(ExecutionRecorder)`；内部转借用型 `OperationContext`。
+  - `pack_paths_async`（`pack_paths_with_context` 的 owned 输入版，错误 `AsyncError<EngineError>`）、`verify_archive_file_async`（线程内打开 `FileSource` 后调用 `verify_archive_source_with_context`，错误 `AsyncError<EngineError>`）、`extract_archive_async`（`extract_archive_with_control` 的 owned 输入版，错误 `AsyncError<ExtractFailure>`）；三者均为 `async fn`，首次 poll 时启动 `pakt-async` 线程。
+- **语义**：
+  - 每次异步调用占一个协调 OS 线程，不维护隐藏共享线程池/队列；调用方负责限制并发；内部 worker 并行仍由 `ReadOptions`/`WriteOptions`/`tuning` 控制。
+  - Future 被 poll 后 drop 不会终止/join 后台线程，操作会在后台完成；需要中止时用外部克隆的 `CancelToken::cancel()` 做协作取消，再等待 Future/后台线程结束；未 poll 就 drop 的 `async fn` Future 不启动线程。`BlockingTask` 只 await 一次。
+  - `JoinError::Panicked` 表示后台闭包 panic 被捕获（panic hook 仍运行）；`JoinError::Spawn` 表示系统拒绝创建线程。两者均不毒化调用方执行器。
+  - 进度、取消与 `ExecutionRecorder`：`pack_paths_async`/`verify_archive_file_async` 转发三者；`extract_archive_async` 当前无聚合 `ExecutionReport`，仅转发进度/取消，挂在 control 上的 recorder 被忽略（rustdoc/文档已注明）。自定义源、push、签名、repair、rekey 等用 `spawn_blocking` 直接组合同步入口。
+- **架构与守卫**：`future.rs` 仅在 `#[cfg(feature = "async")]` 编译，默认构建公开面不变；纯 std/无 `unsafe`/无新依赖；`tools/check_architecture_guards.py` 新增断言确保 `future` 模块仍被 `async` feature 门控且不引入运行时依赖。
+- **验证（短门禁）**：`future::tests` 2 项（脱敏/借用、控制 Debug）、`tests/async_public_api.rs` 3 项（线程卸载 + panic 捕获 + drop 后完成、pack→verify→extract 异步闭环与进度/取消/执行报告、公共类型线程 trait）通过；`cargo fmt --all -- --check`、`cargo clippy -p pakt-engine --features async --all-targets --offline -- -D warnings`、`cargo clippy -p pakt-engine --all-targets --offline -- -D warnings`、`cargo check --workspace --all-targets --offline`、`python tools/check_architecture_guards.py`、`python tools/check_publish_metadata.py --allow-dirty` 通过；按用户要求只跑短门禁，未跑 workspace 全量测试/WSL/fuzz/rustdoc/真实异步运行时集成测试/性能基准。
+- **文档同步**：`docs/pakt-engine-开发指南-v1.md`（v1.27：状态/§1/§2.2/§6.13/§9 #7/#20/#28/§10.1/修订记录）、`docs/ADR-0001-长期架构边界.md`（决策 #9、守卫与触发条件、P6 边界）、`docs/三编码器统一多线程设计草案-v1.md`（实施进展、P6 小节、§15）、`README.md`、本 CHANGELOG。
+
 ## 可选执行报告 `ExecutionReport`/`OperationContext` 与多帧峰值短校准（P5，2026-12-26，本地实验分支 `experiment/xz-tuning`）
 
 - **范围与约束**：承接“是否有必要引入异步运行时和内存账本”的结论，不引入 async runtime/动态 Permit 账本，而是落地显式可选的 `ExecutionReport`（计划值 vs 调度记账峰值）与多帧实测峰值短校准；不改归档字节/冻结格式/`vectors/v0..v9`/错误码/默认 `threads=1`/CLI 参数/既有公开 API，未推送/未发版。

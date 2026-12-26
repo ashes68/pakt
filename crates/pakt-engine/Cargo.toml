@@ -12,6 +12,9 @@ repository.workspace = true
 readme.workspace = true
 
 [features]
+# Optional runtime-agnostic async facade (`pakt_engine::future`). Uses only
+# std threads/Futures; adds no async runtime dependency.
+async = []
 # Exposes `pakt_engine::testutil` (test-only archive builders shared with
 # pakt-cli unit tests). Not part of the public API promise.
 testutil = []

@@ -172,6 +172,8 @@ pub mod control;
 pub mod error;
 pub mod extract;
 pub mod fec_writer;
+#[cfg(feature = "async")]
+pub mod future;
 pub mod hexutil;
 pub mod host;
 pub mod keys;
@@ -210,6 +212,11 @@ pub use extract::{
     ExtractWarning, ExtractWarningKind, ExtractedEntry, ExtractedKind,
 };
 pub use fec_writer::{FecParams, FEC_DEFAULT_K, FEC_DEFAULT_R};
+#[cfg(feature = "async")]
+pub use future::{
+    extract_archive_async, pack_paths_async, spawn_blocking, verify_archive_file_async, AsyncError,
+    AsyncOperationControl, BlockingTask, JoinError, OwnedSecret,
+};
 pub use keys::{
     keygen_identity, keygen_signing_key, read_identity_key, read_signing_key, IdentityKeySummary,
     SigningKeySummary,

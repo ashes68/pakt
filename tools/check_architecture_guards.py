@@ -74,6 +74,14 @@ def main() -> int:
     if not (ENGINE / "src" / "codec_policy.rs").is_file():
         fail("engine: missing codec_policy.rs (separated encode strategy)", errors)
 
+    engine_lib = (ENGINE / "src" / "lib.rs").read_text(encoding="utf-8")
+    if not re.search(r'#\[cfg\(feature = "async"\)\]\s*pub mod future;', engine_lib):
+        fail("engine: future module must stay gated by feature = \"async\"", errors)
+    if not re.search(r"(?m)^async\s*=\s*\[\s*\]\s*$", engine_toml):
+        fail("engine: async feature must stay dependency-free (`async = []`)", errors)
+    if not (ENGINE / "src" / "future.rs").is_file():
+        fail("engine: missing future.rs (std-only async facade)", errors)
+
     if errors:
         print("architecture guard FAILED:", file=sys.stderr)
         for error in errors:
