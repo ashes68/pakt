@@ -779,8 +779,23 @@ fn paktlz_probe_accepts(options: &M1PackOptions, raw: &[u8], dict: Option<&[u8]>
 
 /// PaktLZ is kept only when its complete encoded frame is strictly smaller
 /// than the STORE frame for the same input bytes; ties go to STORE.
-fn prefer_paktlz_over_store(paktlz_frame: &[u8], store_frame: &[u8]) -> bool {
-    paktlz_frame.len() < store_frame.len()
+fn prefer_paktlz_over_store(paktlz_frame_len: usize, store_frame_len: usize) -> bool {
+    paktlz_frame_len < store_frame_len
+}
+
+/// Exact encoded byte length of the STORE candidate frame without allocating
+/// or copying `raw`. For STORE the body is the input bytes (`body_len == raw_len`,
+/// enforced by `encode_m1`) and `FrameHeader::store` matches the STORE candidate
+/// fields (empty filters, `dict_ref = 0`).
+fn store_frame_encoded_len(raw_len: usize) -> Result<usize, PaktError> {
+    let raw_len_u64 =
+        u64::try_from(raw_len).map_err(|_| format_err("frame raw length overflow"))?;
+    let header = FrameHeader::store(raw_len_u64);
+    let mut hdr = [0u8; 32];
+    let hdr_len = header.encode_m1(&mut hdr)?;
+    hdr_len
+        .checked_add(raw_len)
+        .ok_or_else(|| format_err("encoded frame size overflow"))
 }
 
 pub(crate) fn encode_data_frame(
@@ -822,12 +837,12 @@ pub(crate) fn encode_data_frame(
                 return encode(store, raw);
             }
             let paktlz_frame = encode(selected, raw)?;
-            let store_frame = encode(store, raw)?;
-            return Ok(if prefer_paktlz_over_store(&paktlz_frame, &store_frame) {
-                paktlz_frame
+            let store_frame_len = store_frame_encoded_len(raw.len())?;
+            return if prefer_paktlz_over_store(paktlz_frame.len(), store_frame_len) {
+                Ok(paktlz_frame)
             } else {
-                store_frame
-            });
+                encode(store, raw)
+            };
         }
         return encode(selected, raw);
     }
@@ -2775,11 +2790,43 @@ mod tests {
     }
 
     #[test]
-    fn paktlz_noncompete_store_probe_and_fallback_rules() {
-        assert!(prefer_paktlz_over_store(&[0u8; 9], &[0u8; 10]));
-        assert!(!prefer_paktlz_over_store(&[0u8; 10], &[0u8; 10]));
-        assert!(!prefer_paktlz_over_store(&[0u8; 11], &[0u8; 10]));
+    fn paktlz_store_frame_length_matches_materialized_frame() {
+        assert!(prefer_paktlz_over_store(9, 10));
+        assert!(!prefer_paktlz_over_store(10, 10));
+        assert!(!prefer_paktlz_over_store(11, 10));
 
+        for raw_len in [
+            1usize,
+            127,
+            128,
+            16_383,
+            16_384,
+            65_535,
+            65_536,
+            65_537,
+            1_048_576,
+            4 * 1024 * 1024,
+        ] {
+            let raw = store_fallback_prng_bytes(raw_len, raw_len as u64 ^ 0x5A5A);
+            let materialized = encode_m1_frame_with_dict(
+                M1Codec::Store,
+                &raw,
+                4 * 1024 * 1024,
+                FilterChain::empty(),
+                None,
+                0,
+            )
+            .expect("materialize store frame");
+            assert_eq!(
+                store_frame_encoded_len(raw.len()).expect("computed store frame len"),
+                materialized.len(),
+                "STORE frame length mismatch at raw_len={raw_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn paktlz_noncompete_store_probe_and_fallback_rules() {
         let mut options = m1_options(4 * 1024 * 1024);
         options.codec = M1Codec::PaktLz;
         let max_brick_plain = usize::try_from(MAX_BRICK_STORED - 16).unwrap();
@@ -2815,6 +2862,67 @@ mod tests {
         .unwrap();
         assert_eq!(frame, direct_paktlz);
         assert_encoded_data_frame_roundtrip(&options, &frame, &text, None);
+
+        // Near-STORE decision equivalence: results must be byte-identical to the
+        // legacy materialized comparison (strict `<`, tie -> STORE).
+        let mut near_cases: Vec<Vec<u8>> = Vec::new();
+        for pass in 0..4u64 {
+            let mut v = store_fallback_prng_bytes(300 * 1024, 0xB0B0 + pass);
+            if pass > 0 {
+                // Make a controlled fraction of the tail compressible so full
+                // PaktLZ lands close to STORE while the prefix may or may not pass.
+                let start = v.len() - (v.len() / (pass as usize + 2));
+                for b in &mut v[start..] {
+                    *b &= 0x1F;
+                }
+            }
+            near_cases.push(v);
+        }
+        near_cases.push((0..200_000u32).map(|i| (i % 200) as u8).collect());
+        for case in &near_cases {
+            let got = encode_data_frame(&options, case, None, 0, max_brick_plain).unwrap();
+            let expected = if !paktlz_probe_accepts(&options, case, None) {
+                encode_m1_frame_with_dict(
+                    M1Codec::Store,
+                    case,
+                    options.max_frame_raw,
+                    FilterChain::empty(),
+                    None,
+                    0,
+                )
+                .unwrap()
+            } else {
+                let pz = encode_m1_frame_with_dict(
+                    M1Codec::PaktLz,
+                    case,
+                    options.max_frame_raw,
+                    options.filters,
+                    None,
+                    0,
+                )
+                .unwrap();
+                let st = encode_m1_frame_with_dict(
+                    M1Codec::Store,
+                    case,
+                    options.max_frame_raw,
+                    FilterChain::empty(),
+                    None,
+                    0,
+                )
+                .unwrap();
+                assert_eq!(store_frame_encoded_len(case.len()).unwrap(), st.len());
+                if prefer_paktlz_over_store(pz.len(), st.len()) {
+                    pz
+                } else {
+                    st
+                }
+            };
+            assert_eq!(got.len(), expected.len());
+            assert!(
+                got == expected,
+                "frame choice must match legacy probe + materialized comparison"
+            );
+        }
 
         // Small frames (<=64 KiB) are completely unchanged from legacy PaktLZ,
         // even when PaktLZ is larger than STORE (protects tiny solid/dict groups

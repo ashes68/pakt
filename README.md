@@ -34,7 +34,7 @@ Set-Content -Path hello.txt -Value 'Hello, Pakt' -Encoding UTF8
 
 关于已经压缩过的视频/图片等大文件：无损压缩本来就压不动 H.264/H.265/AV1 或 JPEG 的内部码流，但非竞争 PaktLZ 会自动避免“白忙一场”——大于 64 KiB 的数据帧先取前 64 KiB 做 PaktLZ 预检，采样压不小就直接写 STORE 帧、跳过整帧 PaktLZ 编码；预检通过的再比较完整帧大小，只有严格小于 STORE 才保留 PaktLZ（平局也归 STORE）。因此视频帧体不会再因压缩而膨胀，实测整包体积都比纯 STORE 更小（相对原文件最多只剩容器对齐填充的极微量固定开销），打包耗时也贴近直接存储；≤64 KiB 小帧、显式 `--codec store/zstd/xz` 与 `--compete` 规则不变。若明确只存视频并追求最短打包时间，仍可直接加 `--codec store`。
 
-实测参考（同机 release、不加密的 `--plaintext`，详细口径见 [CHANGELOG](CHANGELOG.md)）：108 个 H.264/HEVC 视频与 JPEG 图片共约 8.82 GiB 混排时，默认 PaktLZ 打包中位耗时从 **124.5 s 降到 39.2 s（约 3.2 倍，接近纯 `--codec store` 的 37.7 s）**，归档比纯 STORE 小且不比原文件膨胀；另一组 1.54 GiB 视频从 21.1 s 降到 7.3 s（约 2.9 倍）。可压源码的压缩码流和帧头与改动前逐字节一致，但因每帧多做 STORE 候选比较会多花少量常数时间（240 MiB 纯代码 `pack` 中位 6.42 s→6.97 s）；少数“前 64 KiB 不可压、后半段略可压”的视频帧会比旧 PaktLZ 略少省一点空间（详见 CHANGELOG）。
+实测参考（同机 release、不加密的 `--plaintext`，详细口径见 [CHANGELOG](CHANGELOG.md)）：108 个 H.264/HEVC 视频与 JPEG 图片共约 8.82 GiB 混排时，默认 PaktLZ 打包中位耗时从 **124.5 s 降到 39.2 s（约 3.2 倍，接近纯 `--codec store` 的 37.7 s）**，归档比纯 STORE 小且不比原文件膨胀；另一组 1.54 GiB 视频从 21.1 s 降到 7.3 s（约 2.9 倍）。可压源码的压缩码流和帧头与改动前逐字节一致，只多花 64 KiB 采样预检本身的少量常数时间（240 MiB 纯代码三方交错复测 `pack` 中位：无预检基线约 6.41 s、现版约 6.59 s；早期实现多构造 STORE 候选缓冲带来的额外开销已消除）；少数“前 64 KiB 不可压、后半段略可压”的视频帧会比旧 PaktLZ 略少省一点空间（详见 CHANGELOG）。
 
 长耗时命令（`pack`、`extract`、`verify`、`list`、`sign`、`rekey`、`repair`）在终端 stderr 默认显示进度条，脚本/管道下默认关闭；可用 `--progress` 强制开启（管道下按行输出快照）或 `--no-progress` 强制关闭。按 **Ctrl+C**（Windows 也支持 **Ctrl+Break**）在下一个数据块/条带边界协作取消并退出码 **130**（stderr `pakt: cancelled`），不会发布半成品归档；再按一次会立即强制退出（退出码 130，可能留下 `.pakt-tmp-*` 临时文件需手动清理）。
 

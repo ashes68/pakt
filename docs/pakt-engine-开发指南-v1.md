@@ -758,7 +758,7 @@ cargo run --release --locked --offline -p pakt-conformance --bin pakt-vectors --
 .venv\Scripts\python.exe tools\check_publish_metadata.py --allow-dirty                # 发布元数据/文件清单预检
 ```
 
-- WSL Ubuntu-26.04 工作副本同样跑一遍（含 `cfg(unix)` 用例；当前基线 Windows **401** 项、WSL **407** 项，以 `cargo test --workspace --locked -- --list` 计；两平台差 6 项来自既有 `cfg(unix)` 用例）。跨平台共用同一工作树时用独立 `CARGO_TARGET_DIR`（如 `$HOME/pakt-target-wsl`），避免覆盖对方平台的 `target/` 产物。
+- WSL Ubuntu-26.04 工作副本同样跑一遍（含 `cfg(unix)` 用例；最近一次 Windows 全量实测 **402** 项通过，WSL 最近一次全量实测 **407** 项——WSL 那次尚未包含后加在 `archive.rs` 的 1 个非 `cfg` 门控通用测试，以各自 `cargo test --workspace --locked` 实测为准）。跨平台共用同一工作树时用独立 `CARGO_TARGET_DIR`（如 `$HOME/pakt-target-wsl`），避免覆盖对方平台的 `target/` 产物。
 - 改了 `.github/workflows/ci.yml`：`actionlint .github/workflows/ci.yml`。
 - 本地 `git diff --check`。
 - 改动发布相关 manifest/README/许可证时跑 `tools/check_publish_metadata.py`（CI 的 "Publish metadata preflight (library crates)" 步骤自动执行；该步骤依赖前面 Clippy 已拉取的锁文件依赖，不访问 crates.io 索引）。
@@ -828,4 +828,4 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 | v1.10 | 2026-12-25 | 版本升至 `0.0.0-preview.2` 并与 README/SECURITY/发布文档同步；四个库 crate 按序重新发布 `0.0.0-preview.2` 到 crates.io，GitHub 创建 `v0.0.0-preview.2` 源码预览 tag/Release；独立消费者与 docs.rs 构建记录补充到发布证据。 |
 | v1.11 | 2026-12-25 | 仓库由私有转为公开（开源）；更新当前仓库可见性与外部发布形态说明为公开仓库口径，代码、API、版本与 crates.io 包不变。 |
 | v1.12 | 2026-12-25 | 公开文档精简：移除内部过程文档引用与路径，参考文档改为公开核心文档；扩展门禁中的内部进度/backlog/bench-results 改为“内部维护记录（不随公开仓库发布）”；同步发布状态与历史条目链接。 |
-| v1.13 | 2026-12-26 | 非竞争 `Codec::PaktLz` 数据帧层对 `>64 KiB` 帧增加 64 KiB 预检与整帧 STORE 回退（平局归 STORE）：补充 §1 架构约束、§6.6 `Codec`/`PackOptions` 说明与 §9 #15（含 `tier_id` 与混合 codec 帧兼容口径、容器砖粒度开销边界）；`<=64 KiB` 小帧、纯编码器函数/`bench codec`、库默认 `Store`、`--compete`、PZL1 位流、`vectors/v0..v9`、公开选项字段与依赖不变。同步 M2 勘误 E-M2-11 补充说明与 M3 勘误 E-M3-01.2.1；§11.1 测试基线更新为 Windows 401 / WSL 407；A/B 摘要记入 [CHANGELOG](../CHANGELOG.md)。 |
+| v1.13 | 2026-12-26 | 非竞争 `Codec::PaktLz` 数据帧层对 `>64 KiB` 帧增加 64 KiB 预检与整帧 STORE 回退（平局归 STORE）：补充 §1 架构约束、§6.6 `Codec`/`PackOptions` 说明与 §9 #15（含 `tier_id` 与混合 codec 帧兼容口径、容器砖粒度开销边界）；`<=64 KiB` 小帧、纯编码器函数/`bench codec`、库默认 `Store`、`--compete`、PZL1 位流、`vectors/v0..v9`、公开选项字段与依赖不变。同步 M2 勘误 E-M2-11 补充说明与 M3 勘误 E-M3-01.2.1；§11.1 测试基线更新（首个提交 Windows 401 / WSL 407，同日追加 STORE 候选零分配帧长比较 `store_frame_encoded_len` 后 Windows 全量实测 402 项通过，编码决策与输出字节不变）；A/B 与三方复测摘要记入 [CHANGELOG](../CHANGELOG.md)。 |
