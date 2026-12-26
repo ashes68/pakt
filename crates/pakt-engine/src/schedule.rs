@@ -32,7 +32,6 @@ impl WriteRoute {
         matches!(self, Self::StoreSealParallel { .. })
     }
 
-    #[cfg(test)]
     pub(crate) const fn slots(&self) -> usize {
         match self {
             Self::Sync => 1,

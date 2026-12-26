@@ -2,6 +2,21 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 可选执行报告 `ExecutionReport`/`OperationContext` 与多帧峰值短校准（P5，2026-12-26，本地实验分支 `experiment/xz-tuning`）
+
+- **范围与约束**：承接“是否有必要引入异步运行时和内存账本”的结论，不引入 async runtime/动态 Permit 账本，而是落地显式可选的 `ExecutionReport`（计划值 vs 调度记账峰值）与多帧实测峰值短校准；不改归档字节/冻结格式/`vectors/v0..v9`/错误码/默认 `threads=1`/CLI 参数/既有公开 API，未推送/未发版。
+- **公共 API（pakt-engine）**：
+  - 新增 `pakt_engine::report`：公开 `ExecutionRecorder`（`Clone + Default + Debug`，内部 `Mutex<Option<ReportSpec>>` + 在途/峰值/完成计数原子）与 `#[non_exhaustive] ExecutionReport`（只读 getter：操作、路线、请求线程、计划槽位、单任务预留、窗口预算、计划峰值预留、完成任务数、峰值在途槽位、记账峰值预留；`within_planned_peak()`、`budget_headroom_kib()`）；根导出 `ExecutionRecorder`/`ExecutionReport`。无 recorder 时不触碰热路径；同一 recorder 同一时间挂一个操作，下一次 `begin` 重置计数。
+  - `control.rs` 新增 `#[non_exhaustive] OperationContext<'a>`（`OperationControl` + 可选 `&ExecutionRecorder`，`new`/`from_control`/`with_control`/`with_recorder`/`control`/`recorder`），作为未来每操作观察者的统一扩展点，避免继续堆 `_with_*` 组合函数；`OperationControl` 及其既有入口不变。
+  - 新增 `pack_paths_with_context`、`verify_archive_source_with_context`、`PushArchiveWriter::new_with_context`；旧入口全部保持签名并转发默认上下文。push 由调用方驱动，`context.control()` 在 push 构造器不生效，`context.recorder()` 生效（rustdoc 已注明）。
+  - 口径边界：`peak_reserved_kib` 是**调度器预留记账峰值**（峰值在途工作单元 × 单任务预留 KiB），不是 OS RSS/Rust 堆峰值，不驱动动态调参；写侧按帧编码/纯 STORE 封砖/同步工作单元计数，verify 顺序按解码砖 guard 计数、并行按并发解码砖计峰值（单砖帧并行时计划峰值为一个砖预留而非 `slots × reserve`）。extract 多阶段聚合本轮未接入记录器。
+- **多帧峰值短校准**：
+  - 新增 `crates/pakt-cli/examples/pack_peak_probe.rs`：独立进程运行一次 pack，输出 `ExecutionReport`、Windows `PeakWorkingSetSize`（Linux `/proc/self/status`）与自定义 `GlobalAlloc` 请求字节峰值（example 内 `unsafe`；`pakt-cli` lib 仍 `forbid(unsafe_code)`）；新增 `tools/run_pack_peak_calibration.py` 生成 8×4 MiB 确定性可压 fixture 并运行 8 组 `store/paktlz/zstd/xz-fast × t1/t4`。
+  - 结果落盘 `docs/pack-peak-calibration-2026-12-26.json` 与易读记录 `docs/Pack-多帧峰值校准记录-v1.md`：8 组 `within_planned_peak=true`；多用例达到计划槽位（xz-fast-t4 受 256 MiB/80,090 KiB 夹取为 3 槽，峰值在途 3）；WS 增量峰值均低于计划（最高 store-t1 34,832/43,600 KiB=79.9%，多线程最高 xz-fast-t4 79,136/240,270 KiB=32.9%），没有依据调整冻结预留常数。PaktLZ 的分配器请求字节峰值（42,762/43,794 KiB）高于 WS（7,212/8,656 KiB），因编码器最坏情况输出容量分配后未全部触碰驻留；文档已明确三套口径（调度记账/WS/分配器请求）不可混用。
+  - 短校准边界：单 fixture、单次、空过滤、无加密、未覆盖 XZ Max/Balanced、`--compete`、PaktLZ-HC、真实媒体/随机混合语料、冷盘/HDD/网络盘、Linux/WSL 与多轮中位，不能据此关闭完整 P0 矩阵。
+- **验证（短门禁）**：`report::tests` 4 项、`tests/execution_report_public_api.rs` 3 项、`pakt-conformance` 29 项、`tuning_public_api` 6 项、`storage_scenarios` 2 项通过；`cargo fmt --all -- --check`、`cargo clippy -p pakt-engine -p pakt-scheduler -p pakt-cli --all-targets --offline -- -D warnings`、`cargo check --workspace --all-targets --offline`、`python tools/check_architecture_guards.py` 通过；clippy 将 `verify_archive_core` 的 8 参数收口为 `OperationContext` 传参消除 too_many_arguments。按控制时长要求未跑 workspace 全量测试/WSL/fuzz/rustdoc/性能复测。
+- **文档同步**：`docs/pakt-engine-开发指南-v1.md`（v1.26：状态/§6.12/§9 #27/§10.1/修订记录）、`docs/ADR-0001-长期架构边界.md`（记账边界与不成默认/全局单例）、`docs/三编码器统一多线程设计草案-v1.md`（实施进展、§5.4.1 多帧短校准引用、§10 P5、§15 可观测性）、`docs/Pack-多帧峰值校准记录-v1.md`、`README.md`、本 CHANGELOG。
+
 ## 长期架构收口第一批：资源描述、编码策略、计划路线与流式子模块（2026-12-26，本地实验分支 `experiment/xz-tuning`）
 
 - **范围与边界**：按 `docs/ADR-0001-长期架构边界.md` 执行“一次交付、内部小步”的长期架构收口。不改归档字节/冻结格式/`vectors/v0..v9`/错误码/默认 `threads=1`/CLI 参数/既有公开 API；不拆 `pakt-codec`/`pakt-io` 新 crate，不引入异步运行时/动态插件/异质任务 Permit 账本，未推送/未发版。

@@ -178,6 +178,68 @@ impl<'a> OperationControl<'a> {
     }
 }
 
+/// Operation context bundling progress/cancellation control with an optional
+/// [`crate::ExecutionRecorder`].
+///
+/// Existing `*_with_control` entry points stay unchanged; the context-taking
+/// entry points are the single extension point for future per-operation
+/// observers instead of adding more `_with_*` combinator functions.
+#[non_exhaustive]
+#[derive(Clone, Copy, Default)]
+pub struct OperationContext<'a> {
+    control: OperationControl<'a>,
+    recorder: Option<&'a crate::report::ExecutionRecorder>,
+}
+
+impl fmt::Debug for OperationContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OperationContext")
+            .field("control", &self.control)
+            .field("has_recorder", &self.recorder.is_some())
+            .finish()
+    }
+}
+
+impl<'a> OperationContext<'a> {
+    /// Empty context without progress, cancellation, or recording.
+    pub const fn new() -> Self {
+        Self {
+            control: OperationControl::new(),
+            recorder: None,
+        }
+    }
+
+    /// Start from existing progress/cancellation control.
+    pub const fn from_control(control: OperationControl<'a>) -> Self {
+        Self {
+            control,
+            recorder: None,
+        }
+    }
+
+    /// Replace the progress/cancellation control.
+    pub const fn with_control(mut self, control: OperationControl<'a>) -> Self {
+        self.control = control;
+        self
+    }
+
+    /// Attach an opt-in execution recorder shared with the operation.
+    pub const fn with_recorder(mut self, recorder: &'a crate::report::ExecutionRecorder) -> Self {
+        self.recorder = Some(recorder);
+        self
+    }
+
+    /// Borrowed progress/cancellation control.
+    pub const fn control(&self) -> OperationControl<'a> {
+        self.control
+    }
+
+    /// Attached execution recorder, if any.
+    pub const fn recorder(&self) -> Option<&'a crate::report::ExecutionRecorder> {
+        self.recorder
+    }
+}
+
 pub(crate) const CANCELLED_CONTEXT: &str = "operation cancelled";
 
 pub(crate) fn cancelled_pakt() -> PaktError {

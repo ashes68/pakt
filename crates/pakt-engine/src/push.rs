@@ -122,6 +122,31 @@ impl<W: Write> PushArchiveWriter<W> {
         options: &PackOptions,
         write_options: WriteOptions,
     ) -> Result<Self, EngineError> {
+        Self::new_with_context(
+            writer,
+            entries,
+            secret,
+            options,
+            write_options,
+            crate::control::OperationContext::new(),
+        )
+    }
+
+    /// Create a streaming writer with explicit concurrency and an optional
+    /// [`ExecutionRecorder`](crate::ExecutionRecorder) via
+    /// [`OperationContext`](crate::OperationContext).
+    ///
+    /// Push streaming is caller-driven: `context.control()` is not used for
+    /// this constructor (the caller stops pushing and drops the writer to
+    /// cancel, as before); `context.recorder()` is attached when present.
+    pub fn new_with_context(
+        writer: W,
+        entries: &[PackEntry],
+        secret: crate::archive::Secret<'_>,
+        options: &PackOptions,
+        write_options: WriteOptions,
+        context: crate::control::OperationContext<'_>,
+    ) -> Result<Self, EngineError> {
         write_options.validate()?;
         if entries.is_empty() {
             return Err(EngineError::arg("at least one entry is required"));
@@ -173,7 +198,7 @@ impl<W: Write> PushArchiveWriter<W> {
             fec: options.fec,
             ..M1ArchivePlan::default()
         };
-        let inner = M1StreamingArchive::new_with_plan_and_write_options(
+        let inner = M1StreamingArchive::new_with_plan_and_write_options_and_recorder(
             writer,
             &stream_entries,
             &pack_options,
@@ -187,6 +212,7 @@ impl<W: Write> PushArchiveWriter<W> {
             },
             plan,
             write_options,
+            context.recorder(),
         )
         .map_err(crate::control::engine_from_pakt)?;
         Ok(Self {

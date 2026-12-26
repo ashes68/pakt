@@ -238,6 +238,34 @@ pub fn pack_paths_with_control_and_write_options(
     write_options: WriteOptions,
     control: crate::control::OperationControl<'_>,
 ) -> Result<PackSummary, EngineError> {
+    pack_paths_with_context(
+        out_path,
+        inputs,
+        secret,
+        options,
+        write_options,
+        crate::control::OperationContext::from_control(control),
+    )
+}
+
+/// Path-based packing with one extensible [`OperationContext`](crate::OperationContext).
+///
+/// The context carries optional progress/cancellation control plus an optional
+/// [`ExecutionRecorder`](crate::ExecutionRecorder). When a recorder is
+/// attached, its [`ExecutionReport`](crate::ExecutionReport) exposes the
+/// planned route/reserve/budget and the observed peak in-flight work units
+/// after the operation returns (including failed/cancelled runs once the
+/// streaming writer has started).
+pub fn pack_paths_with_context(
+    out_path: &Path,
+    inputs: &[impl AsRef<Path>],
+    secret: Secret<'_>,
+    options: &PackOptions,
+    write_options: WriteOptions,
+    context: crate::control::OperationContext<'_>,
+) -> Result<PackSummary, EngineError> {
+    let control = context.control();
+    let recorder = context.recorder();
     use crate::control::ProgressPhase;
 
     control.check()?;
@@ -343,7 +371,7 @@ pub fn pack_paths_with_control_and_write_options(
     );
     let signed = options.signing_key.is_some();
     let summary = host::write_new_atomic_stream(out_path, None, |file| {
-        let mut streaming = M1StreamingArchive::new_with_plan_and_write_options(
+        let mut streaming = M1StreamingArchive::new_with_plan_and_write_options_and_recorder(
             file,
             &entries,
             &pack_options,
@@ -357,6 +385,7 @@ pub fn pack_paths_with_control_and_write_options(
             },
             plan,
             write_options,
+            recorder,
         )?;
         let mut buf = vec![0u8; STREAM_READ_BUF];
         let mut fed = 0u64;

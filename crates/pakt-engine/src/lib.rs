@@ -136,6 +136,13 @@
 //!   archive. Directory extraction keeps members already renamed into place
 //!   and returns them in [`ExtractFailure::report`]; `ArchiveReader::
 //!   stream_file_with_control` may leave bytes already written to `out`.
+//! * Opt-in execution accounting ([`OperationContext`], [`ExecutionRecorder`],
+//!   [`ExecutionReport`]) is available through `pack_paths_with_context`,
+//!   `PushArchiveWriter::new_with_context` and
+//!   `verify_archive_source_with_context`. The report compares planned
+//!   route/slots/reserve/budget with the observed peak in-flight accounted
+//!   work units; the peak is a scheduler reservation accounting figure, not
+//!   OS RSS. Without a recorder no accounting atomics are touched.
 //! * Write-side frame concurrency is opt-in via [`WriteOptions`] and the
 //!   `*_with_write_options` / [`PushArchiveWriter::new_with_write_options`]
 //!   entry points (`pakt pack --threads N` is a thin wrapper). A bounded
@@ -175,6 +182,7 @@ pub mod pipeline;
 pub mod push;
 pub mod rekey;
 pub mod repair;
+pub mod report;
 pub mod sign;
 pub mod signature;
 pub mod source;
@@ -193,7 +201,9 @@ pub mod testutil;
 
 pub use archive::{InspectInfo, Secret};
 pub use codec::{M1Codec as Codec, XzProfile};
-pub use control::{CancelToken, OperationControl, ProgressEvent, ProgressObserver, ProgressPhase};
+pub use control::{
+    CancelToken, OperationContext, OperationControl, ProgressEvent, ProgressObserver, ProgressPhase,
+};
 pub use error::EngineError;
 pub use extract::{
     extract_archive, extract_archive_with_control, ExtractFailure, ExtractOptions, ExtractReport,
@@ -205,8 +215,9 @@ pub use keys::{
     SigningKeySummary,
 };
 pub use pack::{
-    pack_paths, pack_paths_with_control, pack_paths_with_control_and_write_options,
-    pack_paths_with_write_options, PackOptions, PackSummary,
+    pack_paths, pack_paths_with_context, pack_paths_with_control,
+    pack_paths_with_control_and_write_options, pack_paths_with_write_options, PackOptions,
+    PackSummary,
 };
 pub use pakt_crypto::identity::Identity;
 pub use pakt_crypto::signature::SigningKeyPair;
@@ -226,12 +237,13 @@ pub use repair::{
     repair_keyed, repair_keyed_with_control, repair_no_key, repair_no_key_with_control, RepairMode,
     RepairOutcome,
 };
+pub use report::{ExecutionRecorder, ExecutionReport};
 pub use sign::{sign_archive, sign_archive_with_control, SignOptions, SignSummary};
 pub use source::{BrickSource, FileSource, MemorySource};
 pub use stream::{
-    inspect_archive_source, verify_archive_source_full, verify_archive_source_with_control,
-    verify_archive_source_with_options, ArchiveReader, ManifestFileMeta, StreamError,
-    VerifiedSummary, VerifiedSummaryEntry,
+    inspect_archive_source, verify_archive_source_full, verify_archive_source_with_context,
+    verify_archive_source_with_control, verify_archive_source_with_options, ArchiveReader,
+    ManifestFileMeta, StreamError, VerifiedSummary, VerifiedSummaryEntry,
 };
 pub use tuning::{
     plan_execution, ConcurrencyMode, DeviceProfile, ExecutionPlan, ExecutionPolicy, ExecutionRoute,

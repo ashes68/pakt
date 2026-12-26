@@ -24,6 +24,7 @@ use crate::layout::{
     validate_generation_chain, validate_static_directory, FrameSpan, ParsedBrick,
 };
 use crate::pipeline::{ReadOptions, WriteOptions};
+use crate::report::ExecutionRecorder;
 use crate::schedule::{plan_read, plan_write, WriteRoute};
 use crate::seal_window::SealWindow;
 use crate::source::{BrickSource, FileSource};
@@ -313,6 +314,7 @@ pub struct M1StreamingArchive<W: Write> {
     solid_groups: Vec<SolidGroup>,
     non_solid_started: bool,
     fec_writer: Option<FecWriter>,
+    execution_recorder: Option<ExecutionRecorder>,
 }
 
 impl<W: Write> M1StreamingArchive<W> {
@@ -349,6 +351,26 @@ impl<W: Write> M1StreamingArchive<W> {
         meta: M1StreamMeta<'_>,
         plan: M1ArchivePlan,
         write_options: WriteOptions,
+    ) -> Result<Self, PaktError> {
+        Self::new_with_plan_and_write_options_and_recorder(
+            writer,
+            entries,
+            options,
+            meta,
+            plan,
+            write_options,
+            None,
+        )
+    }
+
+    pub(crate) fn new_with_plan_and_write_options_and_recorder(
+        writer: W,
+        entries: &[M1StreamEntry],
+        options: &M1PackOptions,
+        meta: M1StreamMeta<'_>,
+        plan: M1ArchivePlan,
+        write_options: WriteOptions,
+        recorder: Option<&ExecutionRecorder>,
     ) -> Result<Self, PaktError> {
         write_options.validate()?;
         options.validate_competition()?;
@@ -390,7 +412,8 @@ impl<W: Write> M1StreamingArchive<W> {
             .map_err(|_| format_err("max_frame_raw overflow"))?;
         let max_brick_plain = usize::try_from(MAX_BRICK_STORED - 16)
             .map_err(|_| format_err("brick size cap overflow"))?;
-        let write_route = plan_write(options, write_options, max_brick_plain).route;
+        let write_schedule = plan_write(options, write_options, max_brick_plain);
+        let write_route = write_schedule.route;
         if let Some(dict) = &plan.dictionary {
             if dict.is_empty() || dict.len() > max_raw {
                 return Err(format_err(
@@ -490,8 +513,28 @@ impl<W: Write> M1StreamingArchive<W> {
             solid_groups: Vec::new(),
             non_solid_started: false,
             fec_writer,
+            execution_recorder: recorder.cloned(),
         };
+        if let Some(recorder) = recorder {
+            recorder.begin_write(write_schedule, write_options);
+        }
         Ok(archive)
+    }
+
+    fn note_in_flight(&self, slots: usize) {
+        if let Some(recorder) = &self.execution_recorder {
+            recorder.note_in_flight(slots);
+        }
+    }
+
+    fn note_completed(&self) {
+        if let Some(recorder) = &self.execution_recorder {
+            recorder.note_completed();
+        }
+    }
+
+    fn is_pure_store_write(&self) -> bool {
+        self.options.codec == M1Codec::Store && !self.options.compete
     }
 
     fn decoder_dict_table_bytes(&self) -> usize {
@@ -554,6 +597,8 @@ impl<W: Write> M1StreamingArchive<W> {
             .as_mut()
             .ok_or_else(|| format_err("frame window is not active"))?;
         window.submit(entry_index, raw.len() as u64, raw)?;
+        let in_flight = window.in_flight();
+        self.note_in_flight(in_flight);
         Ok(())
     }
 
@@ -564,7 +609,11 @@ impl<W: Write> M1StreamingArchive<W> {
             .ok_or_else(|| format_err("frame window is not active"))?
             .wait_next()?;
         match output.result {
-            Ok(frame) => self.accept_encoded_frame(output.entry_index, output.raw_len, frame),
+            Ok(frame) => {
+                self.accept_encoded_frame(output.entry_index, output.raw_len, frame)?;
+                self.note_completed();
+                Ok(())
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -792,6 +841,11 @@ impl<W: Write> M1StreamingArchive<W> {
         }
         let raw = std::mem::take(&mut self.solid_frame_raw);
         let members = std::mem::take(&mut self.solid_frame_members);
+        let count_task = self.write_route.is_frame_parallel()
+            || (self.write_route == WriteRoute::Sync && !self.is_pure_store_write());
+        if count_task {
+            self.note_in_flight(1);
+        }
         let frame = encode_data_frame(
             &self.options,
             &raw,
@@ -817,6 +871,9 @@ impl<W: Write> M1StreamingArchive<W> {
             self.fec_end_segment()?;
         }
         let brick_index = self.emit_data_brick(vec![frame])?;
+        if count_task {
+            self.note_completed();
+        }
         if self.solid_first_brick.is_none() {
             self.solid_first_brick = Some(brick_index);
         }
@@ -842,6 +899,10 @@ impl<W: Write> M1StreamingArchive<W> {
         if chunk_len == 0 || chunk_len > self.max_raw_u64 {
             return Err(format_err("frame raw length out of range").into());
         }
+        let count_task = self.write_route == WriteRoute::Sync && !self.is_pure_store_write();
+        if count_task {
+            self.note_in_flight(1);
+        }
         let encoded_frame = encode_data_frame(
             &self.options,
             raw,
@@ -849,7 +910,11 @@ impl<W: Write> M1StreamingArchive<W> {
             self.dict_ref,
             self.max_brick_plain,
         )?;
-        self.accept_encoded_frame(entry_index, chunk_len, encoded_frame)
+        let result = self.accept_encoded_frame(entry_index, chunk_len, encoded_frame);
+        if result.is_ok() && count_task {
+            self.note_completed();
+        }
+        result
     }
 
     fn accept_encoded_frame(
@@ -993,6 +1058,7 @@ impl<W: Write> M1StreamingArchive<W> {
             fec.observe_data_brick(index, &sealed.payload)
                 .map_err(FecWriterError::into_stream)?;
         }
+        self.note_completed();
         Ok(())
     }
 
@@ -1029,9 +1095,15 @@ impl<W: Write> M1StreamingArchive<W> {
                 .as_mut()
                 .ok_or_else(|| format_err("seal window is not active"))?;
             window.submit(index, frames)?;
+            let in_flight = window.in_flight();
+            self.note_in_flight(in_flight);
             return Ok(index);
         }
         let (index, payload) = self.seal_and_append_brick(frames)?;
+        if self.write_route == WriteRoute::Sync && self.is_pure_store_write() {
+            self.note_in_flight(1);
+            self.note_completed();
+        }
         if let Some(fec) = self.fec_writer.as_mut() {
             fec.observe_data_brick(index, &payload)
                 .map_err(FecWriterError::into_stream)?;
@@ -1408,8 +1480,38 @@ pub fn verify_archive_source_with_options<S: BrickSource + ?Sized>(
         expect_root,
         options,
         |_| {},
-        OperationControl::default(),
+        crate::control::OperationContext::default(),
     )?;
+    Ok(summary)
+}
+
+/// Verify with an extensible [`OperationContext`](crate::OperationContext).
+///
+/// Progress, cancellation and the optional [`ExecutionRecorder`] use the same
+/// semantics as [`verify_archive_source_with_control`]. With a recorder the
+/// [`ExecutionReport`](crate::ExecutionReport) reports the runtime read route,
+/// planned in-flight brick ceiling and observed peak decoded-brick slots.
+pub fn verify_archive_source_with_context<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+    expect_root: Option<[u8; 32]>,
+    options: ReadOptions,
+    context: crate::control::OperationContext<'_>,
+) -> Result<VerifiedSummary, crate::EngineError> {
+    options.validate()?;
+    let control = context.control();
+    control.check()?;
+    let (summary, _) = verify_archive_core(
+        source,
+        file_len,
+        secret,
+        expect_root,
+        options,
+        |_| {},
+        context,
+    )
+    .map_err(crate::control::engine_from_pakt)?;
     Ok(summary)
 }
 
@@ -1427,19 +1529,14 @@ pub fn verify_archive_source_with_control<S: BrickSource + ?Sized>(
     options: ReadOptions,
     control: OperationControl<'_>,
 ) -> Result<VerifiedSummary, crate::EngineError> {
-    options.validate()?;
-    control.check()?;
-    let (summary, _) = verify_archive_core(
+    verify_archive_source_with_context(
         source,
         file_len,
         secret,
         expect_root,
         options,
-        |_| {},
-        control,
+        crate::control::OperationContext::from_control(control),
     )
-    .map_err(crate::control::engine_from_pakt)?;
-    Ok(summary)
 }
 
 /// Verify and additionally return the unlocked DEK for engine signing and
@@ -1460,7 +1557,7 @@ pub(crate) fn verify_archive_source_with_options_unlocked<S: BrickSource + ?Size
         expect_root,
         options,
         |_| {},
-        OperationControl::default(),
+        crate::control::OperationContext::default(),
     )
     .map(|(summary, prepared)| (summary, prepared.dek))
 }
@@ -1485,7 +1582,7 @@ pub(crate) fn verify_archive_source_with_options_prepared_control<S: BrickSource
         expect_root,
         options,
         |_| {},
-        control,
+        crate::control::OperationContext::from_control(control),
     )
 }
 
@@ -1507,7 +1604,7 @@ pub(crate) fn verify_archive_source_with_options_unlocked_control<S: BrickSource
         expect_root,
         options,
         |_| {},
-        control,
+        crate::control::OperationContext::from_control(control),
     )
     .map(|(summary, prepared)| (summary, prepared.dek))
 }
@@ -1527,7 +1624,7 @@ pub fn verify_archive_source_observed<S: BrickSource + ?Sized>(
         expect_root,
         ReadOptions::sequential(),
         &mut observe,
-        OperationControl::default(),
+        crate::control::OperationContext::default(),
     )?;
     Ok(summary)
 }

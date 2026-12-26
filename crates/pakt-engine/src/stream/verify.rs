@@ -5,6 +5,8 @@
 use super::read::{dicts_table_bytes, visit_extents, BrickReadContext};
 use super::unlock::FEC_STREAM_CHUNK;
 use super::*;
+use crate::control::OperationContext;
+use crate::report::OwnedTaskGuard;
 
 pub(super) struct BrickJobOutput {
     leaf: [u8; 32],
@@ -277,10 +279,12 @@ pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
     expect_root: Option<[u8; 32]>,
     options: ReadOptions,
     mut observe: impl FnMut(crate::layout::VerifyPhase),
-    control: OperationControl<'_>,
+    context: OperationContext<'_>,
 ) -> Result<(VerifiedSummary, PreparedArchive), PaktError> {
     use crate::layout::VerifyPhase;
 
+    let control = context.control();
+    let recorder = context.recorder();
     control.check_pakt()?;
     observe(VerifyPhase::Other);
     let unlocked = unlock_source(source, file_len, secret)?;
@@ -346,6 +350,9 @@ pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
     // exist (or the window fits one brick), use those threads inside a
     // multi-frame data brick instead of spawning idle brick workers.
     let read_schedule = plan_read(options, sb.total_bricks, reserve_kib, heavy_brick_count);
+    if let Some(recorder) = recorder {
+        recorder.begin_verify(read_schedule, options, reserve_kib);
+    }
     let mut scan = VerifyScan::new(
         &manifest,
         hash_extents,
@@ -366,6 +373,7 @@ pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
     if !read_schedule.brick_parallel() {
         for i in 0..sb.total_bricks {
             control.check_pakt()?;
+            let _guard = recorder.map(|recorder| recorder.begin_owned_task());
             let decoded = decode_brick_verified(
                 &verify_context,
                 i,
@@ -374,6 +382,9 @@ pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
             )?;
             processed_bytes = processed_bytes.saturating_add(decoded.shape.logical_len);
             scan.consume(i, decoded);
+            if let Some(recorder) = recorder {
+                recorder.note_completed();
+            }
             control.emit(
                 ProgressPhase::Verify,
                 i.saturating_add(1),
@@ -383,17 +394,22 @@ pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
             );
         }
     } else {
-        for_each_ordered::<BrickJobOutput, _, _, PaktError>(
+        for_each_ordered::<(BrickJobOutput, Option<OwnedTaskGuard>), _, _, PaktError>(
             brick_count,
             read_schedule.brick_slots,
             |job| {
+                let guard = recorder.map(|recorder| recorder.begin_owned_task());
                 let mut ignore = |_phase: VerifyPhase| {};
-                decode_brick_verified(&verify_context, job as u64, &mut ignore, 1)
+                let decoded = decode_brick_verified(&verify_context, job as u64, &mut ignore, 1)?;
+                Ok((decoded, guard))
             },
-            |job, decoded| {
+            |job, (decoded, _guard)| {
                 control.check_pakt()?;
                 processed_bytes = processed_bytes.saturating_add(decoded.shape.logical_len);
                 scan.consume(job as u64, decoded);
+                if let Some(recorder) = recorder {
+                    recorder.note_completed();
+                }
                 control.emit(
                     ProgressPhase::Verify,
                     (job as u64).saturating_add(1),
