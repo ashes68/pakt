@@ -49,8 +49,16 @@ def main() -> int:
             fail(f"pakt-scheduler: dependencies must be only pakt-spec, got {deps}", errors)
 
     engine_toml = (ENGINE / "Cargo.toml").read_text(encoding="utf-8")
-    if 'pakt-scheduler = { version = "=0.0.0-preview.2"' not in engine_toml:
-        fail("pakt-engine: pakt-scheduler must stay exact-version pinned", errors)
+    root_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    workspace_version_match = re.search(
+        r'(?ms)^\[workspace\.package\]\s*.*?^version\s*=\s*"([^"]+)"', root_toml
+    )
+    if not workspace_version_match:
+        fail("workspace: missing [workspace.package] version", errors)
+    else:
+        expected_pin = f'pakt-scheduler = {{ version = "={workspace_version_match.group(1)}"'
+        if expected_pin not in engine_toml:
+            fail("pakt-engine: pakt-scheduler must stay exact-version pinned to the workspace version", errors)
     if "tokio" in engine_toml.lower() or "tokio" in sched_toml.lower():
         fail("workspace crates must not introduce an async runtime dependency", errors)
 

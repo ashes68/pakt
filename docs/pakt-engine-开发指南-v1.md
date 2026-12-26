@@ -1,7 +1,7 @@
 # `pakt-engine` 开发指南 v1
 
-> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）+ S4 进度/协作式取消 + 公开 push 式流写入器 + CLI 进度条与 Ctrl+C 取消接入 + PaktLZ FAST v2 及后续编解码热路径优化（位流未变）已落地；D-1 已定为 crates.io 方案 A，四个库 crate 已于 2026-12-25 发布 `0.0.0-preview.2`（`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`）**，随 workspace `0.0.0-preview.2` 预览版线维护；另含本地实验分支 `experiment/xz-tuning` 的 XZ 档位/预检回退、写侧并发 P1、P0 预留冻结、P2 `tuning` 规划 API、P3 短时阶段剖析与纯 STORE 封砖流水线、P4 单砖多帧并行解码与冷盘/慢存储读并发上限、调度服务抽离为 `pakt-scheduler` 库 crate、资源/编码策略收口（`resources.rs`/`codec_policy.rs`）、`ExecutionPlan` 路线/预留/预算报告与 `stream` 子模块拆分、可选 `ExecutionReport`/`OperationContext` 执行记账与多帧峰值校准矩阵（`report.rs`、`pack_peak_probe`，P5/P5b：19 用例 × 3 平台 3 轮，PaktLZ/PaktLZ-HC 预留重校准）、可选 `async` feature 异步卸载接口（`future.rs`，P6）（均未推送/未发版，架构边界见 `docs/ADR-0001-长期架构边界.md`）。
-> 日期：2026-12-26（v1.28 修订于 2026-12-26）
+> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）+ S4 进度/协作式取消 + 公开 push 式流写入器 + CLI 进度条与 Ctrl+C 取消接入 + PaktLZ FAST v2 及后续编解码热路径优化（位流未变）已落地；D-1 已定为 crates.io 方案 A，五个库 crate（`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-scheduler` → `pakt-engine`）已于 2026-12-26 随 `0.0.0-preview.3` 发布到 crates.io**，随 workspace `0.0.0-preview.3` 预览版线维护；`main` 已合入原 `experiment/xz-tuning` 的 XZ 档位/预检回退、写侧并发 P1、P0 预留冻结、P2 `tuning` 规划 API、P3 短时阶段剖析与纯 STORE 封砖流水线、P4 单砖多帧并行解码与冷盘/慢存储读并发上限、`pakt-scheduler` 库 crate 抽取、资源/编码策略收口（`resources.rs`/`codec_policy.rs`）、`ExecutionPlan` 路线/预留/预算报告与 `stream` 子模块拆分、可选 `ExecutionReport`/`OperationContext` 执行记账与多帧峰值校准矩阵（`report.rs`、`pack_peak_probe`，P5/P5b：19 用例 × 3 平台 3 轮，PaktLZ/PaktLZ-HC 预留重校准）、可选 `async` feature 异步卸载接口（`future.rs`，P6）（架构边界见 `docs/ADR-0001-长期架构边界.md`）。
+> 日期：2026-12-26（v1.29 修订于 2026-12-26）
 > 适用对象：`pakt-engine` 内部维护者、`pakt-cli` 维护者、Opakt（`opakt-bridge`）及其他外部 Rust 消费者
 > 参考：`docs/spec-pakt-1.md`、`docs/Pakt-M1-勘误-v0.1.md` / `docs/Pakt-M2-勘误-v0.2.md` / `docs/Pakt-M3-勘误-v0.3.md`、`docs/预览版功能与风险报告-v1.md`、`docs/路线图与预览版退出条件-v1.md`
 
@@ -10,7 +10,7 @@
 1. **对外开发者文档**：告诉调用方公开 API 承诺了哪些能力、保证什么、不保证什么、怎么接。
 2. **维护者扩展手册**：说明 crate 的结构、兼容规则、测试门禁和"加一个新功能"的固定动作，保证后续增量功能（repair/rekey/签名写入、进度/取消等）能小步、可回归地加进来。
 
-> 当前仓库已开源公开（2026-12-25 由私有转为公开）。D-1 已采用 **crates.io 方案 A**：四个库 crate（`pakt-spec`、`pakt-crypto`、`pakt-filters`、`pakt-engine`）已于 2026-12-25 发布 `0.0.0-preview.2` 到 crates.io（`0.0.0-preview.1` 为同日先行发布的前序预览版本）。本地实验分支另新增第五个库 crate `pakt-scheduler`（`pakt-spec` → `pakt-scheduler` → `pakt-engine` 依赖链，尚未发布）；外部调用方仍只使用已发布 `version` 依赖（见 §2.2），workspace 内联调使用 path 依赖。
+> 当前仓库已开源公开（2026-12-25 由私有转为公开）。D-1 已采用 **crates.io 方案 A**：五个库 crate（`pakt-spec`、`pakt-crypto`、`pakt-filters`、`pakt-scheduler`、`pakt-engine`）已于 2026-12-26 随 `0.0.0-preview.3` 发布到 crates.io（依赖链 `pakt-spec` → `pakt-scheduler` → `pakt-engine`；`0.0.0-preview.1`/`.2` 为前序预览版本）。外部调用方使用已发布 `version` 依赖（见 §2.2），workspace 内联调使用 path 依赖。
 
 ---
 
@@ -50,11 +50,11 @@
 
 ### 2.2 Cargo 依赖
 
-已发布到 crates.io（D-1 方案 A，2026-12-25；四个库 crate 均为 `0.0.0-preview.2`）：
+已发布到 crates.io（D-1 方案 A，2026-12-26；五个库 crate 均为 `0.0.0-preview.3`）：
 
 ```toml
 [dependencies]
-pakt-engine = { version = "=0.0.0-preview.2" }
+pakt-engine = { version = "=0.0.0-preview.3" }
 ```
 
 workspace 内联调或原型期（本地 path，被依赖 commit 需在 Opakt 侧记录）：
@@ -64,10 +64,10 @@ workspace 内联调或原型期（本地 path，被依赖 commit 需在 Opakt �
 pakt-engine = { path = "../pakt/crates/pakt-engine" }
 ```
 
-可选异步接口（P6，默认关闭，不新增第三方依赖；本地实验分支能力，已发布 `0.0.0-preview.2` 不含该 feature）：
+可选异步接口（P6，默认关闭，不新增第三方依赖；已随 `0.0.0-preview.3` 发布）：
 
 ```toml
-pakt-engine = { version = "=0.0.0-preview.2", features = ["async"] }
+pakt-engine = { version = "=0.0.0-preview.3", features = ["async"] }
 ```
 
 启用后从 crate 根导出 `spawn_blocking`、`BlockingTask`、`JoinError`、`AsyncError`、`OwnedSecret`、`AsyncOperationControl`、`pack_paths_async`、`verify_archive_file_async`、`extract_archive_async`（见 §6.13）。
@@ -85,7 +85,7 @@ v0 根导出已包含读侧全部所需类型；S2/S3 起写侧、提取、签�
 
 ### 2.3 版本与兼容速览
 
-- 目前版本 `0.0.0-preview.2`，`0.x` 预览语义：**冻结格式与错误码不变；Rust API 在 0.x 允许 minor 破坏，但必须写入 `CHANGELOG.md` 并同步调用方 pin；patch 只增不改。**
+- 目前版本 `0.0.0-preview.3`，`0.x` 预览语义：**冻结格式与错误码不变；Rust API 在 0.x 允许 minor 破坏，但必须写入 `CHANGELOG.md` 并同步调用方 pin；patch 只增不改。**
 - 根导出（crate root `pub use`）以外的 `pub` 项（含 `#[doc(hidden)]`）**不是承诺面**，可随版本改。
 
 ---
@@ -699,40 +699,42 @@ println!("{}", plan.explain());
 
 ## 8. 外部发布形态（D-1 已落地：方案 A，crates.io）
 
-**决定（2026-12-25）**：Opakt 开源与第三方 Rust 消费采用 **方案 A：crates.io 公开四个库 crate**。Pakt 仓库随后也已开源公开（2026-12-25）；Opakt 的对外构建通过 crates.io 依赖，不依赖本地 path，但源码也可直接查阅与复用。
+**决定（2026-12-25）**：Opakt 开源与第三方 Rust 消费采用 **方案 A：crates.io 公开库 crate**（2026-12-26 起为五个：`pakt-spec`、`pakt-crypto`、`pakt-filters`、`pakt-scheduler`、`pakt-engine`）。Pakt 仓库随后也已开源公开（2026-12-25）；Opakt 的对外构建通过 crates.io 依赖，不依赖本地 path，但源码也可直接查阅与复用。
 
-**发布状态（2026-12-25）**：四个 crate 已按下方顺序实际发布到 crates.io，当前版本均为 `0.0.0-preview.2`（同日先发布 `0.0.0-preview.1`，随后按用户指示升版并重新发布），发布命令均完成打包 verify 并 `Published`；crates.io API 可见四个版本，独立空目录消费者只依赖 `pakt-engine = "=0.0.0-preview.2"` 构建运行输出 `consumer-ok`，docs.rs 四个 crate 构建页均显示成功。发布与剩余边界见 [`CHANGELOG.md`](../CHANGELOG.md) 与 [`预览版功能与风险报告-v1.md`](预览版功能与风险报告-v1.md)。
+**发布状态（2026-12-26）**：五个 crate 已按下方顺序实际发布 `0.0.0-preview.3` 到 crates.io，发布命令均完成打包 verify 并 `Published`；`pakt-scheduler` 为首次发布。crates.io API 可见五个 `0.0.0-preview.3` 版本，发布提交与 GitHub `v0.0.0-preview.3` tag/Release 同步。发布与剩余边界见 [`CHANGELOG.md`](../CHANGELOG.md) 与 [`预览版功能与风险报告-v1.md`](预览版功能与风险报告-v1.md)。
 
 **发布集合与顺序**（必须自底向上，前一个发布成功后才能发布下一个）：
 
 | 顺序 | crate | 版本 | 状态 | 说明 |
 |---|---|---|---|---|
-| 1 | `pakt-spec` | `0.0.0-preview.2` | 2026-12-25 已发布 | 格式基础类型、常量、错误、布局校验；无内部依赖 |
-| 2 | `pakt-crypto` | `0.0.0-preview.2` | 2026-12-25 已发布 | 密钥槽、AEAD、签名、FEC MAC；精确依赖 `pakt-spec` |
-| 3 | `pakt-filters` | `0.0.0-preview.2` | 2026-12-25 已发布 | 强制预压缩过滤器；精确依赖 `pakt-spec` |
-| 4 | `pakt-engine` | `0.0.0-preview.2` | 2026-12-25 已发布 | 归档引擎；精确依赖 `pakt-spec` / `pakt-crypto` / `pakt-filters` |
+| 1 | `pakt-spec` | `0.0.0-preview.3` | 2026-12-26 已发布 | 格式基础类型、常量、错误、布局校验；无内部依赖 |
+| 2 | `pakt-crypto` | `0.0.0-preview.3` | 2026-12-26 已发布 | 密钥槽、AEAD、签名、FEC MAC；精确依赖 `pakt-spec` |
+| 3 | `pakt-filters` | `0.0.0-preview.3` | 2026-12-26 已发布 | 强制预压缩过滤器；精确依赖 `pakt-spec` |
+| 4 | `pakt-scheduler` | `0.0.0-preview.3` | 2026-12-26 首次发布 | 有界有序窗口内核、`for_each_ordered` 并行原语与槽位收敛公式；精确依赖 `pakt-spec` |
+| 5 | `pakt-engine` | `0.0.0-preview.3` | 2026-12-26 已发布 | 归档引擎；精确依赖 `pakt-spec` / `pakt-crypto` / `pakt-filters` / `pakt-scheduler` |
 
 - **不发布到 crates.io** 的工作区 crate 已显式 `publish = false`：`pakt-cli`、`pakt-conformance`、`pakt-fuzz`、`pakt-engine-smoke`。`pakt` CLI 将来如要发布，另行评审并去掉其 `publish = false`。
 - **已补齐的发布元数据**：
   - workspace 继承 `repository`（`https://github.com/ashes68/pakt`）与 `readme`（根 `README.md`，打包时复制到各 crate 根）；
-  - 四个库 crate 均有 `description`、`documentation = "https://docs.rs/<crate>"`、`keywords`、`categories`，`pakt-engine` 描述已去掉 `(in progress)`；
-  - 内部依赖同时写 `version = "=0.0.0-preview.2"` 与 `path = "../..."`：workspace 内走 path，打包/发布时 Cargo 去掉 path、按锁定版本解析；
+  - 五个库 crate 均有 `description`、`documentation = "https://docs.rs/<crate>"`、`keywords`、`categories`，`pakt-engine` 描述已去掉 `(in progress)`；
+  - 内部依赖同时写 `version = "=0.0.0-preview.3"` 与 `path = "../..."`：workspace 内走 path，打包/发布时 Cargo 去掉 path、按锁定版本解析；
   - 每个库 crate 根目录附带与仓库根字节一致的 `LICENSE-MIT`、`LICENSE-APACHE`、`NOTICE`，确保 `.crate` 包内含许可证文本。
 - **本地/CI 发布预检**：
   ```powershell
   .venv\Scripts\python.exe tools\check_publish_metadata.py --allow-dirty
   ```
   脚本校验 manifest 字段、关键词长度、精确版本依赖、许可证副本一致性，并对每个库 crate 执行 `cargo package --list --locked --offline --registry crates-io`，断言包含 `Cargo.toml`/`README.md`/`LICENSE-MIT`/`LICENSE-APACHE`/`NOTICE`/`src/lib.rs` 且不含 `vectors/`、`target/` 等目录。CI 已增加 "Publish metadata preflight (library crates)" 步骤（不带 `--allow-dirty`）。
-- **发布命令（2026-12-25 已执行成功）**：
+- **发布命令（2026-12-26 已执行成功）**：
   ```powershell
   $env:CARGO_REGISTRY_TOKEN = '<crates.io token>'   # 仅进程环境变量，不写入仓库或文档
   cargo publish --locked --registry crates-io -p pakt-spec
   cargo publish --locked --registry crates-io -p pakt-crypto
   cargo publish --locked --registry crates-io -p pakt-filters
+  cargo publish --locked --registry crates-io -p pakt-scheduler
   cargo publish --locked --registry crates-io -p pakt-engine
   ```
-  显式 `--registry crates-io` 用于绕过本机 `source.crates-io` 替换为 `rsproxy-sparse` 的配置；四条命令均自动下载前序已发布的内部依赖完成 verify。**发布到 crates.io 不可撤回（只能 yank）**，后续版本仍需按发布顺序、核对版本号与 crate 名占用。
-- **发布后调用方式**：Opakt 与外部调用方使用 `pakt-engine = { version = "=0.0.0-preview.2" }` 并提交 `Cargo.lock`；workspace 内联调仍可用 path（见 §2.2）。
+  显式 `--registry crates-io` 用于绕过本机 `source.crates-io` 替换为 `rsproxy-sparse` 的配置；五条命令均自动下载前序已发布的内部依赖完成 verify。**发布到 crates.io 不可撤回（只能 yank）**，后续版本仍需按发布顺序、核对版本号与 crate 名占用。
+- **发布后调用方式**：Opakt 与外部调用方使用 `pakt-engine = { version = "=0.0.0-preview.3" }` 并提交 `Cargo.lock`；workspace 内联调仍可用 path（见 §2.2）。Opakt 仍 pin `0.0.0-preview.2` 时不受影响，是否升级另行决定。
 - **为什么不选 B / C**：B（仓库公开 + git tag）会触发路线图的公开仓库门禁重评；C（path/vendored）无法让开源 Opakt 的 clean clone 自洽。方案 A 与 Pakt 仓库是否公开解耦，预览版阶段最稳妥。
 - 发布与验收记录见 [`CHANGELOG.md`](../CHANGELOG.md) 与 [`预览版功能与风险报告-v1.md`](预览版功能与风险报告-v1.md)。
 
@@ -991,3 +993,4 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 | v1.26 | 2026-12-26 | 可选执行报告与操作上下文（P5，同分支 `experiment/xz-tuning`，未推送/未发版）：新增 `report.rs`（`ExecutionRecorder`/`ExecutionReport`、`within_planned_peak()`/`budget_headroom_kib()`）、`control.rs::OperationContext`、`pack_paths_with_context`/`verify_archive_source_with_context`/`PushArchiveWriter::new_with_context`；旧入口签名不变、默认路径无记录开销；写侧帧/封砖/同步工作单元与 verify 解码砖 guard 接线；新增 `examples/pack_peak_probe.rs`、`tools/run_pack_peak_calibration.py` 与 `docs/Pack-多帧峰值校准记录-v1.md`/原始 JSON，8 组短校准 `within_planned_peak=true`，WS 峰值最高 79.9% 计划且未调整冻结预留；明确报告只记调度预留、不是 RSS/heap，heap 请求字节与 WS 口径分离；同步 §1/§6.12/§9 #27/§10.1、ADR-0001、设计草案、README、CHANGELOG。短门禁通过；未覆盖完整 P0 矩阵/WSL/fuzz/rustdoc，extract 尚未接入记录器。 |
 | v1.27 | 2026-12-26 | 可选异步接口 `async` feature（P6，同分支 `experiment/xz-tuning`，未推送/未发版）：新增默认关闭的 `async` feature 与 `future.rs`（std-only `spawn_blocking`/`BlockingTask`、`JoinError`/`AsyncError`、`OwnedSecret`、`AsyncOperationControl`、`pack_paths_async`/`verify_archive_file_async`/`extract_archive_async`）；无 tokio/async-std/全局线程池/新依赖/`unsafe`，同步入口/CLI/归档字节/向量/错误码/默认 `threads=1`/`Cargo.lock` 不变；pack/verify 转发进度取消与执行报告，extract 仅转发进度取消；明确 Future drop detach、`CancelToken` 协作取消与 panic/spawn 映射；同步 §1/§2.2/§6.13/§9 #7/#20/#28/§10.1、ADR-0001、设计草案、README、CHANGELOG；定向测试与短门禁通过（详见 §6.13 与 #28）。 |
 | v1.28 | 2026-12-26 | P5b 多帧峰值校准矩阵扩展与 PaktLZ/PaktLZ-HC 预留重校准（同分支 `experiment/xz-tuning`，未推送/未发版）：探针/脚本扩展为 19 用例 full 矩阵，Windows 暖、WSL2 暖、WSL 页缓存冷各 3 轮（171 次）全部 `within_planned_peak=true`/`verified=true`；PaktLZ 工作集 `3×raw+1024`→`4×raw+4096`（单任务 22,228→29,396 KiB），新增 PaktLZ-HC 哈希链索引工作集（单任务 107,220 KiB、过滤 111,317 KiB，256 MiB 下 2 槽）；同步 `codec.rs`/`paktlz.rs`/`resources.rs` 与调度/调优测试断言，50 MiB 预算对 PaktLZ 变为 `DisabledByMemory`/`Sequential`；其余预留/归档字节/API/CLI 不变；新增 v2 记录与三份矩阵 JSON，v1 标为历史，同步 §6.4/§6.12/§9 #29/§10.1、设计草案、ADR-0001、README、CHANGELOG。真实 HDD/网络盘/移动盘、字典/加密/FEC、mixed 上的 XZ Max/compete、Windows 冷缓存、extract 聚合、正式 5 轮基线仍未覆盖；短门禁通过，未跑 workspace 全量/WSL 全量/fuzz/rustdoc。 |
+| v1.29 | 2026-12-26 | 发布 `v0.0.0-preview.3`：`experiment/xz-tuning` 已合入 `main`，workspace 与五个库 crate 版本升至 `0.0.0-preview.3`（内部依赖精确 pin 同步），`pakt-scheduler` 首次发布；README/SECURITY/§2.2/§8 与预览文档同步为 `0.0.0-preview.3`，移除当前状态中的“本地实验分支/尚未发布”表述；`tools/check_architecture_guards.py` 的 `pakt-scheduler` pin 检查改为跟随 workspace 版本；历史修订记录保持原貌。 |
