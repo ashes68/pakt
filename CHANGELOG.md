@@ -8,7 +8,7 @@
 - **合入内容**：原 `experiment/xz-tuning` 的 18 个提交已合入 `main`（`744a48f`），本预览版主要包含 XZ 档位/预检回退、写侧并发 P1、P0 预留冻结、P2 `tuning` 规划 API、P3 纯 STORE 封砖流水线、P4 单砖多帧并行解码与慢存储读并发上限、调度内核抽离为 `pakt-scheduler`、资源/编码策略收口与 `stream` 子模块拆分、P5 可选 `ExecutionReport`/`OperationContext`、P5b 多帧峰值校准矩阵与 PaktLZ/PaktLZ-HC 预留重校准、P6 默认关闭的 std-only `async` feature、CLI 进度速率/耗时/ETA；逐项细节见下方对应条目。
 - **文档同步**：README、SECURITY、`docs/pakt-engine-开发指南-v1.md`（v1.29，含 §2.2/§8 五库发布表与命令）、`docs/三编码器统一多线程设计草案-v1.md`、`docs/路线图与预览版退出条件-v1.md` 与 `docs/预览版功能与风险报告-v1.md` 同步至 `v0.0.0-preview.3`，移除当前状态中的“本地实验分支/尚未发布”表述；历史条目保留当时记录。
 - **发布预检与验证**：`tools/check_publish_metadata.py`、`tools/check_architecture_guards.py`（`pakt-scheduler` pin 检查改为跟随 workspace 版本）、`cargo fmt --all -- --check`、`cargo check --workspace --all-targets --locked --offline` 与五 crate `cargo publish --dry-run --locked --registry crates-io` 按序执行；合入前 `main@744a48f` 的 GitHub CI（run 51951013585）6 项全部成功。
-- **发布后状态**：发布结果、crates.io 五库版本回读与独立消费者验证记录将在此条目补充；Opakt 继续 pin `0.0.0-preview.2` 不受影响，是否升级另行确认。
+- **发布后状态（2026-12-26 已回读）**：五个 crate 已按序发布并回读 `crates.io` API，`0.0.0-preview.3` 均为最新且未 yank：`pakt-spec`（13:11:03）→ `pakt-crypto`（13:11:29）→ `pakt-filters`（13:11:44）→ `pakt-scheduler`（13:12:31，首次发布）→ `pakt-engine`（13:13:25，UTC+8 记录）；独立临时消费者项目仅依赖 `pakt-engine = "=0.0.0-preview.3"` + `features = ["async"]` 构建并运行输出 `consumer-ok`（覆盖 `pakt-scheduler` 传递依赖、`tuning::plan_execution` 与 `future::spawn_blocking`）；Opakt 继续 pin `0.0.0-preview.2` 不受影响，是否升级另行确认。
 - **边界**：仍为 preview 阶段，不新增稳定版承诺；多帧 3 轮中位是校准而非正式 5 轮基线，真实 HDD/网络盘硬件、fuzz/10 GiB/24h 等长期门禁与完整性能复测未随本预览重跑，既有风险边界见 `docs/预览版功能与风险报告-v1.md`。
 
 ## 多帧峰值校准矩阵扩展与 PaktLZ/PaktLZ-HC 预留重校准（P5b，2026-12-26，本地实验分支 `experiment/xz-tuning`）
