@@ -1,0 +1,165 @@
+{
+  "name": "Pakt",
+  "version": "3.0",
+  "concept": {
+    "name": "验印 / VERIFIED SEAL",
+    "zh": "打包 / 压",
+    "en": "PACKED — ZIPPED FOLDER, VERIFIED BY TWO QUIET MARKS",
+    "type": "upstream archive format + engine",
+    "note": "第一眼：拉链拉头是钥匙孔（开合机关）；近看：左下纸面一枚盲压印双圈盾牌对勾封签（完封证明）。不新增物件、不放大主形、不用暖红。"
+  },
+  "geometry": {
+    "viewBox": [
+      0,
+      0,
+      256,
+      256
+    ],
+    "nudgeY": -2,
+    "folder": {
+      "path": "M 40 192 L 40 68 Q 40 48 60 48 L 100 48 Q 114 48 122 60 L 127.2 67.8 Q 130 72 135 72 L 196 72 Q 216 72 216 92 L 216 192 Q 216 212 196 212 L 60 212 Q 40 212 40 192 Z",
+      "bounds": {
+        "x": 40,
+        "y": 46,
+        "width": 176,
+        "height": 164
+      },
+      "cornerRadius": 20,
+      "tab": "90 × 24"
+    },
+    "band": {
+      "x": 40,
+      "y": 116,
+      "width": 176,
+      "height": 52
+    },
+    "zipper": {
+      "teeth": 6,
+      "toothWidth": 11.0,
+      "toothHeight": 24.0,
+      "step": 17.0,
+      "x0": 55,
+      "centerY": 142,
+      "alternateOffset": 5.0
+    },
+    "pull": {
+      "center": [
+        182,
+        142
+      ],
+      "slider": [
+        50,
+        32
+      ],
+      "sliderRadius": 13,
+      "tab": [
+        26,
+        45
+      ],
+      "tabRadius": 13,
+      "tabOffsetY": 8,
+      "keyhole": {
+        "radius": 5.8,
+        "centerYOffset": 30.8,
+        "slotTop": 1.6,
+        "slotBottom": 13.6,
+        "halfTop": 2.35,
+        "halfBottom": 3.45
+      }
+    },
+    "seal": {
+      "center": [
+        73,
+        188
+      ],
+      "localY": 190,
+      "radius": 12.4,
+      "innerRadius": 9.25,
+      "motif": "shield + check",
+      "shield": [
+        9.0,
+        11.1
+      ],
+      "style": "blind emboss (paper light only)",
+      "opacityNote": "低对比；不描边、不上色"
+    },
+    "labels": [
+      [
+        58,
+        82,
+        54,
+        6,
+        0.62
+      ],
+      [
+        58,
+        93,
+        34,
+        6,
+        0.18
+      ]
+    ]
+  },
+  "compactMark": {
+    "viewBox": [
+      0,
+      0,
+      32,
+      32
+    ],
+    "teeth": 5,
+    "note": "32 网格手调：5 齿、加粗拉头；保留钥匙孔，省略盲压印封签。"
+  },
+  "sealStamps": {
+    "pakt-seal.svg": "ink monochrome seal (standalone stamp on paper)",
+    "pakt-seal-dark.svg": "paper-line seal (standalone stamp on dark)",
+    "pakt-seal-emboss.svg": "blind emboss (for use on paper / #ebe8e1 / #f8f6f1)"
+  },
+  "colors": {
+    "light": {
+      "surface": "#ebe8e1",
+      "paper": "#f8f6f1",
+      "ink": "#24221e",
+      "inkSoft": "#46423a",
+      "muted": "#7a7468",
+      "faint": "#a49d90",
+      "accent": "#2c5e50",
+      "accentStrong": "#20483d",
+      "accentBright": "#4f8d78",
+      "accentHigh": "#7eb8a3"
+    },
+    "dark": {
+      "surface": "#131514",
+      "panel": "#1c1f1d",
+      "panel2": "#171918",
+      "ink": "#ece8de",
+      "inkSoft": "#c8c3b7",
+      "muted": "#948e82",
+      "accent": "#7eb8a3",
+      "accentStrong": "#6aa892",
+      "accentBright": "#a5d8c4",
+      "onDarkEdge": "#4a463d"
+    }
+  },
+  "rules": {
+    "minMarkPx": 16,
+    "compactMarkPx": "<= 32 (favicon / topbar)",
+    "sealVisiblePx": ">=128 clear; fades out below 64; omitted in compact",
+    "clearSpace": "至少 12.5% 画布（256 网格下 32）",
+    "finish": "Pakt flat mark：无容器、无渐变、无发光；拉片含自然浅投影；盲压印只用纸面深浅。",
+    "forbidden": [
+      "red seal / 暖红封签",
+      "gold / 烫金",
+      "neon glow",
+      "loud gradient",
+      "detached zipper",
+      "replacing keyhole with plain round hole",
+      "custom v8/v9 wordmark"
+    ]
+  },
+  "typography": {
+    "wordmark": "Noto Sans SC SemiBold 600 (outlined)",
+    "annotation": "Consolas",
+    "artGlyph": "FangSong"
+  }
+}
