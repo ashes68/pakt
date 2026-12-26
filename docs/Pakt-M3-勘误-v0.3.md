@@ -23,6 +23,7 @@
 - 2026-12-26：在 E-M3-01.2 下补登 **E-M3-01.2.1**：非竞争 PaktLZ 下大于 64 KiB 的数据帧增加 64 KiB 预检与整帧 STORE 回退（平局归 STORE）；≤64 KiB 数据帧、`--compete`、纯 codec 编码器、PZL1 位流、格式字节、冻结向量、公开选项结构体字段与依赖均不变。
 - 2026-12-26：在 E-M3-01.2 下补登 **E-M3-01.2.2**：`--compete` 竞争归档统一 4 MiB 帧（使 PaktLZ FAST 在每帧都参与竞争），并对大于 64 KiB 的帧增加 64 KiB 样本 STORE 快速退出——所有非 STORE 候选样本都不严格优于 STORE 样帧时直接写 STORE，不再整帧编码 Zstd/XZ/PaktLZ；平局归 STORE。非竞争行为、纯 codec 编码器、PZL1 位流、格式字节、冻结向量、公开选项结构体字段与依赖均不变。
 - 2026-12-26：在 E-M3-01.2 下补登 **E-M3-01.2.3**：非竞争显式 `Codec::Xz` 对大于 64 KiB 的帧应用与 PaktLZ 相同的 64 KiB 前缀预检与整帧 STORE 回退（预检用 64 KiB 字典与当前 `xz_profile`；完整 XZ 帧严格小于无过滤 STORE 帧才保留，平局归 STORE）；≤64 KiB 小帧与 `--compete` 不变，读取端/格式/向量不变。
+- 2026-12-26：在 E-M3-01.2 下补登 **E-M3-01.2.4**：实验性 `XzProfile::Balanced` 从初版 preset 3（Fast+HC4）重定义为 Normal 模式 + HC4 匹配器 + `nice_len=32` + 自动深度（以 preset 5 为种子，字典仍按帧/样本大小覆盖）；`Max`/`Fast`/默认档与 `--compete` 默认策略不变，仍为标准单 Block CRC64 `.xz`，读取端/格式/向量不变。
 
 ## 1. 基线与适用范围
 
@@ -94,6 +95,21 @@
   2. **整帧比较**：预检通过后编码完整 XZ 帧（应用 `options.filters`、`options.xz_profile` 与按 `max_frame_raw` 计算的字典），与无过滤 STORE 帧的精确字节长度比较；**仅当 `xz_frame.len() < store_frame.len()` 才保留 XZ，平局或更大一律写标准 STORE 帧**（`codec_id=0x00`、`filter_count=0`、`dict_ref=0`、`body_len == raw_len`，与直接 STORE 编码逐字节一致）。
 - **不变承诺**：`--compete` 候选/样本/预算逻辑、`--codec store/zstd`、非竞争 PaktLZ 预检、`PaktLzHc`、纯编码器函数（`encode_frame_body*`、`encode_m1_frame*`、`paktlz::encode_fast*`）、PZL1 位流、`META.tier_id` 规则、`vectors/v0..v9`、22 个冻结错误码、格式字节、加密/FEC/签名/字典/固实组布局全部不变；`PackOptions.xz_profile` 是上一小步已公开的字段，本步不再新增字段/CLI 参数/依赖。所有档位输出仍是标准单 Block、LZMA2、CRC64 `.xz` 流，读取端零改动；旧版读取端也能读取包含 `STORE`/`0x11` 混合帧的归档。
 - **测试与验证（精简）**：新增 `archive::tests::xz_noncompete_store_probe_and_fallback_rules`（大随机帧直接 STORE、随机帧配 delta 过滤仍回退无过滤 STORE、可压文本与直接 XZ 编码逐字节一致并可往返、`XzProfile::Fast` 同时作用于预检与整帧、精确 64 KiB 不进策略而 64 KiB+1 进入、前缀可压/尾部随机可往返、≤64 KiB 小帧保持直接 XZ）与 `s2_public_api::xz_incompressible_frames_fall_back_to_store_through_public_options`（公开 `pack_paths` 下 256 KiB 随机 XZ 归档与 STORE 归档等长、可压文本 XZ 严格更小、verify/提取通过）。短基准（Windows i5-10400、release、`--plaintext --no-progress`、热缓存、新进程墙钟）：8 MiB 随机数据 `--codec xz --xz-profile max` 改造前单次 3.391 s，新逻辑 `max`（n=3 中位 0.095 s）/`balanced`（n=2 中位 0.091 s）/`fast`（n=2 中位 0.104 s）均直接落 STORE，归档 8,397,983 B 与直接 `--codec store`（n=3 中位 0.090 s、8,397,983 B）等长；8 MiB Rust 源码 `--codec xz max` 新逻辑 2.466 s / 308,431 B 对比改造前 2.441 s / 308,431 B（各 n=3），保持完整 XZ 且长度一致。Windows 上通过 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、上述定向测试与既有 PaktLZ/竞争/CLI 定向回归、release 重新构建与 `pakt-vectors check vectors/v0`–`v9`；未重跑 workspace 全量、WSL、rustdoc、MSRV、独立 Python 与 fuzz。
+
+##### E-M3-01.2.4 `XzProfile::Balanced` 重定义为 Normal+HC4 中间档（2026-12-26）
+
+- **动机**：初版 `Balanced`=preset 3 实际使用 Fast 模式 + HC4，与 `Max`（Normal BT4 nice64）之间速度/压缩率跨度大；旧重复日志语料出现 +78% 体积代价。需要补一个仍保持 Normal 最优解析、但用更便宜匹配器的中间档，使三档形成 `Max`（最慢最小）→`Balanced`（约 1.6–5× 提速、体积 +3.8%–9.3%）→`Fast`（最快）的梯度。
+- **参数调整**：`XzProfile::Balanced` 的种子预设由 3 改为 5，并显式覆盖 `mode = EncodeMode::Normal`、`mf = MfType::Hc4`、`nice_len = 32`、`depth_limit = 0`（`lzma-rust2` 在 0 时按 `4 + nice_len/4 = 12` 计算自动深度）；字典仍由帧/样本 `max_frame_raw` 计算并在构造选项时覆盖（`xz_encoder_options`）。`Max` 仍为 preset 6（Normal BT4 nice64，默认，历史字节不变）；`Fast` 仍为 preset 1（Fast HC4 nice128）；`XzProfile::preset()` 返回种子预设 6/5/1。`--compete` 默认仍 `Max`，仅显式 `--xz-profile balanced` 才改变 XZ 候选样本/整帧编码。
+- **不变承诺**：只改变显式 `--xz-profile balanced` / `PackOptions.xz_profile = XzProfile::Balanced` 的 XZ 编码字节；所有档位仍输出标准单 Block、单 LZMA2、CRC64、无尾部填充 `.xz`，帧头/读取端/格式/`vectors/v0..v9`/22 错误码/依赖/CLI 参数/公开字段均不变；`Max` 与 `Fast` 输出逐字节不变。`PackOptions.xz_profile` 为前序实验入口已有字段；Opakt 继续精确 pin crates.io `0.0.0-preview.2` 不受本地实验分支影响。
+- **测试与短基准**：更新 `codec::tests::xz_profiles_roundtrip_and_default_keeps_legacy_bytes`，断言三种档位的种子 preset（6/5/1）及 `xz_encoder_options` 对 Balanced（Normal/HC4/nice32/depth0/8 MiB）、Max（Normal/BT4/nice64）、Fast（Fast/HC4/nice128）的字段；三档往返与旧 `Balanced` 变更不影响 Max/Fast 字节。CLI 基准（Windows i5-10400、release、`--plaintext --no-progress`、热缓存、n=3 中位，8 MiB 切片）：
+
+  | 语料 | `max` | 旧 `balanced`(p3) | 新 `balanced`（Normal HC4 n32） | `fast` |
+  | --- | --- | --- | --- | --- |
+  | Rust 源码 | 2.456 s / 308,431 B | 0.330 s / 345,295 B | 0.502 s / 337,103 B | 0.247 s / 369,871 B |
+  | 文档/文本 | 2.308 s / 971,983 B | 0.683 s / 1,119,439 B | 1.131 s / 1,045,711 B | 0.425 s / 1,176,783 B |
+  | 变化日志 | 4.260 s / 1,418,399 B | 1.579 s / 1,741,983 B | 2.642 s / 1,471,647 B | 0.634 s / 1,799,327 B |
+
+  读表：新 `balanced` 相对 `max` 在源码/文档/日志上分别快 4.9×/2.0×/1.6×，归档 +9.3%/+7.6%/+3.8%；相对旧 preset3 在日志上小 15.5% 但慢约 1.67×；`fast` 保留最快档。新 `balanced` 归档 `verify` 通过。Windows 上通过 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、定向测试、release 重建与 `pakt-vectors check vectors/v0`–`v9`；未重跑 workspace 全量、WSL、rustdoc、MSRV、独立 Python 与 fuzz，真实 108 文件媒体语料未复测。
 
 ### E-M3-02 M3 子步验收与证据口径（M3-S0 冻结）
 

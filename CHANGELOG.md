@@ -2,6 +2,24 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## XZ `Balanced` 档重定义为 Normal+HC4 中间档（2026-12-26，本地实验分支）
+
+- **背景**：前两步已抽离 `XzProfile`/`--xz-profile` 并为显式 XZ 加上不可压帧 STORE 回退；但初版 `Balanced`=preset 3 实际走 Fast 模式 + HC4，与 `Max`（Normal BT4 nice_len 64）之间速度/压缩率跨度过大，且旧重复日志语料体积代价曾到 +78%，而 `Fast` 与旧 `Balanced` 又相距较近。需要补一个保持 Normal 最优解析、用更便宜匹配器的真正中间档。
+- **实现改动（`crates/pakt-engine/src/codec.rs`）**：
+  - `XzProfile::Balanced` 种子预设由 3 改为 5，并显式设置 `mode = EncodeMode::Normal`、`mf = MfType::Hc4`、`nice_len = 32`、`depth_limit = 0`（`lzma-rust2` 在 0 时按 `4 + nice_len/4 = 12` 计算自动深度）；字典仍由帧/样本 `max_frame_raw` 计算并覆盖。新增内部 `xz_encoder_options(profile, dict_size)` 统一构造 `XzOptions`（单 Block、CRC64、清空 filters、按帧/样本字典）并供单测断言字段。
+  - `Max` 仍为 preset 6（Normal BT4 nice64，默认，历史字节不变）；`Fast` 仍为 preset 1（Fast HC4 nice128）；`XzProfile::preset()` 返回种子预设 6/5/1，文档明确 Balanced 会覆盖匹配器。`M1Codec::Xz`/`XzProfile` rustdoc、CLI `pakt pack` USAGE 同步；不新增公开字段、CLI 参数、依赖或错误码。
+- **不变与兼容边界**：只改变显式 `--xz-profile balanced` 或 `PackOptions.xz_profile = XzProfile::Balanced` 的编码字节；所有档位仍输出标准单 Block、单 LZMA2、CRC64、无尾部填充 `.xz`，帧头/读取端/格式/`vectors/v0..v9`/22 个错误码均不变，`Max` 与 `Fast` 输出逐字节不变，`--compete` 默认仍 `Max`（仅显式 `--xz-profile balanced` 才改变其 XZ 候选）。Opakt 继续精确 pin crates.io `0.0.0-preview.2` 不受本地实验分支影响；未推送/未发版。
+- **短基准**（本机 Windows i5-10400、release、`--plaintext --no-progress`、热缓存、新进程墙钟；每档 n=3 中位；8 MiB 切片，合成/仓库内语料，真实 108 文件媒体语料未复测）：
+
+  | 语料 | `max`（preset 6） | 旧 `balanced`（preset 3） | 新 `balanced`（Normal HC4 nice32） | `fast`（preset 1） |
+  | --- | --- | --- | --- | --- |
+  | Rust 源码 | 2.456 s / 308,431 B | 0.330 s / 345,295 B | **0.502 s / 337,103 B** | 0.247 s / 369,871 B |
+  | 文档/文本 | 2.308 s / 971,983 B | 0.683 s / 1,119,439 B | **1.131 s / 1,045,711 B** | 0.425 s / 1,176,783 B |
+  | 变化日志 | 4.260 s / 1,418,399 B | 1.579 s / 1,741,983 B | **2.642 s / 1,471,647 B** | 0.634 s / 1,799,327 B |
+
+  读表要点：新 `balanced` 相对 `max` 在源码/文档/日志上分别快 4.9×/2.0×/1.6×，归档仅 +9.3%/+7.6%/+3.8%；相对旧 preset3 在日志上小 15.5% 但慢约 1.67×；`fast` 保留最快档。三档形成有意义的梯度（`max` 最慢最小 → `balanced` 中档 → `fast` 最快最大）。新 `balanced` 归档 `pakt verify` 通过。此前探针还比较了 Normal+BT4 preset 5/4 与 Normal+HC4 nice64：preset 5 只比 max 快约 20% 且 M1 定位更接近 Max，nice64 在日志/PE 上仅快约 1.1×，最终选择 Normal+HC4 nice32。
+- **验证（精简）**：更新 `codec::tests::xz_profiles_roundtrip_and_default_keeps_legacy_bytes` 覆盖三种档位种子 preset 与 `xz_encoder_options` 字段（Max Normal/BT4/nice64、Balanced Normal/HC4/nice32/depth0/8 MiB、Fast Fast/HC4/nice128），三档编码/解码往返通过；复跑 `archive::tests::xz_noncompete_store_probe_and_fallback_rules` 与 `s2_public_api::xz_profiles_pack_roundtrip_through_public_options`、`cli::cli_codec_store_zstd_xz_roundtrip_and_argument_errors`；Windows 上通过 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、release `pakt-cli`/`pakt-conformance` 重新构建、`pakt-vectors check vectors/v0`–`v9` 全过；`vectors/` 与 `Cargo.lock` 零改动。按控制测试时长要求，未重跑 workspace 全量测试、WSL、rustdoc、MSRV、独立 Python 与 fuzz；已同步 M1 勘误、M3 勘误 E-M3-01.2.4、开发指南 v1.17、README、预览报告与 CLI 帮助，并本地提交到 `experiment/xz-tuning`，未推送/未发版。
+
 ## 显式 `--codec xz` 的 64 KiB 预检与整帧 STORE 回退（2026-12-26，本地实验分支）
 
 - **背景与范围**：上一小步抽出 `XzProfile`/`--xz-profile` 后确认，降低 preset 对视频/图片/随机等不可压数据几乎不提速也不减小体积；显式 `--codec xz` 仍对每帧整帧跑 XZ。本轮在分支 `experiment/xz-tuning` 落第二步：让非竞争显式 XZ 对 `>64 KiB` 数据帧先做 64 KiB 前缀预检，压不动就直接写标准 STORE 帧；不改变默认档位（`Max`）、不改变 `--compete`、不改格式/读取端/向量。
@@ -41,7 +59,7 @@
   | 8 MiB 日志语料，显式 `--codec xz` | 5.429 s / 345,295 B | 0.671 s / 615,631 B（+78.3%） | 0.317 s / 623,823 B（+80.7%） |
   | 8 MiB 随机数据，显式 `--codec xz` | 3.382 s / 8,397,983 B | 3.400 s / 8,397,983 B | 3.369 s / 8,397,983 B |
 
-  读表要点：可压文本上 preset 3 约 5–9 倍加速，但日志这类高重复语料体积代价可到 +78%，因此不把竞争默认切到快档；随机数据三档耗时与体积几乎相同且相对原始 8,388,608 B 有容器/流开销，再次证明调参不能解决视频/图片/随机等不可压输入，后续仍需靠样本 STORE 快速退出。`--compete` 源码组归档体积包含 4 MiB 帧与竞争帧头开销，均高于显式 XZ 的对应档位但差异比例一致。
+  读表要点：可压文本上 preset 3 约 5–9 倍加速，但日志这类高重复语料体积代价可到 +78%，因此不把竞争默认切到快档；随机数据三档耗时与体积几乎相同且相对原始 8,388,608 B 有容器/流开销，再次证明调参不能解决视频/图片/随机等不可压输入，后续仍需靠样本 STORE 快速退出。`--compete` 源码组归档体积包含 4 MiB 帧与竞争帧头开销，均高于显式 XZ 的对应档位但差异比例一致。**注：本小节是第一步当时口径（`Balanced=preset 3`）；同日第三步已将 `Balanced` 重定义为 Normal+HC4 `nice_len=32` 中间档，当前档位语义以顶部小节与开发指南 #19 为准。**
 - **验证（精简）**：Windows 上 `cargo fmt --all -- --check`、`cargo check --workspace --all-targets --locked --offline`、定向测试（`codec::tests::xz_profiles_roundtrip_and_default_keeps_legacy_bytes`、`s2_public_api::xz_profiles_pack_roundtrip_through_public_options`、`cli::cli_codec_store_zstd_xz_roundtrip_and_argument_errors`）、release `pakt-cli`/`pakt-conformance` 构建、`pakt-vectors check vectors/v0`–`v9` 全过；两个 fast 归档 `pakt verify` 通过。按控制测试时长要求，本轮**未重跑** workspace 全量测试、`clippy -D warnings`、WSL、rustdoc、MSRV、独立 Python 向量脚本与 fuzz；已本地提交到 `experiment/xz-tuning`，未推送/未发版。
 
 ## `--compete` 竞争编码统一 4 MiB 帧与 64 KiB 样本 STORE 快速退出（2026-12-26，本地开发）

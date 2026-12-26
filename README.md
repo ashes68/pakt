@@ -11,7 +11,7 @@ Pakt 是一个离线归档格式与命令行工具：把文件和目录打成单
 ## 能力概览
 
 - **单文件离线归档**：64 B 文件头、自包含清单、按砖（brick）校验与可校验跳读。
-- **压缩与过滤器**：默认 PaktLZ FAST（非竞争下大于 64 KiB 的数据帧会自动做 64 KiB STORE 预检与回退，压不动的帧直接按 STORE 存储）；另支持 STORE、Zstd、XZ（显式 `--codec xz` 对大于 64 KiB 的帧同样先做 64 KiB 预检与整帧 STORE 回退；默认 preset 6，`--codec xz` 或 `--compete` 下可用 `--xz-profile max|balanced|fast` 选择编码搜索强度，码流与读取端不变）与逐帧竞争选择（竞争统一 4 MiB 帧，大于 64 KiB 的帧先做 64 KiB 样本探测，所有候选样本都压不过 STORE 时直接写 STORE、不再整帧编码）；支持强制预压缩过滤器、字典与固实组。
+- **压缩与过滤器**：默认 PaktLZ FAST（非竞争下大于 64 KiB 的数据帧会自动做 64 KiB STORE 预检与回退，压不动的帧直接按 STORE 存储）；另支持 STORE、Zstd、XZ（显式 `--codec xz` 对大于 64 KiB 的帧同样先做 64 KiB 预检与整帧 STORE 回退；默认 preset 6（Normal BT4），`--codec xz` 或 `--compete` 下可用 `--xz-profile max|balanced|fast` 选择编码策略（`balanced`=Normal HC4 `nice_len=32` 中间档，`fast`=preset 1 Fast HC4），码流与读取端不变）与逐帧竞争选择（竞争统一 4 MiB 帧，大于 64 KiB 的帧先做 64 KiB 样本探测，所有候选样本都压不过 STORE 时直接写 STORE、不再整帧编码）；支持强制预压缩过滤器、字典与固实组。
 - **加密与签名**：口令或收件人公钥加密；可选 Ed25519 + ML-DSA-65 双算法归档签名。
 - **完整性与修复**：BLAKE3 链与逐砖 AEAD；可选 FEC 冗余与 `pakt repair` 原地修复；`pakt rekey` 支持换密换钥。
 - **CLI 体验**：7 个长耗时命令支持进度条与 Ctrl+C / Ctrl+Break 协作式取消（退出码 130），进度只写 stderr，不污染 stdout。

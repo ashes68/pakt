@@ -7,7 +7,9 @@
 //! LZMA2 `.xz` stream for `0x11`. All container-level validation and memory
 //! prechecks live here so archive/layout code stays codec-agnostic.
 
-use lzma_rust2::{lzma2_get_memory_usage, CheckType, XzOptions, XzReader, XzWriter};
+use lzma_rust2::{
+    lzma2_get_memory_usage, CheckType, EncodeMode, MfType, XzOptions, XzReader, XzWriter,
+};
 use pakt_spec::consts::{
     CODEC_ID_PAKTLZ, CODEC_ID_PAKTLZ_HC, CODEC_ID_STORE, CODEC_ID_XZ_PASSTHRU,
     CODEC_ID_ZSTD_PASSTHRU, MAX_FRAME_RAW,
@@ -31,9 +33,12 @@ pub const CODEC_WORKSPACE_OVERHEAD_KIB: u32 = 2_048;
 pub const XZ_DEFAULT_DICT_SIZE: u32 = 8 * 1024 * 1024;
 pub const XZ_MAX_DICT_SIZE: u32 = 32 * 1024 * 1024;
 /// Presets used for `0x11` encoding (single block, CRC64, patched dict below).
+/// `Balanced` seeds from preset 5 (Normal mode, nice length 32) and switches
+/// the match finder to HC4 while keeping the frame dictionary override.
 const XZ_ENCODER_PRESET_MAX: u32 = 6;
-const XZ_ENCODER_PRESET_BALANCED: u32 = 3;
+const XZ_ENCODER_PRESET_BALANCED: u32 = 5;
 const XZ_ENCODER_PRESET_FAST: u32 = 1;
+const XZ_BALANCED_NICE_LEN: u32 = 32;
 const XZ_FALLBACK_DICT_SIZE: u32 = 4 * 1024 * 1024;
 
 /// Encoder speed/ratio profile for `0x11 XZ-PASSTHRU` frames.
@@ -45,12 +50,15 @@ const XZ_FALLBACK_DICT_SIZE: u32 = 4 * 1024 * 1024;
 /// the historical `preset 6` byte-for-byte behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum XzProfile {
-    /// Historical default: XZ preset 6 (BT4 normal mode), smallest output.
+    /// Historical default: XZ preset 6 (Normal mode, BT4), smallest output.
     #[default]
     Max,
-    /// XZ preset 3 (HC4 fast mode), balanced speed and ratio.
+    /// Balanced: Normal mode with the HC4 hash-chain match finder and
+    /// `nice_len = 32` (automatic depth), using the same frame dictionary as
+    /// other profiles. Faster than `Max` with a smaller ratio cost than the
+    /// old preset-3 fast-mode profile; still an ordinary standard `.xz` stream.
     Balanced,
-    /// XZ preset 1 (HC4 fast mode, shorter nice length), fastest.
+    /// XZ preset 1 (Fast mode, HC4, shorter nice length), fastest.
     Fast,
 }
 
@@ -74,7 +82,11 @@ impl XzProfile {
         }
     }
 
-    /// Underlying `lzma-rust2` XZ preset number.
+    /// Base `lzma-rust2` XZ preset used to seed encoder options.
+    ///
+    /// `Balanced` starts from preset 5 and overrides the match finder to HC4
+    /// (plus explicit `nice_len = 32` and automatic depth); all profiles
+    /// override the dictionary to the frame/sample size.
     pub const fn preset(self) -> u32 {
         match self {
             Self::Max => XZ_ENCODER_PRESET_MAX,
@@ -376,17 +388,31 @@ impl Write for XzCappedOutput {
     }
 }
 
+fn xz_encoder_options(xz_profile: XzProfile, dict_size: u32) -> XzOptions {
+    let mut options = XzOptions::with_preset(xz_profile.preset());
+    options.lzma_options.dict_size = dict_size;
+    options.check_type = CheckType::Crc64;
+    options.block_size = None;
+    options.filters.clear();
+    if xz_profile == XzProfile::Balanced {
+        // Keep Normal optimal parsing but trade the BT4 tree match finder for
+        // the cheaper HC4 hash chain, with a moderate nice length and automatic
+        // depth (lzma-rust2 uses 4 + nice_len / 4 when depth_limit == 0).
+        options.lzma_options.mode = EncodeMode::Normal;
+        options.lzma_options.mf = MfType::Hc4;
+        options.lzma_options.nice_len = XZ_BALANCED_NICE_LEN;
+        options.lzma_options.depth_limit = 0;
+    }
+    options
+}
+
 fn encode_xz_with_dict_profile<W: Write>(
     raw: &[u8],
     dict_size: u32,
     xz_profile: XzProfile,
     output: W,
 ) -> Result<W, PaktError> {
-    let mut options = XzOptions::with_preset(xz_profile.preset());
-    options.lzma_options.dict_size = dict_size;
-    options.check_type = CheckType::Crc64;
-    options.block_size = None;
-    options.filters.clear();
+    let options = xz_encoder_options(xz_profile, dict_size);
     let mut writer = XzWriter::new(output, options)
         .map_err(|_| codec_err("xz encoder initialization failed"))?;
     writer
@@ -1101,8 +1127,23 @@ mod tests {
         assert_eq!(XzProfile::parse_cli("balanced"), Some(XzProfile::Balanced));
         assert_eq!(XzProfile::parse_cli("fast"), Some(XzProfile::Fast));
         assert_eq!(XzProfile::parse_cli("ultra"), None);
-        assert_eq!(XzProfile::Balanced.preset(), 3);
+        assert_eq!(XzProfile::Max.preset(), 6);
+        assert_eq!(XzProfile::Balanced.preset(), 5);
         assert_eq!(XzProfile::Fast.preset(), 1);
+        let balanced = xz_encoder_options(XzProfile::Balanced, XZ_DEFAULT_DICT_SIZE);
+        assert_eq!(balanced.lzma_options.mode, EncodeMode::Normal);
+        assert_eq!(balanced.lzma_options.mf, MfType::Hc4);
+        assert_eq!(balanced.lzma_options.nice_len, XZ_BALANCED_NICE_LEN);
+        assert_eq!(balanced.lzma_options.depth_limit, 0);
+        assert_eq!(balanced.lzma_options.dict_size, XZ_DEFAULT_DICT_SIZE);
+        let max = xz_encoder_options(XzProfile::Max, XZ_DEFAULT_DICT_SIZE);
+        assert_eq!(max.lzma_options.mode, EncodeMode::Normal);
+        assert_eq!(max.lzma_options.mf, MfType::Bt4);
+        assert_eq!(max.lzma_options.nice_len, 64);
+        let fast = xz_encoder_options(XzProfile::Fast, XZ_DEFAULT_DICT_SIZE);
+        assert_eq!(fast.lzma_options.mode, EncodeMode::Fast);
+        assert_eq!(fast.lzma_options.mf, MfType::Hc4);
+        assert_eq!(fast.lzma_options.nice_len, 128);
     }
 
     #[test]
