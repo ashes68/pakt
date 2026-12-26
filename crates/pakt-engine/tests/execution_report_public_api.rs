@@ -72,14 +72,14 @@ fn pack_report_matches_plan_and_multiframe_peak() {
     assert_eq!(report.route(), ExecutionRoute::FrameParallel { slots: 4 });
     assert_eq!(report.requested_threads(), 4);
     assert_eq!(report.planned_slots(), 4);
-    assert_eq!(report.task_reserve_kib(), 22_228);
+    assert_eq!(report.task_reserve_kib(), 29_396);
     assert_eq!(report.window_budget_kib(), 262_144);
-    assert_eq!(report.planned_peak_reserved_kib(), 4 * 22_228);
+    assert_eq!(report.planned_peak_reserved_kib(), 4 * 29_396);
     assert_eq!(report.completed_tasks(), 4);
     assert_eq!(report.peak_in_flight_slots(), 4);
-    assert_eq!(report.peak_reserved_kib(), 4 * 22_228);
+    assert_eq!(report.peak_reserved_kib(), 4 * 29_396);
     assert!(report.within_planned_peak());
-    assert_eq!(report.budget_headroom_kib(), 262_144 - 4 * 22_228);
+    assert_eq!(report.budget_headroom_kib(), 262_144 - 4 * 29_396);
 
     let plan = plan_execution(
         &DeviceProfile::new(4).with_available_memory(4 * 1024 * 1024 * 1024),

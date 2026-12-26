@@ -1,5 +1,7 @@
 # Pakt 多帧峰值短校准记录 v1（2026-12-26）
 
+> 历史记录：本 v1 仅覆盖最初 8 组单 fixture 单次短测；其列出的未覆盖维度已由 `docs/Pack-多帧峰值校准记录-v2.md` 补测，并据此把 PaktLZ 单任务预留从 22,228 KiB 重校准为 29,396 KiB、新增 PaktLZ-HC 107,220 KiB。以下保留当时口径与数据，不改写历史。
+
 - 状态：本地实验分支 `experiment/xz-tuning` 的短校准证据；未推送/未发版。
 - 目的：用真实的**多帧/多任务**打包负载核对 `ExecutionPlan`/`ExecutionReport` 的调度记账与进程工作集峰值，补足 P0 仅单帧、同质静态预留未跨多帧校准的空缺。
 - 复现工具：`crates/pakt-cli/examples/pack_peak_probe.rs` + `tools/run_pack_peak_calibration.py`；原始 JSON 见 `docs/pack-peak-calibration-2026-12-26.json`。

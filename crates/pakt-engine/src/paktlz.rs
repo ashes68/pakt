@@ -1547,8 +1547,8 @@ const PAKTLZ_FAST_INSERT_EXTRA: usize = 24;
 const PAKTLZ_FAST_REP_BIAS: usize = 1;
 const PAKTLZ_FAST_MIN_MATCH: usize = 5;
 const PAKTLZ_FAST_LAZY_GAIN: usize = 2;
-const PAKTLZ_FAST_MIN_HASH_BITS: u32 = 12;
-const PAKTLZ_FAST_MAX_HASH_BITS: u32 = 22;
+pub(crate) const PAKTLZ_FAST_MIN_HASH_BITS: u32 = 12;
+pub(crate) const PAKTLZ_FAST_MAX_HASH_BITS: u32 = 22;
 const PAKTLZ_FAST_SKIP_SHIFT: u32 = 7;
 const PAKTLZ_FAST_MAX_SKIP: usize = 256;
 

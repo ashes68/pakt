@@ -4,8 +4,9 @@
 //! (`frame_window.rs`, `archive.rs`) all derive per-frame limits and memory
 //! reservations from this module. Codec bitstream code stays in `codec.rs`;
 //! this file answers only "what resources and frame cap does this codec need
-//! for this mode". The reservation numbers are frozen P0/P1 values and must
-//! not drift when this module is refactored.
+//! for this mode". P0/P1 reservation numbers are frozen unless an explicit
+//! recalibration record updates them; the 2026-12-26 multi-frame matrix
+//! calibrated PaktLZ and PaktLZ-HC (see `docs/Pack-多帧峰值校准记录-v2.md`).
 
 use crate::archive::{M1_MAX_FRAME_RAW, M2_FAST_MAX_FRAME_RAW};
 use crate::codec::{encoder_workspace_upper_kib, M1Codec, XzProfile};
@@ -172,6 +173,25 @@ mod tests {
         assert_eq!(
             hc.pack_frame_cap(false),
             crate::paktlz::PAKTLZ_HC_MAX_FRAME_RAW as u32
+        );
+    }
+
+    #[test]
+    fn hc_reserve_accounts_hash_chain_index_workspace() {
+        let paktlz = descriptor(M1Codec::PaktLz);
+        let hc = descriptor(M1Codec::PaktLzHc);
+        let frame = crate::paktlz::PAKTLZ_HC_MAX_FRAME_RAW as u32;
+        // 4 MiB frame: head table 16 MiB + 12 MiB input links (8 MiB window +
+        // frame) + 12 MiB optional joined dictionary/frame copy, on top of the
+        // frozen PaktLZ scratch formula. Task reserve is 107,220 KiB, so the
+        // 256 MiB window admits two HC slots rather than four.
+        assert_eq!(
+            hc.write_task_reserve_kib(frame, XzProfile::Max, false, false),
+            107_220
+        );
+        assert!(
+            hc.write_task_reserve_kib(frame, XzProfile::Max, false, false)
+                > paktlz.write_task_reserve_kib(frame, XzProfile::Max, false, false)
         );
     }
 

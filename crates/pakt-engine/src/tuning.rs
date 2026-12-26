@@ -1011,7 +1011,7 @@ mod tests {
         assert_eq!(xz_max, 112_858);
         assert_eq!(xz_balanced, 80_090);
         assert_eq!(xz_balanced, xz_fast);
-        assert_eq!(paktlz, 22_228);
+        assert_eq!(paktlz, 29_396);
         assert!(paktlz < xz_balanced);
         assert_eq!(
             compete,

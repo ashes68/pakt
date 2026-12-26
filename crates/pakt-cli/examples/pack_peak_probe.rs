@@ -7,8 +7,9 @@
 
 use pakt_engine::tuning::ExecutionRoute;
 use pakt_engine::{
-    pack_paths_with_context, Codec, ExecutionRecorder, OperationContext, PackOptions, Secret,
-    WriteOptions, XzProfile,
+    pack_paths_with_context, verify_archive_source_with_options, Codec, ExecutionRecorder,
+    FileSource, FilterSpec, OperationContext, PackOptions, ReadOptions, Secret, WriteOptions,
+    XzProfile,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::PathBuf;
@@ -140,8 +141,40 @@ struct Arguments {
     codec: Codec,
     xz_profile: XzProfile,
     compete: bool,
+    filters: Vec<FilterSpec>,
     threads: usize,
     budget_kib: u64,
+}
+
+fn parse_filter(value: &str) -> Result<FilterSpec, String> {
+    match value {
+        "bcj-x86" => FilterSpec::new(0x10, 0).map_err(|error| error.to_string()),
+        "bcj-arm64" => FilterSpec::new(0x11, 0).map_err(|error| error.to_string()),
+        _ => {
+            let (name, param) = value.split_once(':').ok_or_else(|| {
+                format!("filter must be delta:N, shuffle:N, bcj-x86 or bcj-arm64: {value}")
+            })?;
+            let param: u8 = param
+                .parse()
+                .map_err(|_| format!("invalid filter parameter: {value}"))?;
+            let id = match name {
+                "delta" => 0x01,
+                "shuffle" => 0x02,
+                _ => return Err(format!("unknown filter: {value}")),
+            };
+            FilterSpec::new(id, param).map_err(|error| error.to_string())
+        }
+    }
+}
+
+fn filter_label(spec: FilterSpec) -> String {
+    match spec.id {
+        0x01 => format!("delta:{}", spec.param),
+        0x02 => format!("shuffle:{}", spec.param),
+        0x10 => "bcj-x86".to_owned(),
+        0x11 => "bcj-arm64".to_owned(),
+        other => format!("{other}:{}", spec.param),
+    }
 }
 
 fn parse_args() -> Result<Arguments, Box<dyn std::error::Error>> {
@@ -151,6 +184,7 @@ fn parse_args() -> Result<Arguments, Box<dyn std::error::Error>> {
         codec: Codec::Store,
         xz_profile: XzProfile::Max,
         compete: false,
+        filters: Vec::new(),
         threads: 1,
         budget_kib: pakt_engine::DESKTOP_WRITE_WINDOW_BUDGET_KIB,
     };
@@ -164,6 +198,7 @@ fn parse_args() -> Result<Arguments, Box<dyn std::error::Error>> {
                 parsed.codec = match value.as_str() {
                     "store" => Codec::Store,
                     "paktlz" => Codec::PaktLz,
+                    "paktlz-hc" => Codec::PaktLzHc,
                     "zstd" => Codec::Zstd,
                     "xz" => Codec::Xz,
                     other => return Err(format!("unknown codec: {other}").into()),
@@ -180,6 +215,11 @@ fn parse_args() -> Result<Arguments, Box<dyn std::error::Error>> {
                 };
             }
             "--compete" => parsed.compete = true,
+            "--filter" => {
+                index += 1;
+                let value = args.get(index).ok_or("--filter requires a value")?;
+                parsed.filters.push(parse_filter(value)?);
+            }
             "--threads" => {
                 index += 1;
                 let value = args.get(index).ok_or("--threads requires a value")?;
@@ -201,7 +241,10 @@ fn parse_args() -> Result<Arguments, Box<dyn std::error::Error>> {
         index += 1;
     }
     if parsed.inputs.is_empty() {
-        return Err("usage: pack_peak_probe [--codec store|paktlz|zstd|xz] [--xz-profile max|balanced|fast] [--compete] [--threads N] [--budget-kib N] INPUT...".into());
+        return Err("usage: pack_peak_probe [--codec store|paktlz|paktlz-hc|zstd|xz] [--xz-profile max|balanced|fast] [--compete] [--filter delta:N|shuffle:N|bcj-x86|bcj-arm64]... [--threads N] [--budget-kib N] INPUT...".into());
+    }
+    if parsed.compete && parsed.codec == Codec::PaktLzHc {
+        return Err("paktlz-hc cannot be combined with --compete".into());
     }
     Ok(parsed)
 }
@@ -228,6 +271,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         codec: args.codec,
         xz_profile: args.xz_profile,
         compete: args.compete,
+        filters: args.filters.clone(),
         ..PackOptions::default()
     };
     let write_options = WriteOptions::new(args.threads, args.budget_kib);
@@ -250,12 +294,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let elapsed_nanos = started.elapsed().as_nanos();
     let heap_peak = PEAK.load(Relaxed);
     let (post_rss, peak_rss) = process_memory()?;
+    // Verify after peak capture so validation cannot inflate pack peak metrics.
+    let verified_entries = verify_archive_source_with_options(
+        &FileSource::open(&output).map_err(|error| error.to_string())?,
+        std::fs::metadata(&output)
+            .map_err(|error| error.to_string())?
+            .len(),
+        Secret::Plaintext,
+        None,
+        ReadOptions::default(),
+    )
+    .map_err(|error| error.to_string())?
+    .entries
+    .len();
     let _ = std::fs::remove_file(&output);
 
     let report = recorder
         .report()
         .ok_or("execution recorder produced no report")?;
     let (route, route_slots) = route_name(report.route());
+    let filters = args
+        .filters
+        .iter()
+        .copied()
+        .map(filter_label)
+        .collect::<Vec<_>>()
+        .join("+");
     // Custom allocator accounting counts requested allocation bytes, including
     // worst-case capacities whose pages may never be touched. Keep it distinct
     // from working-set RSS and from scheduler reservation accounting.
@@ -263,13 +327,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let working_set_delta_peak_kib = peak_rss.saturating_sub(baseline_rss) / 1024;
     println!(
         concat!(
-            "{{\"codec\":\"{}\",\"xz_profile\":\"{}\",\"compete\":{},",
+            "{{\"codec\":\"{}\",\"xz_profile\":\"{}\",\"compete\":{},\"filters\":\"{}\",",
             "\"threads_requested\":{},\"budget_kib\":{},",
             "\"route\":\"{}\",\"route_slots\":{},\"planned_slots\":{},",
             "\"task_reserve_kib\":{},\"planned_peak_reserved_kib\":{},",
             "\"completed_tasks\":{},\"peak_in_flight_slots\":{},",
             "\"peak_reserved_kib\":{},\"within_planned_peak\":{},",
             "\"archive_len\":{},\"total_bricks\":{},\"data_bricks\":{},",
+            "\"verified\":true,\"verified_entries\":{},",
             "\"elapsed_nanos\":{},",
             "\"baseline_rss_bytes\":{},\"post_rss_bytes\":{},\"peak_rss_bytes\":{},",
             "\"working_set_delta_peak_kib\":{},",
@@ -279,9 +344,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match args.codec {
             Codec::Store => "store",
             Codec::PaktLz => "paktlz",
+            Codec::PaktLzHc => "paktlz-hc",
             Codec::Zstd => "zstd",
             Codec::Xz => "xz",
-            _ => "other",
         },
         match args.xz_profile {
             XzProfile::Max => "max",
@@ -289,6 +354,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             XzProfile::Fast => "fast",
         },
         args.compete,
+        filters,
         report.requested_threads(),
         report.window_budget_kib(),
         route,
@@ -303,6 +369,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         summary.archive_len,
         summary.total_bricks,
         summary.data_bricks,
+        verified_entries,
         elapsed_nanos,
         baseline_rss,
         post_rss,

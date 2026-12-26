@@ -151,7 +151,7 @@ fn auto_reason_priority_and_disable_branches() {
     assert!(!off.multithreading());
     assert_eq!(off.write(), WriteOptions::sequential());
     assert_eq!(off.route(), ExecutionRoute::Sequential);
-    assert_eq!(off.task_reserve_kib(), 22_228);
+    assert_eq!(off.task_reserve_kib(), 29_396);
     assert_eq!(off.window_budget_kib(), 262_144);
 
     // Policy hard cap 1 is reported before power/thermal/CPU branches.
@@ -401,7 +401,7 @@ fn auto_reason_priority_and_disable_branches() {
     assert_eq!(enabled.read(), ReadOptions::sequential());
     assert_eq!(enabled.route(), ExecutionRoute::FrameParallel { slots: 8 });
     assert_eq!(enabled.planned_slots(), 8);
-    assert_eq!(enabled.task_reserve_kib(), 22_228);
+    assert_eq!(enabled.task_reserve_kib(), 29_396);
     assert_eq!(enabled.window_budget_kib(), 262_144);
     assert!(enabled.explain().contains("enabled: 8 thread(s)"));
     assert_eq!(
@@ -486,8 +486,12 @@ fn auto_plans_all_codecs_and_caps() {
         &ExecutionPolicy::auto().with_max_memory_bytes(50 * 1024 * 1024),
     )
     .unwrap();
-    assert_eq!(capped_memory.reason(), PlanReason::Enabled { threads: 2 });
-    assert_eq!(capped_memory.write().max_inflight_mem_kib(), 50 * 1024);
+    // PaktLZ's recalibrated 4 MiB reserve is 29,396 KiB; 50 MiB fits only
+    // one slot (2 * 29,396 > 51,200), so the route degrades to Sequential
+    // and the planner reports DisabledByMemory while keeping the budget.
+    assert_eq!(capped_memory.reason(), PlanReason::DisabledByMemory);
+    assert_eq!(capped_memory.route(), ExecutionRoute::Sequential);
+    assert_eq!(capped_memory.write(), WriteOptions::sequential());
 
     // Unknown hint fields still plan conservatively (worst-case XZ workspace).
     let unknown = plan_execution(

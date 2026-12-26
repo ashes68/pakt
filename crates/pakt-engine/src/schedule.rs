@@ -229,11 +229,11 @@ mod tests {
             ..M1PackOptions::default()
         };
         let schedule = plan_write(&paktlz, WriteOptions::new(4, 262_144), max_brick_plain());
-        assert_eq!(schedule.reserve_kib, 22_228);
+        assert_eq!(schedule.reserve_kib, 29_396);
         assert_eq!(schedule.budget_kib, 262_144);
         assert_eq!(schedule.slots(), 4);
         assert_eq!(
-            write_schedule_from_parts(false, WriteOptions::new(4, 262_144), 22_228),
+            write_schedule_from_parts(false, WriteOptions::new(4, 262_144), 29_396),
             schedule
         );
     }

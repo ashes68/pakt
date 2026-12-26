@@ -371,8 +371,39 @@ pub(crate) fn encoder_workspace_upper_kib(
     xz_profile: XzProfile,
 ) -> u64 {
     let raw_kib = u64::from(max_frame_raw.min(MAX_FRAME_RAW)).div_ceil(1024);
-    // P1 formula preserved: 2 * raw + fixed overhead + raw task copy margin.
-    let paktlz = raw_kib.saturating_mul(3).saturating_add(1024);
+    // P1 formula recalibrated by the 2026-12-26 mixed-workload matrix: PaktLZ
+    // needs one more raw-sized scratch band plus 4 MiB fixed margin. The old
+    // `3 * raw + 1024` (22,228 KiB at 4 MiB) was slightly below observed mixed
+    // working-set peaks (up to ~110 MiB for four slots on WSL warm runs vs
+    // 88.9 MiB planned; 4 MiB reserve = 29,396 KiB gives measurable headroom).
+    let paktlz = raw_kib.saturating_mul(4).saturating_add(4096);
+    let paktlz_hc = {
+        // PaktLZ-HC (experimental 0x02) owns a hash-chain index sized from the
+        // frame plus an optional dictionary up to the 8 MiB window: a head
+        // table of up to 2^22 u32 entries, one u32 link per input byte, and a
+        // joined dictionary+frame copy when a dictionary is present. P1's
+        // PaktLZ formula does not include those tables; the multi-frame
+        // calibration measured HC heap peaks roughly 2x its old reserve, so
+        // reserve them explicitly here without touching frozen PaktLZ values.
+        let hc_raw_bytes =
+            u64::from(max_frame_raw.min(crate::paktlz::PAKTLZ_HC_MAX_FRAME_RAW as u32));
+        let hc_raw_kib = hc_raw_bytes.div_ceil(1024);
+        let hc_window_kib = (1u64 << crate::paktlz::PAKTLZ_HC_WINDOW_LOG) / 1024;
+        let hc_input_kib = hc_window_kib.saturating_add(hc_raw_kib);
+        let mut hash_bits = crate::paktlz::PAKTLZ_FAST_MIN_HASH_BITS;
+        let raw_len = usize::try_from(hc_raw_bytes).unwrap_or(usize::MAX);
+        while hash_bits < crate::paktlz::PAKTLZ_FAST_MAX_HASH_BITS
+            && (1usize << hash_bits) < raw_len.saturating_mul(2)
+        {
+            hash_bits += 1;
+        }
+        let hc_heads_kib = (4u64 << hash_bits) / 1024;
+        let hc_links_kib = hc_input_kib.saturating_mul(4);
+        let hc_index_kib = hc_heads_kib
+            .saturating_add(hc_links_kib)
+            .saturating_add(hc_input_kib);
+        paktlz.saturating_add(hc_index_kib)
+    };
     let zstd = raw_kib.saturating_mul(3).saturating_add(2048);
     let xz_dict = xz_encoder_dict_size(max_frame_raw);
     let xz = xz_encoder_workspace_upper_kib(xz_dict, xz_profile);
@@ -381,7 +412,8 @@ pub(crate) fn encoder_workspace_upper_kib(
     } else {
         match codec {
             M1Codec::Store => 0,
-            M1Codec::PaktLz | M1Codec::PaktLzHc => paktlz,
+            M1Codec::PaktLz => paktlz,
+            M1Codec::PaktLzHc => paktlz_hc,
             M1Codec::Zstd => zstd,
             M1Codec::Xz => xz,
         }
