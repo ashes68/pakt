@@ -22,6 +22,7 @@
 - 2026-12-23：用户明确选定 PaktLZ FAST 作为普通 CLI 默认；E-M3-01.2 登记该有意变更，只替换普通 CLI 默认，不重定义 BALANCED。
 - 2026-12-26：在 E-M3-01.2 下补登 **E-M3-01.2.1**：非竞争 PaktLZ 下大于 64 KiB 的数据帧增加 64 KiB 预检与整帧 STORE 回退（平局归 STORE）；≤64 KiB 数据帧、`--compete`、纯 codec 编码器、PZL1 位流、格式字节、冻结向量、公开选项结构体字段与依赖均不变。
 - 2026-12-26：在 E-M3-01.2 下补登 **E-M3-01.2.2**：`--compete` 竞争归档统一 4 MiB 帧（使 PaktLZ FAST 在每帧都参与竞争），并对大于 64 KiB 的帧增加 64 KiB 样本 STORE 快速退出——所有非 STORE 候选样本都不严格优于 STORE 样帧时直接写 STORE，不再整帧编码 Zstd/XZ/PaktLZ；平局归 STORE。非竞争行为、纯 codec 编码器、PZL1 位流、格式字节、冻结向量、公开选项结构体字段与依赖均不变。
+- 2026-12-26：在 E-M3-01.2 下补登 **E-M3-01.2.3**：非竞争显式 `Codec::Xz` 对大于 64 KiB 的帧应用与 PaktLZ 相同的 64 KiB 前缀预检与整帧 STORE 回退（预检用 64 KiB 字典与当前 `xz_profile`；完整 XZ 帧严格小于无过滤 STORE 帧才保留，平局归 STORE）；≤64 KiB 小帧与 `--compete` 不变，读取端/格式/向量不变。
 
 ## 1. 基线与适用范围
 
@@ -63,7 +64,7 @@
   2. **整帧比较回退**：预检通过后，分别编码完整 PaktLZ 帧 `paktlz_frame` 与 `STORE` 帧 `store_frame`，**仅当 `paktlz_frame.len() < store_frame.len()`（完整帧字节长度，含各自帧头，严格 `<`）才选 PaktLZ，平局或更大一律选 `STORE`**。`STORE` 候选始终按 `FilterChain::empty()`、`dict=None`（`dict_ref=0`）编码，因此回退帧头满足 `codec_id=0x00`、`filter_count=0`、`dict_ref=0`、`body_len == raw_len`，帧字节与同样原始数据的直接 `STORE` 编码完全一致。
 - **明确不变项**：
   - `raw.len() <= 65,536` 的小数据帧完全走原 `encode(selected, raw)`，与改动前 PaktLZ 逐字节一致。设这条界线的原因：64 KiB 以下的帧从固定 PZL1 表头开销中获益极小，而既有黄金向量 `vectors/v3/V3.02` 的小固实帧（约 235 B，带字典）恰因 PZL1 表头略大于 STORE；设 64 KiB 界线后 `vectors/v0..v9` 无需任何修改、重生成逐字节相同，同时视频/大文件产生的 4 MiB 数据帧全部落在优化区间。
-  - 库默认 `PackOptions`/`M1PackOptions` 的 `codec` 仍为 `Store`；`--codec store/zstd/xz`、实验变体 `PaktLzHc`（`0x02`，不进任何自动候选）均不变。`--compete` 自带 STORE/PaktLZ/Zstd/XZ 候选与 64 KiB 样本排名；其帧上限与样本快速退出自 2026-12-26 起以 E-M3-01.2.2 为准（不再维持本条目最初记录时的旧竞争行为）。
+  - 库默认 `PackOptions`/`M1PackOptions` 的 `codec` 仍为 `Store`；`--codec store/zstd`、实验变体 `PaktLzHc`（`0x02`，不进任何自动候选）均不变；显式 `--codec xz` 的 >64 KiB 帧预检/回退自同日 E-M3-01.2.3 起生效（≤64 KiB 小帧与纯编码器函数不变）。`--compete` 自带 STORE/PaktLZ/Zstd/XZ 候选与 64 KiB 样本排名；其帧上限与样本快速退出自 2026-12-26 起以 E-M3-01.2.2 为准（不再维持本条目最初记录时的旧竞争行为）。
   - `paktlz::encode_fast*`、`encode_frame_body*`、`encode_m1_frame*` 纯 codec 函数与 `pakt bench codec` 基准完全不变（编码器 Oracle 字节摘要不变）；`META.tier_id` 仍为 `1`（档位/策略标签，读取端按各帧自身帧头 `codec_id` 分派，与 `--compete` 混合 codec 砖同理；`manifest.rs` 仅校验 `tier_id <= 3`）。CLI 默认 `pack` 与显式 `--codec paktlz` 仍走同一分支，同输入与相同 META（含创建时间戳字段）下归档逐字节相同；CLI 每次运行会写入当前 META 创建时间戳，因此两次独立 CLI 打包的整归档字节与整档 SHA-256 通常不同，但各数据帧的编码结果（帧头参数与压缩码流）逐字节确定可复现。
   - 公开选项结构体（`PackOptions`/`M1PackOptions`）不新增字段（`M1PackOptions` 保持 `Copy`）、无新 CLI 参数、无新第三方 crate、`Cargo.lock` 不变；22 个冻结错误码、AEAD/Merkle/content_hash、字典表 `DICTS` 与 FEC 布局均不改。
   - **容器开销说明**：非竞争 PaktLZ 的分帧粒度仍为 `max_frame_raw = 4 MiB`（砖原始跨度上限也按该参数累计），所以整包全是 STORE 回退帧时，数据砖数量仍多于 `--codec store`（后者按 8 MiB 帧/砖切分），归档总字节可能比纯 `--codec store` 多出部分砖对齐填充/砖目录开销（按 4096 B 对齐填充估算上限约每多 1 砖 +4 KiB、4 MiB 粒度下约 +0.05% 量级；因保留的可压帧仍会节省字节，实测整包在视频语料上反而小于纯 STORE）。**帧体本身零压缩膨胀**（回退帧 `body_len == raw_len`），若调用方要求字节级最小体积与最少砖数，显式 `--codec store` 仍是最佳路径。
@@ -83,6 +84,16 @@
   - 非竞争路径（默认 `PackOptions::default().compete == false` 与 E-M3-01.2.1）完全不受影响；纯编码器 `paktlz::encode_fast*`、`encode_frame_body*`、`encode_m1_frame*`、PZL1 位流、`pakt bench codec` 与编码器 Oracle 不变；`PackOptions`/`M1PackOptions` 字段、公开函数签名、22 个冻结错误码、`Cargo.lock` 与 `vectors/v0..v9` 均不变；`--dict auto`、固实组、FEC、签名与加密容器布局不变，混合 codec 砖仍由各帧 `codec_id` 分派。
   - 新旧读取兼容：新版可读取旧版 8 MiB 竞争归档（按超块/帧头）；旧版读取端可读取新版 4 MiB 竞争归档（PAKT-1 解码上限 16 MiB，帧头自描述）。
 - **测试与实测**：新增/更新的测试覆盖 4 MiB 竞争帧上限（`pack_paths`、`PushArchiveWriter`、内存构建器与 CLI `inspect` 断言 `max_frame_raw: 4194304`），以及 512 KiB 随机数据在显式过滤链下直接落标准 STORE 帧、可压 860 KiB 文本仍正常竞争胜出并可往返、≤64 KiB 小帧仍往返的快速退出单测。合成基准（Windows i5-10400、release、`--plaintext`、热缓存，预热后连续 5 次墙钟）：64 MiB 随机不可压数据 `--compete` 中位约 0.530 s（逐次 0.507–0.545 s；归档 67,180,399 B），同数据 `--codec store` 中位约 0.335 s（归档 67,147,247 B）；64 MiB 重复文本 `--compete` 中位约 0.412 s（归档 13,519 B），同数据 `--codec store` 中位约 0.073 s（归档 5,383,327 B）。新逻辑下 64 MiB 随机数据 `verify` 通过、解包 SHA-256 与源一致；真实 108 文件规模本轮未复测，量级以小规模合成基准与旧 3 视频小样对照为限。
+
+##### E-M3-01.2.3 非竞争显式 XZ 的 STORE 预检与整帧回退（2026-12-26）
+
+- **动机与边界**：显式 `--codec xz`（或库 `Codec::Xz` 且 `compete: false`）此前对每帧直接完整运行 XZ；对已编码视频/图片/随机数据，即使将 preset 从 6 降到 3 或 1，编码耗时仍与高压缩档几乎相同且压不动（合成 8 MiB 随机数据三档均约 3.38 s），还会因 XZ 流头/尾与容器填充使归档略大于原始输入。该路径应像非竞争 PaktLZ 一样先在 64 KiB 前缀上判断是否值得整帧 XZ，不值得则直接写标准 STORE 帧。入口仍为唯一数据帧编码函数 `encode_data_frame`，覆盖 `pack_paths`（含 `*_with_control`）、`PushArchiveWriter`（普通帧与固实组帧）与内存构建器。
+- **生效条件**：`options.compete == false`、当前选定 codec 为 `M1Codec::Xz`、且当前帧 `raw.len() > 65,536` 字节。≤64 KiB 小帧完全保持原直接 XZ 编码（保护小向量/小固实帧，逐字节不变）。
+- **两步确定性规则**：
+  1. **64 KiB 预检**：取 `raw[..65536]`，先应用 `options.filters`，再以 `max_frame_raw = 65,536`（因此 XZ 字典为 64 KiB，避免为探测分配 8 MiB 字典）和 `options.xz_profile` 编码 XZ 帧体；仅当帧体长度 **严格小于 65,536 B**（即完整 XZ 样帧严格小于 STORE 样帧，固定帧头相互抵消；平局归 STORE）才进入完整编码，否则直接写标准无过滤 STORE 帧。预检应用过滤器或编码出错时视为放行（交由完整正式编码报告权威结果），不把错误吞成 STORE。
+  2. **整帧比较**：预检通过后编码完整 XZ 帧（应用 `options.filters`、`options.xz_profile` 与按 `max_frame_raw` 计算的字典），与无过滤 STORE 帧的精确字节长度比较；**仅当 `xz_frame.len() < store_frame.len()` 才保留 XZ，平局或更大一律写标准 STORE 帧**（`codec_id=0x00`、`filter_count=0`、`dict_ref=0`、`body_len == raw_len`，与直接 STORE 编码逐字节一致）。
+- **不变承诺**：`--compete` 候选/样本/预算逻辑、`--codec store/zstd`、非竞争 PaktLZ 预检、`PaktLzHc`、纯编码器函数（`encode_frame_body*`、`encode_m1_frame*`、`paktlz::encode_fast*`）、PZL1 位流、`META.tier_id` 规则、`vectors/v0..v9`、22 个冻结错误码、格式字节、加密/FEC/签名/字典/固实组布局全部不变；`PackOptions.xz_profile` 是上一小步已公开的字段，本步不再新增字段/CLI 参数/依赖。所有档位输出仍是标准单 Block、LZMA2、CRC64 `.xz` 流，读取端零改动；旧版读取端也能读取包含 `STORE`/`0x11` 混合帧的归档。
+- **测试与验证（精简）**：新增 `archive::tests::xz_noncompete_store_probe_and_fallback_rules`（大随机帧直接 STORE、随机帧配 delta 过滤仍回退无过滤 STORE、可压文本与直接 XZ 编码逐字节一致并可往返、`XzProfile::Fast` 同时作用于预检与整帧、精确 64 KiB 不进策略而 64 KiB+1 进入、前缀可压/尾部随机可往返、≤64 KiB 小帧保持直接 XZ）与 `s2_public_api::xz_incompressible_frames_fall_back_to_store_through_public_options`（公开 `pack_paths` 下 256 KiB 随机 XZ 归档与 STORE 归档等长、可压文本 XZ 严格更小、verify/提取通过）。短基准（Windows i5-10400、release、`--plaintext --no-progress`、热缓存、新进程墙钟）：8 MiB 随机数据 `--codec xz --xz-profile max` 改造前单次 3.391 s，新逻辑 `max`（n=3 中位 0.095 s）/`balanced`（n=2 中位 0.091 s）/`fast`（n=2 中位 0.104 s）均直接落 STORE，归档 8,397,983 B 与直接 `--codec store`（n=3 中位 0.090 s、8,397,983 B）等长；8 MiB Rust 源码 `--codec xz max` 新逻辑 2.466 s / 308,431 B 对比改造前 2.441 s / 308,431 B（各 n=3），保持完整 XZ 且长度一致。Windows 上通过 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、上述定向测试与既有 PaktLZ/竞争/CLI 定向回归、release 重新构建与 `pakt-vectors check vectors/v0`–`v9`；未重跑 workspace 全量、WSL、rustdoc、MSRV、独立 Python 与 fuzz。
 
 ### E-M3-02 M3 子步验收与证据口径（M3-S0 冻结）
 

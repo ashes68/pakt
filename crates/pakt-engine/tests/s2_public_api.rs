@@ -534,6 +534,85 @@ fn paktlz_pack_paths_auto_store_roundtrip_and_dict_auto_mix() {
 }
 
 #[test]
+fn xz_incompressible_frames_fall_back_to_store_through_public_options() {
+    let tmp = TestDir::new("xz-store-fallback");
+    let random_path = tmp.path().join("random.bin");
+    let mut state = 0x5eed_1234u32;
+    let random: Vec<u8> = (0..256 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    fs::write(&random_path, &random).unwrap();
+
+    let store_archive = tmp.path().join("random-store.pakt");
+    let store_summary = pack_paths(
+        &store_archive,
+        std::slice::from_ref(&random_path),
+        Secret::Plaintext,
+        &PackOptions {
+            codec: Codec::Store,
+            ..PackOptions::default()
+        },
+    )
+    .unwrap();
+    let xz_archive = tmp.path().join("random-xz.pakt");
+    let xz_summary = pack_paths(
+        &xz_archive,
+        std::slice::from_ref(&random_path),
+        Secret::Plaintext,
+        &PackOptions {
+            codec: Codec::Xz,
+            ..PackOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(xz_summary.archive_len, store_summary.archive_len);
+    assert!(verify(&xz_archive, Secret::Plaintext).is_ok());
+    let out = tmp.path().join("random-out");
+    extract_archive(
+        &xz_archive,
+        &out,
+        Secret::Plaintext,
+        &[],
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(out.join("random.bin")).unwrap(), random);
+
+    let text_path = tmp.path().join("text.log");
+    let text = b"2026-12-26 pakt xz compressible line\n".repeat(3000);
+    fs::write(&text_path, &text).unwrap();
+    let text_store = tmp.path().join("text-store.pakt");
+    let text_store_summary = pack_paths(
+        &text_store,
+        std::slice::from_ref(&text_path),
+        Secret::Plaintext,
+        &PackOptions {
+            codec: Codec::Store,
+            ..PackOptions::default()
+        },
+    )
+    .unwrap();
+    let text_xz = tmp.path().join("text-xz.pakt");
+    let text_xz_summary = pack_paths(
+        &text_xz,
+        std::slice::from_ref(&text_path),
+        Secret::Plaintext,
+        &PackOptions {
+            codec: Codec::Xz,
+            ..PackOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(text_xz_summary.archive_len < text_store_summary.archive_len);
+    assert!(verify(&text_xz, Secret::Plaintext).is_ok());
+}
+
+#[test]
 fn xz_profiles_pack_roundtrip_through_public_options() {
     let tmp = TestDir::new("xz-profiles");
     let input = tmp.path().join("notes.txt");

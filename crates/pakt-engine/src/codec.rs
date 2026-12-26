@@ -122,6 +122,20 @@ pub enum M1Codec {
     /// archives.
     PaktLzHc,
     Zstd,
+    /// XZ-PASSTHRU (`0x11`) using the selected [`XzProfile`].
+    ///
+    /// When writing archives (`pack_paths`, `PushArchiveWriter`, in-memory
+    /// builders) with `compete == false`, data frames larger than 64 KiB first
+    /// run a 64 KiB XZ pre-check with a 64 KiB dictionary and the configured
+    /// [`XzProfile`] (after applying the configured filter chain). If that
+    /// sample body is not strictly smaller than 64 KiB, the frame is written
+    /// directly as `STORE` (`codec_id=0x00`, empty filter chain, `dict_ref=0`)
+    /// without encoding the whole frame. If the pre-check passes, XZ is kept
+    /// only when its complete encoded frame is strictly smaller than the
+    /// unfiltered `STORE` frame (ties prefer `STORE`). Frames of at most
+    /// 64 KiB, competing archives, other codecs and pure codec entry points
+    /// are unchanged by this fallback; readers are unchanged and accept every
+    /// standard `.xz` stream produced by any profile.
     Xz,
 }
 

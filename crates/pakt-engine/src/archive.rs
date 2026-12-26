@@ -786,23 +786,49 @@ impl FrameCandidate {
     }
 }
 
-/// Prefix sample size for non-competing PaktLZ STORE pre-check (64 KiB).
-const PAKTLZ_STORE_PROBE_U32: u32 = 64 * 1024;
-const PAKTLZ_STORE_PROBE_BYTES: usize = PAKTLZ_STORE_PROBE_U32 as usize;
+/// Prefix sample size for non-competing codec STORE pre-checks (64 KiB).
+const NONCOMPETE_STORE_PROBE_U32: u32 = 64 * 1024;
+const NONCOMPETE_STORE_PROBE_BYTES: usize = NONCOMPETE_STORE_PROBE_U32 as usize;
 
 /// Non-competing PaktLZ prefix pre-check: frames no larger than 64 KiB always
 /// go to full PaktLZ; larger frames are skipped straight to STORE only when
 /// PaktLZ does not make the filtered 64 KiB prefix smaller than itself.
 /// Probe errors are not treated as a skip so full encoding stays authoritative.
 fn paktlz_probe_accepts(options: &M1PackOptions, raw: &[u8], dict: Option<&[u8]>) -> bool {
-    if raw.len() <= PAKTLZ_STORE_PROBE_BYTES {
+    if raw.len() <= NONCOMPETE_STORE_PROBE_BYTES {
         return true;
     }
-    let mut sample = raw[..PAKTLZ_STORE_PROBE_BYTES].to_vec();
+    let mut sample = raw[..NONCOMPETE_STORE_PROBE_BYTES].to_vec();
     if pakt_filters::apply_chain(&options.filters, &mut sample).is_err() {
         return true;
     }
-    match encode_frame_body_with_dict(M1Codec::PaktLz, &sample, PAKTLZ_STORE_PROBE_U32, dict) {
+    match encode_frame_body_with_dict(M1Codec::PaktLz, &sample, NONCOMPETE_STORE_PROBE_U32, dict) {
+        Ok(body) => body.len() < sample.len(),
+        Err(_) => true,
+    }
+}
+
+/// Non-competing XZ prefix pre-check with the same 64 KiB rule as PaktLZ:
+/// frames no larger than 64 KiB always go to full XZ; larger frames are
+/// skipped straight to STORE only when the filtered 64 KiB XZ body is not
+/// strictly smaller than the sample itself. The sample uses a 64 KiB XZ
+/// dictionary (via `max_frame_raw`) and the caller-selected `xz_profile`.
+/// Probe errors are not treated as a skip so full encoding stays authoritative.
+fn xz_probe_accepts(options: &M1PackOptions, raw: &[u8]) -> bool {
+    if raw.len() <= NONCOMPETE_STORE_PROBE_BYTES {
+        return true;
+    }
+    let mut sample = raw[..NONCOMPETE_STORE_PROBE_BYTES].to_vec();
+    if pakt_filters::apply_chain(&options.filters, &mut sample).is_err() {
+        return true;
+    }
+    match encode_frame_body_with_dict_profile(
+        M1Codec::Xz,
+        &sample,
+        NONCOMPETE_STORE_PROBE_U32,
+        None,
+        options.xz_profile,
+    ) {
         Ok(body) => body.len() < sample.len(),
         Err(_) => true,
     }
@@ -812,6 +838,12 @@ fn paktlz_probe_accepts(options: &M1PackOptions, raw: &[u8], dict: Option<&[u8]>
 /// than the STORE frame for the same input bytes; ties go to STORE.
 fn prefer_paktlz_over_store(paktlz_frame_len: usize, store_frame_len: usize) -> bool {
     paktlz_frame_len < store_frame_len
+}
+
+/// XZ is kept only when its complete encoded frame is strictly smaller than
+/// the unfiltered STORE frame for the same raw input bytes; ties go to STORE.
+fn prefer_xz_over_store(xz_frame_len: usize, store_frame_len: usize) -> bool {
+    xz_frame_len < store_frame_len
 }
 
 /// Exact encoded byte length of the STORE candidate frame without allocating
@@ -861,10 +893,10 @@ pub(crate) fn encode_data_frame(
         filters: FilterChain::empty(),
     };
     if !options.compete {
-        // Only data frames larger than 64 KiB opt into PaktLZ probe / STORE
-        // fallback. Smaller frames (small files, tail fragments, tiny solid
-        // groups) keep byte-identical legacy PaktLZ output.
-        if selected.codec == M1Codec::PaktLz && raw.len() > PAKTLZ_STORE_PROBE_BYTES {
+        // Only data frames larger than 64 KiB opt into PaktLZ/XZ probe /
+        // STORE fallback. Smaller frames (small files, tail fragments, tiny
+        // solid groups) keep byte-identical legacy output.
+        if selected.codec == M1Codec::PaktLz && raw.len() > NONCOMPETE_STORE_PROBE_BYTES {
             if !paktlz_probe_accepts(options, raw, dict) {
                 return encode(store, raw);
             }
@@ -872,6 +904,18 @@ pub(crate) fn encode_data_frame(
             let store_frame_len = store_frame_encoded_len(raw.len())?;
             return if prefer_paktlz_over_store(paktlz_frame.len(), store_frame_len) {
                 Ok(paktlz_frame)
+            } else {
+                encode(store, raw)
+            };
+        }
+        if selected.codec == M1Codec::Xz && raw.len() > NONCOMPETE_STORE_PROBE_BYTES {
+            if !xz_probe_accepts(options, raw) {
+                return encode(store, raw);
+            }
+            let xz_frame = encode(selected, raw)?;
+            let store_frame_len = store_frame_encoded_len(raw.len())?;
+            return if prefer_xz_over_store(xz_frame.len(), store_frame_len) {
+                Ok(xz_frame)
             } else {
                 encode(store, raw)
             };
@@ -3041,6 +3085,125 @@ mod tests {
         let mixed_frame =
             encode_data_frame(&options, &mixed, None, 0, max_brick_plain).expect("mixed encode");
         assert_encoded_data_frame_roundtrip(&options, &mixed_frame, &mixed, None);
+    }
+
+    #[test]
+    fn xz_noncompete_store_probe_and_fallback_rules() {
+        assert!(prefer_xz_over_store(9, 10));
+        assert!(!prefer_xz_over_store(10, 10));
+        assert!(!prefer_xz_over_store(11, 10));
+
+        let mut options = m1_options(4 * 1024 * 1024);
+        options.codec = M1Codec::Xz;
+        let max_brick_plain = usize::try_from(MAX_BRICK_STORED - 16).unwrap();
+
+        // Large incompressible frame: 64 KiB XZ sample loses to STORE -> STORE.
+        let random = store_fallback_prng_bytes(256 * 1024, 0x5A17);
+        let frame =
+            encode_data_frame(&options, &random, None, 0, max_brick_plain).expect("random encode");
+        assert_store_fallback_frame(&options, &frame, &random);
+
+        // Filters do not prevent the incompressible fallback: STORE has no filters.
+        let mut filtered = options;
+        filtered.filters = FilterChain::new(&[FilterSpec {
+            id: pakt_spec::consts::FILTER_ID_DELTA,
+            param: 1,
+        }])
+        .unwrap();
+        let frame = encode_data_frame(&filtered, &random, None, 0, max_brick_plain).unwrap();
+        assert_store_fallback_frame(&filtered, &frame, &random);
+
+        // Compressible frame: full XZ kept and byte-identical to direct encoder.
+        let text: Vec<u8> = (0..2000usize)
+            .flat_map(|i| {
+                format!(
+                    "2026-12-26T01:02:03Z INFO worker={} status=ok bytes={}\n",
+                    i % 16,
+                    i * 37
+                )
+                .into_bytes()
+            })
+            .collect();
+        assert!(text.len() > 64 * 1024);
+        let frame =
+            encode_data_frame(&options, &text, None, 0, max_brick_plain).expect("text encode");
+        let direct_xz = encode_m1_frame_with_dict_profile(
+            M1Codec::Xz,
+            &text,
+            options.max_frame_raw,
+            options.filters,
+            None,
+            0,
+            options.xz_profile,
+        )
+        .unwrap();
+        assert!(prefer_xz_over_store(
+            direct_xz.len(),
+            store_frame_encoded_len(text.len()).unwrap()
+        ));
+        assert_eq!(frame, direct_xz);
+        assert_encoded_data_frame_roundtrip(&options, &frame, &text, None);
+
+        // Explicit non-default profile reaches both the probe and full encoder.
+        let mut fast = options;
+        fast.xz_profile = XzProfile::Fast;
+        let fast_frame = encode_data_frame(&fast, &text, None, 0, max_brick_plain).unwrap();
+        let direct_fast = encode_m1_frame_with_dict_profile(
+            M1Codec::Xz,
+            &text,
+            fast.max_frame_raw,
+            fast.filters,
+            None,
+            0,
+            XzProfile::Fast,
+        )
+        .unwrap();
+        assert_eq!(fast_frame, direct_fast);
+        assert_encoded_data_frame_roundtrip(&fast, &fast_frame, &text, None);
+
+        // Exact 64 KiB boundary stays legacy XZ; 64 KiB + 1 enters the policy.
+        let exact_sample = store_fallback_prng_bytes(64 * 1024, 0x64A0);
+        let exact_frame =
+            encode_data_frame(&options, &exact_sample, None, 0, max_brick_plain).unwrap();
+        let exact_direct = encode_m1_frame_with_dict_profile(
+            M1Codec::Xz,
+            &exact_sample,
+            options.max_frame_raw,
+            options.filters,
+            None,
+            0,
+            options.xz_profile,
+        )
+        .unwrap();
+        assert_eq!(exact_frame, exact_direct);
+        let over_sample = store_fallback_prng_bytes(64 * 1024 + 1, 0x64A1);
+        let over_frame =
+            encode_data_frame(&options, &over_sample, None, 0, max_brick_plain).unwrap();
+        assert_store_fallback_frame(&options, &over_frame, &over_sample);
+
+        // Prefix passes the probe but the tail is random: whichever side wins
+        // the frame must decode back to the original bytes.
+        let mut mixed = text[..64 * 1024].to_vec();
+        mixed.extend_from_slice(&store_fallback_prng_bytes(128 * 1024, 0xBEEF));
+        let mixed_frame =
+            encode_data_frame(&options, &mixed, None, 0, max_brick_plain).expect("mixed encode");
+        assert_encoded_data_frame_roundtrip(&options, &mixed_frame, &mixed, None);
+
+        // Small frames (<=64 KiB) remain byte-identical to direct XZ even when
+        // XZ output is larger than STORE (protects frozen small-frame vectors).
+        let small = store_fallback_prng_bytes(180, 77);
+        let small_frame = encode_data_frame(&options, &small, None, 0, max_brick_plain).unwrap();
+        let small_direct = encode_m1_frame_with_dict_profile(
+            M1Codec::Xz,
+            &small,
+            options.max_frame_raw,
+            options.filters,
+            None,
+            0,
+            options.xz_profile,
+        )
+        .unwrap();
+        assert_eq!(small_frame, small_direct);
     }
 
     #[test]

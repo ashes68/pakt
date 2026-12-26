@@ -11,7 +11,7 @@ Pakt 是一个离线归档格式与命令行工具：把文件和目录打成单
 ## 能力概览
 
 - **单文件离线归档**：64 B 文件头、自包含清单、按砖（brick）校验与可校验跳读。
-- **压缩与过滤器**：默认 PaktLZ FAST（非竞争下大于 64 KiB 的数据帧会自动做 STORE 预检与回退，压不动的帧直接按 STORE 存储）；另支持 STORE、Zstd、XZ（默认 preset 6；`--codec xz` 或 `--compete` 下可用 `--xz-profile max|balanced|fast` 选择编码搜索强度，码流与读取端不变）与逐帧竞争选择（竞争统一 4 MiB 帧，大于 64 KiB 的帧先做 64 KiB 样本探测，所有候选样本都压不过 STORE 时直接写 STORE、不再整帧编码）；支持强制预压缩过滤器、字典与固实组。
+- **压缩与过滤器**：默认 PaktLZ FAST（非竞争下大于 64 KiB 的数据帧会自动做 64 KiB STORE 预检与回退，压不动的帧直接按 STORE 存储）；另支持 STORE、Zstd、XZ（显式 `--codec xz` 对大于 64 KiB 的帧同样先做 64 KiB 预检与整帧 STORE 回退；默认 preset 6，`--codec xz` 或 `--compete` 下可用 `--xz-profile max|balanced|fast` 选择编码搜索强度，码流与读取端不变）与逐帧竞争选择（竞争统一 4 MiB 帧，大于 64 KiB 的帧先做 64 KiB 样本探测，所有候选样本都压不过 STORE 时直接写 STORE、不再整帧编码）；支持强制预压缩过滤器、字典与固实组。
 - **加密与签名**：口令或收件人公钥加密；可选 Ed25519 + ML-DSA-65 双算法归档签名。
 - **完整性与修复**：BLAKE3 链与逐砖 AEAD；可选 FEC 冗余与 `pakt repair` 原地修复；`pakt rekey` 支持换密换钥。
 - **CLI 体验**：7 个长耗时命令支持进度条与 Ctrl+C / Ctrl+Break 协作式取消（退出码 130），进度只写 stderr，不污染 stdout。
@@ -32,7 +32,7 @@ Set-Content -Path hello.txt -Value 'Hello, Pakt' -Encoding UTF8
 
 示例使用不加密的 `--plaintext`。普通 `pack` 默认使用 PaktLZ FAST；需要不压缩时显式传入 `--codec store`。其他命令见 `pakt --help`。
 
-关于已经压缩过的视频/图片等大文件：无损压缩本来就压不动 H.264/H.265/AV1 或 JPEG 的内部码流，但非竞争 PaktLZ 会自动避免“白忙一场”——大于 64 KiB 的数据帧先取前 64 KiB 做 PaktLZ 预检，采样压不小就直接写 STORE 帧、跳过整帧 PaktLZ 编码；预检通过的再比较完整帧大小，只有严格小于 STORE 才保留 PaktLZ（平局也归 STORE）。因此视频帧体不会再因压缩而膨胀，实测整包体积都比纯 STORE 更小（相对原文件最多只剩容器对齐填充的极微量固定开销），打包耗时也贴近直接存储；≤64 KiB 小帧与显式 `--codec store/zstd/xz` 规则不变。`--compete`（竞争模式）自 2026-12-26 起改用 4 MiB 帧，让 PaktLZ、Zstd、XZ 都参与每帧竞争；超过 64 KiB 的帧先以 64 KiB 样本比较 STORE 与各非 STORE 候选，若没有任何候选的样本帧严格小于 STORE 样帧，就直接写 STORE 帧、不再整帧运行 Zstd/XZ/PaktLZ（平局同样归 STORE）。这样视频/图片开竞争也不会再像旧版那样慢几十倍，可压数据仍逐帧挑选更小的候选。若明确只存视频并追求最短打包时间，仍可直接加 `--codec store`。
+关于已经压缩过的视频/图片等大文件：无损压缩本来就压不动 H.264/H.265/AV1 或 JPEG 的内部码流，但非竞争 PaktLZ 会自动避免“白忙一场”——大于 64 KiB 的数据帧先取前 64 KiB 做 PaktLZ 预检，采样压不小就直接写 STORE 帧、跳过整帧 PaktLZ 编码；预检通过的再比较完整帧大小，只有严格小于 STORE 才保留 PaktLZ（平局也归 STORE）。因此视频帧体不会再因压缩而膨胀，实测整包体积都比纯 STORE 更小（相对原文件最多只剩容器对齐填充的极微量固定开销），打包耗时也贴近直接存储；≤64 KiB 小帧与显式 `--codec store/zstd` 规则不变。显式 `--codec xz` 对大于 64 KiB 的数据帧套用同样的 64 KiB 预检与整帧 STORE 回退（预检用 64 KiB 字典与当前 `--xz-profile`；完整 XZ 帧严格小于 STORE 帧才保留，平局归 STORE），≤64 KiB 小帧仍直接走 XZ。`--compete`（竞争模式）自 2026-12-26 起改用 4 MiB 帧，让 PaktLZ、Zstd、XZ 都参与每帧竞争；超过 64 KiB 的帧先以 64 KiB 样本比较 STORE 与各非 STORE 候选，若没有任何候选的样本帧严格小于 STORE 样帧，就直接写 STORE 帧、不再整帧运行 Zstd/XZ/PaktLZ（平局同样归 STORE）。这样视频/图片开竞争也不会再像旧版那样慢几十倍，可压数据仍逐帧挑选更小的候选。若明确只存视频并追求最短打包时间，仍可直接加 `--codec store`。
 
 关于竞争模式的实测：在 release 构建、`--plaintext` 与热缓存下，64 MiB 不可压随机数据 `--compete` 预热后 5 轮中位约 0.53 s（归档 67,180,399 B），同数据 `--codec store` 约 0.335 s（归档 67,147,247 B，差异来自容器对齐与固定开销）；64 MiB 可压重复文本 `--compete` 约 0.412 s（归档 13,519 B），同数据 `--codec store` 约 0.073 s（归档 5,383,327 B）。旧 `--compete` 在 223 MiB 视频小样上 5 轮中位约 92.53 s，新逻辑已不再对不可压帧整帧运行 XZ/Zstd；真实 108 文件规模尚未在本轮复测，上述合成数据仅用于验证快速退出路径和量级（完整逐次记录见 [CHANGELOG](CHANGELOG.md)）。
 
@@ -68,7 +68,7 @@ pakt-engine = { path = "../pakt/crates/pakt-engine" }
 
 库不依赖 `pakt-cli`。`Codec::PaktLzHc`（`0x02`）为实验性变体：CLI 不暴露、`Codec::parse_cli("paktlz-hc")` 返回 `None`、不推荐新归档使用，仅保留 `0x02` 解码与库内显式实验。
 
-库默认 `PackOptions::codec` 仍是 `Codec::Store`；库调用方若显式设置 `Codec::PaktLz` 且 `compete: false`（对应 CLI 默认或 `--codec paktlz`），同样适用上述“大于 64 KiB 数据帧的 64 KiB 预检与整帧 STORE 回退”规则，回退帧为普通 `STORE` 帧（`codec_id=0x00`、空过滤链、`dict_ref=0`），格式、读取兼容性与 `paktlz::encode_fast*` 纯编码器函数均不变。显式设置 `compete: true` 时，帧上限同样收敛为 4 MiB，且大于 64 KiB 的帧适用上述 64 KiB 样本 STORE 快速退出规则；`--compete` 旧版生成的 8 MiB 帧归档仍可正常读取（读取按超块/帧头参数解帧）。
+库默认 `PackOptions::codec` 仍是 `Codec::Store`；库调用方若显式设置 `Codec::PaktLz` 且 `compete: false`（对应 CLI 默认或 `--codec paktlz`），同样适用上述“大于 64 KiB 数据帧的 64 KiB 预检与整帧 STORE 回退”规则，回退帧为普通 `STORE` 帧（`codec_id=0x00`、空过滤链、`dict_ref=0`），格式、读取兼容性与 `paktlz::encode_fast*` 纯编码器函数均不变。显式设置 `compete: true` 时，帧上限同样收敛为 4 MiB，且大于 64 KiB 的帧适用上述 64 KiB 样本 STORE 快速退出规则；`--compete` 旧版生成的 8 MiB 帧归档仍可正常读取（读取按超块/帧头参数解帧）。显式 `Codec::Xz` 且 `compete: false` 时，大于 64 KiB 的数据帧同样适用 XZ 64 KiB 预检与整帧 STORE 回退；≤64 KiB 小帧与 `--compete` 规则不变。
 
 ```rust
 use pakt_engine::{inspect_archive_source, verify_archive_source_with_options, ArchiveReader, FileSource, ReadOptions, Secret};

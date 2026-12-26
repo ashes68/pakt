@@ -2,6 +2,28 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 显式 `--codec xz` 的 64 KiB 预检与整帧 STORE 回退（2026-12-26，本地实验分支）
+
+- **背景与范围**：上一小步抽出 `XzProfile`/`--xz-profile` 后确认，降低 preset 对视频/图片/随机等不可压数据几乎不提速也不减小体积；显式 `--codec xz` 仍对每帧整帧跑 XZ。本轮在分支 `experiment/xz-tuning` 落第二步：让非竞争显式 XZ 对 `>64 KiB` 数据帧先做 64 KiB 前缀预检，压不动就直接写标准 STORE 帧；不改变默认档位（`Max`）、不改变 `--compete`、不改格式/读取端/向量。
+- **实现改动**（`crates/pakt-engine/src/archive.rs` 的 `encode_data_frame` 非竞争分支）：
+  - 把原 PaktLZ 的预检阈值泛化为 `NONCOMPETE_STORE_PROBE_U32 = 64 KiB`；新增 `xz_probe_accepts`：对 `raw.len() <= 64 KiB` 返回放行；取前 64 KiB 应用 `options.filters`，以 `max_frame_raw = 64 KiB`（64 KiB 字典）和当前 `options.xz_profile` 编码 XZ 帧体，仅当帧体严格小于 65,536 B 才放行；预检过滤器/编码错误按放行处理，由完整编码给权威错误。
+  - 预检不放行时直接写标准无过滤 STORE 帧（`codec_id=0x00`、空过滤链、`dict_ref=0`、`body_len == raw_len`），跳过整帧 XZ；预检通过则完整编码 XZ 帧，新增 `prefer_xz_over_store(xz_len, store_len) => xz_len < store_len`，仅完整 XZ 帧严格小于无过滤 STORE 帧才保留，平局/更大写 STORE。
+  - `M1Codec::Xz` 与 `PackOptions::xz_profile` rustdoc、CLI `pakt pack` USAGE 注记同步；`PackOptions`/`M1PackOptions` 不新增字段，无新 CLI 参数/依赖，`Cargo.lock` 不变。
+- **不变与兼容边界**：`raw.len() <= 65,536` 小帧仍直接走 XZ；`--compete` 自带候选/样本/预算逻辑、非竞争 PaktLZ 预检、`--codec store/zstd`、`PaktLzHc`、纯编码器函数与 `pakt bench codec` 均不变；PAKT-1 读取端按帧头 `codec_id` 分派，本就支持 `STORE`/`0x11` 混合帧，旧读取端可读，`vectors/v0..v9` 与 22 个错误码不变。`--xz-profile` 现在同时作用于显式 XZ 的预检与整帧编码（默认 `Max` 仍保持历史可压帧字节）。
+- **短基准（本机 Windows i5-10400，release、`--plaintext --no-progress`、热缓存、新进程墙钟；合成语料，真实 108 文件媒体语料未复测）**：
+
+  | 8 MiB 语料 | 模式 | n | 归档字节 | `pack` 中位 s [逐次] |
+  | --- | --- | ---: | ---: | --- |
+  | 随机不可压 | 改造前 `--codec xz max` | 1 | 8,397,983 | 3.391 |
+  | 同上 | 新 `--codec xz max` | 3 | 8,397,983 | **0.095** [0.127, 0.093, 0.095] |
+  | 同上 | 新 `--codec xz balanced` / `fast` | 2 / 2 | 8,397,983 / 8,397,983 | 0.091 [0.090, 0.092] / 0.104 [0.091, 0.118] |
+  | 同上 | `--codec store` | 3 | 8,397,983 | 0.090 [0.090, 0.091, 0.088] |
+  | Rust 源码切片 | 改造前 `--codec xz max` | 3 | 308,431 | 2.441 [2.441, 2.435, 2.469] |
+  | 同上 | 新 `--codec xz max` | 3 | 308,431 | 2.466 [2.466, 2.517, 2.430] |
+
+  读表要点：随机 8 MiB 此前整帧跑 XZ 约 3.39 s 且归档略大于 STORE；新逻辑三档都直接落 STORE，归档与 `--codec store` 完全等长（8,397,983 B，不再有 XZ 流头/尾/填充膨胀），耗时 0.09–0.10 s，与直接 STORE 的 0.090 s 同级，相对改造前约 35×；可压 Rust 源码仍保留完整 XZ，归档长度与改造前相同、耗时差在噪声内（预检只读前 64 KiB 并做一次小样本 XZ）。新归档 `pakt verify` 与 `pakt extract` 后源/解包 SHA-256 一致。
+- **验证（精简）**：新增单元 `archive::tests::xz_noncompete_store_probe_and_fallback_rules` 与公开 API 测试 `s2_public_api::xz_incompressible_frames_fall_back_to_store_through_public_options`，并复跑 `archive::tests::paktlz_noncompete_store_probe_and_fallback_rules`、`archive::tests::compete_sample_fast_exit_and_compressible_competition`、`s2_public_api::xz_profiles_pack_roundtrip_through_public_options`、`cli::cli_codec_store_zstd_xz_roundtrip_and_argument_errors`，全过；Windows 上通过 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、`cargo build --release -p pakt-cli -p pakt-conformance --locked --offline` 与 `pakt-vectors check vectors/v0`–`v9`（全过）；`vectors/`、`Cargo.lock` 零改动。按控制测试时长要求，本轮未重跑 workspace 全量测试、WSL、rustdoc、MSRV、独立 Python 与 fuzz；已同步 README、开发指南 v1.16、M3 勘误 E-M3-01.2.3、预览报告、CLI USAGE/rustdoc 与本文件，并本地提交到 `experiment/xz-tuning`，未推送/未发版。
+
 ## XZ 编码档位抽离与 `--xz-profile` 实验入口（2026-12-26，本地实验分支）
 
 - **背景与范围**：上一轮剖析确认 `0x11 XZ-PASSTHRU` 当前硬编码为 XZ preset 6（Normal + BT4）、单线程，慢主要来自编码器搜索策略而非 Pakt 容器。本轮在本地分支 `experiment/xz-tuning` 落“系统化改造”第一步：把 XZ 编码档位从函数内常量抽成可配置策略，但**不改变默认行为、不换依赖、不 fork/重写编码器、不启用多线程**。

@@ -40,9 +40,12 @@ pub struct PackOptions {
     /// Encoder profile for `0x11 XZ-PASSTHRU` frames (default [`XzProfile::Max`]).
     ///
     /// Applies when `codec == M1Codec::Xz` or when `compete` is enabled and
-    /// the XZ candidate is encoded. Changing the profile changes only the
-    /// standard `.xz` encoder search effort; the `0x11` frame header and all
-    /// readers stay compatible. `Max` keeps the historical preset-6 bytes.
+    /// the XZ candidate is encoded. With `codec == Xz` and `compete == false`,
+    /// data frames larger than 64 KiB also use the same profile for their
+    /// 64 KiB pre-check and may fall back to a `STORE` frame when XZ is not
+    /// strictly smaller. Changing the profile changes only the standard `.xz`
+    /// encoder search effort; the `0x11` frame header and all readers stay
+    /// compatible. `Max` keeps the historical preset-6 bytes.
     pub xz_profile: XzProfile,
     /// Per-frame competition across codecs (archives compete in `--compete`).
     ///
