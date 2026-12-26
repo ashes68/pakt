@@ -1,6 +1,6 @@
 use pakt_engine::tuning::{
-    plan_execution, ConcurrencyMode, DeviceProfile, ExecutionPlan, ExecutionPolicy, PlanReason,
-    StorageClass, WorkloadHint, WorkloadOperation,
+    plan_execution, ConcurrencyMode, DeviceProfile, ExecutionPlan, ExecutionPolicy, ExecutionRoute,
+    PlanReason, StorageClass, WorkloadHint, WorkloadOperation,
 };
 use pakt_engine::{Codec, ErrorCode, PackOptions, PaktError, ReadOptions, WriteOptions, XzProfile};
 
@@ -31,6 +31,7 @@ fn tuning_public_surface_and_defaults() {
     assert_value_traits::<WorkloadHint>();
     assert_value_traits::<ExecutionPolicy>();
     assert_value_traits::<ExecutionPlan>();
+    assert_value_traits::<ExecutionRoute>();
     assert_value_traits::<PlanReason>();
     assert_value_traits::<StorageClass>();
     assert_value_traits::<ConcurrencyMode>();
@@ -65,6 +66,11 @@ fn tuning_public_surface_and_defaults() {
     assert_eq!(read_only.read(), ReadOptions::sequential());
     assert_eq!(read_only.write(), WriteOptions::sequential());
     assert_eq!(read_only.suggested_xz_profile(), None);
+    assert_eq!(read_only.route(), ExecutionRoute::Sequential);
+    assert_eq!(read_only.planned_slots(), 1);
+    // Bare constructor has no workload context; plan_execution fills these.
+    assert_eq!(read_only.task_reserve_kib(), 0);
+    assert_eq!(read_only.window_budget_kib(), 0);
     assert!(read_only.explain().contains("policy"));
 
     let options = PackOptions {
@@ -132,11 +138,11 @@ fn invalid_arguments_return_arg_errors() {
 fn auto_reason_priority_and_disable_branches() {
     let paktlz = pack_hint(Codec::PaktLz, 64 * 1024 * 1024);
 
-    // Off beats everything, including an invalid-by-heuristics 1-core device.
+    // Off beats everything, including an otherwise ineligible device.
     let off = plan_execution(
         &DeviceProfile::new(1)
             .with_power_saver(true)
-            .with_available_memory(1),
+            .with_available_memory(4 * 1024 * 1024 * 1024),
         &paktlz,
         &ExecutionPolicy::off(),
     )
@@ -144,6 +150,9 @@ fn auto_reason_priority_and_disable_branches() {
     assert_eq!(off.reason(), PlanReason::DisabledByPolicy);
     assert!(!off.multithreading());
     assert_eq!(off.write(), WriteOptions::sequential());
+    assert_eq!(off.route(), ExecutionRoute::Sequential);
+    assert_eq!(off.task_reserve_kib(), 22_228);
+    assert_eq!(off.window_budget_kib(), 262_144);
 
     // Policy hard cap 1 is reported before power/thermal/CPU branches.
     let policy_one = plan_execution(
@@ -253,6 +262,8 @@ fn auto_reason_priority_and_disable_branches() {
         assert_eq!(plan.write().threads(), 6);
         assert_eq!(plan.write().max_inflight_mem_kib(), 262_144);
         assert_eq!(plan.read(), ReadOptions::sequential());
+        assert_eq!(plan.route(), ExecutionRoute::StoreSealParallel { slots: 6 });
+        assert_eq!(plan.task_reserve_kib(), 43_600);
     }
     let single_brick_store = plan_execution(
         &device(8).with_storage_class(StorageClass::Nvme),
@@ -293,6 +304,10 @@ fn auto_reason_priority_and_disable_branches() {
         assert_eq!(plan.reason(), PlanReason::Enabled { threads: 4 });
         assert_eq!(plan.read().threads, 4);
         assert_eq!(plan.read().max_inflight_mem_kib, 98_304);
+        assert_eq!(plan.route(), ExecutionRoute::ReadBrickParallel { slots: 4 });
+        assert_eq!(plan.planned_slots(), 4);
+        assert!(plan.task_reserve_kib() > 0);
+        assert_eq!(plan.window_budget_kib(), 98_304);
     }
     // Compressed reads are CPU-bound on SSD/NVMe, but slow/removable storage
     // caps read concurrency and a cold cache on spinning/removable media keeps
@@ -384,6 +399,10 @@ fn auto_reason_priority_and_disable_branches() {
     assert_eq!(enabled.write().threads(), 8);
     assert_eq!(enabled.write().max_inflight_mem_kib(), 262_144);
     assert_eq!(enabled.read(), ReadOptions::sequential());
+    assert_eq!(enabled.route(), ExecutionRoute::FrameParallel { slots: 8 });
+    assert_eq!(enabled.planned_slots(), 8);
+    assert_eq!(enabled.task_reserve_kib(), 22_228);
+    assert_eq!(enabled.window_budget_kib(), 262_144);
     assert!(enabled.explain().contains("enabled: 8 thread(s)"));
     assert_eq!(
         plan_execution(&device(8), &paktlz, &ExecutionPolicy::auto()).unwrap(),
@@ -486,6 +505,27 @@ fn auto_plans_all_codecs_and_caps() {
     .unwrap();
     assert_eq!(unknown_read.reason(), PlanReason::Enabled { threads: 4 });
     assert_eq!(unknown_read.write(), WriteOptions::sequential());
+    assert_eq!(
+        unknown_read.route(),
+        ExecutionRoute::ReadBrickParallel { slots: 4 }
+    );
+
+    let single_brick_read = plan_execution(
+        &DeviceProfile::new(4),
+        &WorkloadHint::new(WorkloadOperation::Verify)
+            .with_codec(Codec::PaktLz)
+            .with_estimated_bricks(1),
+        &ExecutionPolicy::fixed(3),
+    )
+    .unwrap();
+    assert_eq!(
+        single_brick_read.reason(),
+        PlanReason::Enabled { threads: 3 }
+    );
+    assert_eq!(
+        single_brick_read.route(),
+        ExecutionRoute::ReadFrameParallel { slots: 3 }
+    );
 }
 
 #[test]

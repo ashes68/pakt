@@ -1,16 +1,16 @@
 //! Pakt-specific execution routing derived from public options and task reserve.
 //!
 //! This module is the single place that turns `WriteOptions`/`ReadOptions` plus
-//! archive parameters into the concrete parallel route used by `stream.rs` and
-//! `layout.rs`: frame window, STORE seal window, brick-level read, or
-//! intra-brick frame parallel. Generic queue/worker machinery lives in
-//! `pakt-scheduler`; task-memory reservations stay beside the codec contract
-//! in `frame_window.rs`.
+//! archive parameters into the concrete parallel route used by `tuning.rs`,
+//! `stream.rs` and `layout.rs`: frame window, STORE seal window, brick-level
+//! read, or intra-brick frame parallel. Generic queue/worker machinery lives in
+//! `pakt-scheduler`; codec capability and task-memory reservation formulas
+//! live in `resources.rs` / `frame_window.rs`.
 
 use crate::archive::M1PackOptions;
 use crate::codec::M1Codec;
-use crate::frame_window::{store_seal_task_reserve_kib, write_task_reserve_kib};
 use crate::pipeline::{ReadOptions, WriteOptions};
+use crate::resources::{descriptor, store_seal_task_reserve_kib};
 
 /// Concrete write-side execution route selected for one archive operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,9 +31,65 @@ impl WriteRoute {
     pub(crate) const fn is_store_seal_parallel(&self) -> bool {
         matches!(self, Self::StoreSealParallel { .. })
     }
+
+    #[cfg(test)]
+    pub(crate) const fn slots(&self) -> usize {
+        match self {
+            Self::Sync => 1,
+            Self::FrameParallel { slots } | Self::StoreSealParallel { slots } => *slots,
+        }
+    }
 }
 
-/// Pure write-route decision for the finalized pack options and window budget.
+/// Write-side plan outcome: route plus the exact reserve/budget used to derive
+/// its slots. `stream.rs` consumes `route`; `tuning.rs` reports the same three
+/// values in its public `ExecutionPlan` so planning and execution cannot drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WriteSchedule {
+    pub(crate) route: WriteRoute,
+    pub(crate) reserve_kib: u64,
+    pub(crate) budget_kib: u64,
+}
+
+#[cfg(test)]
+impl WriteSchedule {
+    pub(crate) const fn slots(&self) -> usize {
+        self.route.slots()
+    }
+}
+
+/// Pure write-route decision from already-resolved pure-STORE classification,
+/// runtime options and one-task reserve. Shared by `plan_write` (execution)
+/// and `tuning::plan_execution` (planning) so both always agree.
+pub(crate) fn write_schedule_from_parts(
+    pure_store: bool,
+    write_options: WriteOptions,
+    reserve_kib: u64,
+) -> WriteSchedule {
+    let budget_kib = write_options.max_inflight_mem_kib();
+    if write_options.threads() <= 1 {
+        return WriteSchedule {
+            route: WriteRoute::Sync,
+            reserve_kib,
+            budget_kib,
+        };
+    }
+    let slots = write_options.effective_slots(reserve_kib);
+    let route = if slots <= 1 {
+        WriteRoute::Sync
+    } else if pure_store {
+        WriteRoute::StoreSealParallel { slots }
+    } else {
+        WriteRoute::FrameParallel { slots }
+    };
+    WriteSchedule {
+        route,
+        reserve_kib,
+        budget_kib,
+    }
+}
+
+/// Pure write-route decision for finalized pack options and window options.
 /// Pure STORE (`Store && !compete`) routes to the seal window; other codecs and
 /// `--compete` route to the frame window. A one-slot budget keeps the
 /// historical synchronous path.
@@ -41,24 +97,19 @@ pub(crate) fn plan_write(
     options: &M1PackOptions,
     write_options: WriteOptions,
     max_brick_plain: usize,
-) -> WriteRoute {
-    if write_options.threads() <= 1 {
-        return WriteRoute::Sync;
-    }
+) -> WriteSchedule {
     let pure_store = options.codec == M1Codec::Store && !options.compete;
-    let slots = if pure_store {
-        write_options.effective_slots(store_seal_task_reserve_kib(max_brick_plain))
+    let reserve_kib = if pure_store {
+        store_seal_task_reserve_kib(max_brick_plain)
     } else {
-        write_options.effective_slots(write_task_reserve_kib(options))
+        descriptor(options.codec).write_task_reserve_kib(
+            options.max_frame_raw,
+            options.xz_profile,
+            options.compete,
+            !options.filters.is_empty(),
+        )
     };
-    if slots <= 1 {
-        return WriteRoute::Sync;
-    }
-    if pure_store {
-        WriteRoute::StoreSealParallel { slots }
-    } else {
-        WriteRoute::FrameParallel { slots }
-    }
+    write_schedule_from_parts(pure_store, write_options, reserve_kib)
 }
 
 /// Read-side routing outcome for one verify/extract/stream operation.
@@ -126,11 +177,11 @@ mod tests {
             ..M1PackOptions::default()
         };
         assert_eq!(
-            plan_write(&store, WriteOptions::sequential(), max_brick_plain()),
+            plan_write(&store, WriteOptions::sequential(), max_brick_plain()).route,
             WriteRoute::Sync
         );
         assert_eq!(
-            plan_write(&store, WriteOptions::with_threads(4), max_brick_plain()),
+            plan_write(&store, WriteOptions::with_threads(4), max_brick_plain()).route,
             WriteRoute::StoreSealParallel { slots: 4 }
         );
 
@@ -144,7 +195,8 @@ mod tests {
                 &compete_store,
                 WriteOptions::with_threads(4),
                 max_brick_plain()
-            ),
+            )
+            .route,
             WriteRoute::FrameParallel { .. }
         ));
 
@@ -153,7 +205,7 @@ mod tests {
             ..M1PackOptions::default()
         };
         assert!(matches!(
-            plan_write(&paktlz, WriteOptions::with_threads(2), max_brick_plain()),
+            plan_write(&paktlz, WriteOptions::with_threads(2), max_brick_plain()).route,
             WriteRoute::FrameParallel { .. }
         ));
 
@@ -165,8 +217,25 @@ mod tests {
         };
         let tiny_budget = WriteOptions::new(4, 32 * 1024);
         assert_eq!(
-            plan_write(&xz, tiny_budget, max_brick_plain()),
+            plan_write(&xz, tiny_budget, max_brick_plain()).route,
             WriteRoute::Sync
+        );
+    }
+
+    #[test]
+    fn write_schedule_exposes_the_reserve_and_budget_that_derived_slots() {
+        let paktlz = M1PackOptions {
+            codec: M1Codec::PaktLz,
+            max_frame_raw: crate::archive::M2_FAST_MAX_FRAME_RAW,
+            ..M1PackOptions::default()
+        };
+        let schedule = plan_write(&paktlz, WriteOptions::new(4, 262_144), max_brick_plain());
+        assert_eq!(schedule.reserve_kib, 22_228);
+        assert_eq!(schedule.budget_kib, 262_144);
+        assert_eq!(schedule.slots(), 4);
+        assert_eq!(
+            write_schedule_from_parts(false, WriteOptions::new(4, 262_144), 22_228),
+            schedule
         );
     }
 

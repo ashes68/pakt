@@ -5,86 +5,11 @@
 //! deliberately knows nothing about archive state, writers, bricks, or
 //! concrete codecs.
 
-use crate::archive::M1PackOptions;
-use crate::codec::{encoder_workspace_upper_kib, M1Codec, XzProfile};
+#[cfg(test)]
+use crate::resources::store_seal_task_reserve_kib;
 use pakt_scheduler::OrderedWindow;
 use pakt_spec::error::PaktError;
 use std::sync::Arc;
-
-/// P0-frozen scratch reservation: 64 KiB sample probes (including filtered
-/// sample copies), temporary buffers and small per-task allocations.
-const PROBE_SCRATCH_KIB: u64 = 128;
-/// P0-frozen fixed per-task bookkeeping reserve (frame header, queue slot,
-/// small buffers). Conservatively above the observed steady overhead.
-const FIXED_FRAME_TASK_OVERHEAD_KIB: u64 = 64;
-
-/// P0-frozen per-frame working-memory reservation for the write window.
-///
-/// This is the memory model shared by `WriteOptions::effective_slots` and the
-/// `tuning` planner. It intentionally over-reserves relative to the measured
-/// process peak; the budget limits the sum of in-flight task reservations, not
-/// the process RSS (baseline, manifest, brick buffers and allocator retention
-/// are outside the window). `has_filters` accounts for a full-frame filtered
-/// copy when the filter chain is non-empty; empty chains use the zero-copy
-/// fast path added in P1.
-pub(crate) fn write_task_reserve_kib_parts(
-    codec: M1Codec,
-    max_frame_raw: u32,
-    xz_profile: XzProfile,
-    compete: bool,
-    has_filters: bool,
-) -> u64 {
-    let raw_kib = u64::from(max_frame_raw).div_ceil(1024);
-    let filter_peak_kib = if has_filters {
-        raw_kib.saturating_add(1)
-    } else {
-        0
-    };
-    let output_peak_kib = if compete {
-        raw_kib.saturating_mul(2).saturating_add(4)
-    } else {
-        raw_kib.saturating_add(4)
-    };
-    let codec_workspace_kib =
-        encoder_workspace_upper_kib(codec, max_frame_raw, compete, xz_profile);
-    let allocator_slack_kib = raw_kib.div_ceil(8).saturating_add(16);
-    raw_kib
-        .saturating_add(filter_peak_kib)
-        .saturating_add(output_peak_kib)
-        .saturating_add(codec_workspace_kib)
-        .saturating_add(PROBE_SCRATCH_KIB)
-        .saturating_add(allocator_slack_kib)
-        .saturating_add(FIXED_FRAME_TASK_OVERHEAD_KIB)
-}
-
-pub(crate) fn write_task_reserve_kib(options: &M1PackOptions) -> u64 {
-    write_task_reserve_kib_parts(
-        options.codec,
-        options.max_frame_raw,
-        options.xz_profile,
-        options.compete,
-        !options.filters.is_empty(),
-    )
-}
-
-/// Working-memory reservation for one in-flight STORE brick sealing job.
-///
-/// The worker receives encoded STORE frames, builds the padded brick
-/// plaintext, drops the frames, seals the brick and computes its Merkle leaf.
-/// Peak residency is therefore `frames + plaintext` or `plaintext + payload`,
-/// each bounded by `max_brick_plain`; the reservation covers two whole brick
-/// buffers plus allocator slack and fixed bookkeeping. It intentionally limits
-/// the sum of in-flight task reservations, not process RSS.
-pub(crate) fn store_seal_task_reserve_kib(max_brick_plain: usize) -> u64 {
-    let plain_kib = u64::try_from(max_brick_plain)
-        .unwrap_or(u64::MAX)
-        .div_ceil(1024);
-    let allocator_slack_kib = plain_kib.div_ceil(8).saturating_add(16);
-    plain_kib
-        .saturating_mul(2)
-        .saturating_add(allocator_slack_kib)
-        .saturating_add(FIXED_FRAME_TASK_OVERHEAD_KIB)
-}
 
 /// Pure per-frame encoder used by workers. It must not touch archive state or
 /// external I/O; all mutable encoder state is local to one call.

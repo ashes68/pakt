@@ -2,6 +2,16 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 长期架构收口第一批：资源描述、编码策略、计划路线与流式子模块（2026-12-26，本地实验分支 `experiment/xz-tuning`）
+
+- **范围与边界**：按 `docs/ADR-0001-长期架构边界.md` 执行“一次交付、内部小步”的长期架构收口。不改归档字节/冻结格式/`vectors/v0..v9`/错误码/默认 `threads=1`/CLI 参数/既有公开 API；不拆 `pakt-codec`/`pakt-io` 新 crate，不引入异步运行时/动态插件/异质任务 Permit 账本，未推送/未发版。
+- **资源单一来源**：新增内部 `crates/pakt-engine/src/resources.rs::CodecDescriptor`，统一默认帧上限、显式帧上限收口、编码器工作集与单任务预留公式（冻结值不变：XZ Max 8 MiB 112,858 KiB、XZ Balanced/Fast 80,090 KiB、compete 4 MiB 61,146 KiB、PaktLZ 22,228 KiB、Zstd 23,252 KiB、STORE 封砖 43,600 KiB）；`tuning.rs`、`schedule.rs`、`frame_window.rs`、`archive.rs` 改为消费该描述，删除重复公式。
+- **编码策略分离**：新增内部 `codec_policy.rs`，承接非竞争 PaktLZ/XZ 64 KiB 预检与 STORE 回退、`--compete` 候选生成/样本快速退出/确定性排序/整砖与回读适配验证；`archive.rs` 只保留容器组装与纯编解码调用，`codec.rs`/`paktlz.rs` 不感知归档模式。
+- **规划与执行路线一致**：`schedule.rs` 新增 `WriteSchedule` 与 `write_schedule_from_parts`，`plan_write` 与 `tuning` 共用同一纯 STORE 分类/预留/槽位/预算算术；公开 `ExecutionPlan` 增量新增只读 `route()`、`planned_slots()`、`task_reserve_kib()`、`window_budget_kib()` 与 `ExecutionRoute`（`Sequential`/`FrameParallel`/`StoreSealParallel`/`ReadBrickParallel`/`ReadFrameParallel`），既有字段、`explain()` 与默认行为不变；裸 `ExecutionPlan::sequential` 预留/预算为 0，`plan_execution` 生成的禁用计划也填入该负载的预留/预算。
+- **流式模块拆分**：`stream.rs` 拆出 `stream/manifest.rs`（owned 清单解析/FEC 交叉校验/字典表加载）、`stream/unlock.rs`（解锁/repair 前缀）、`stream/verify.rs`（按序校验核心/FEC/整砖校验）、`stream/read.rs`（`ArchiveReader`/成员流读取/inspect/open）；公共路径仍经 `stream` re-export，`M1StreamingArchive` 写侧状态机留在 `stream.rs` 保持单写者协调。
+- **工程底座**：新增 `docs/ADR-0001-长期架构边界.md` 与 `tools/check_architecture_guards.py`（检查无 `unsafe`、`pakt-scheduler` 仅依赖 `pakt-spec`、默认单线程、`stream` 子模块声明、资源/策略文件存在）。
+- **验证（精简短测）**：`resources` 2 项、`schedule` 3 项、`tuning` 3 项、`frame_window` 4 项、`pakt-scheduler` 11 项、`archive` 编码策略 3 项、`stream` 字节一致/单砖多帧并行 2 项、`tuning_public_api` 6 项、`pakt-conformance` 29 项通过；`cargo fmt --all -- --check`、`cargo clippy -p pakt-engine -p pakt-scheduler --all-targets --offline -- -D warnings`、`python tools/check_architecture_guards.py` 通过。按控制时长要求，未跑 workspace 全量、WSL、fuzz、rustdoc 与性能复测。
+
 ## 调度服务整理：抽离 `pakt-scheduler` 统一有序窗口与执行路线（2026-12-26，本地实验分支 `experiment/xz-tuning`）
 
 - **范围与目标**：解决此前“读写各一套有序窗口实现、执行路线决策分散在 `stream.rs`/`layout.rs`/`pipeline.rs`”的问题。本轮仅整理调度架构与测试，不改冻结格式/`vectors/v0..v9`/错误码/默认 codec 档位过滤加密/CLI 默认 `--threads`/公开 `pakt-engine` API；未推送/未发版。

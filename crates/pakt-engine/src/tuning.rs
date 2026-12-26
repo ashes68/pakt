@@ -21,12 +21,13 @@
 
 use crate::archive::{M1_MAX_DECODER_MEM_KIB, M1_MAX_FRAME_RAW, M2_FAST_MAX_FRAME_RAW};
 use crate::codec::{M1Codec, XzProfile};
-use crate::frame_window::{store_seal_task_reserve_kib, write_task_reserve_kib_parts};
 use crate::pack::PackOptions;
 use crate::pipeline::{
     single_brick_limit_kib, ReadOptions, WriteOptions, DESKTOP_READ_WINDOW_BUDGET_KIB,
     DESKTOP_WRITE_WINDOW_BUDGET_KIB, MAX_READ_SLOTS, MAX_WRITE_SLOTS,
 };
+use crate::resources::{descriptor, store_seal_task_reserve_kib};
+use crate::schedule::{write_schedule_from_parts, WriteRoute};
 use pakt_scheduler::effective_slot_cap;
 use pakt_spec::consts::MAX_BRICK_STORED;
 use pakt_spec::error::{ErrorCode, PaktError};
@@ -219,7 +220,7 @@ impl WorkloadHint {
     /// estimated frame count when `input_bytes` is known. The returned hint is
     /// advisory only; it never modifies `PackOptions`.
     pub fn for_pack(options: &PackOptions, input_bytes: Option<u64>) -> Self {
-        let cap = pack_frame_cap(options.codec, options.compete);
+        let cap = descriptor(options.codec).pack_frame_cap(options.compete);
         let mut hint = Self::new(WorkloadOperation::Pack)
             .with_codec(options.codec)
             .with_compete(options.compete)
@@ -443,6 +444,37 @@ impl PlanReason {
     }
 }
 
+/// Concrete execution route selected by a plan.
+///
+/// Write plans name the exact window that will run: `FrameParallel` for
+/// non-STORE codecs/competition, `StoreSealParallel` for pure STORE. Read
+/// plans use `ReadBrickParallel` when multiple useful bricks are expected and
+/// `ReadFrameParallel` when only one brick is expected; at runtime
+/// `schedule::plan_read` still clamps the route to actual useful brick/run
+/// count without nesting brick and frame parallelism.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionRoute {
+    Sequential,
+    FrameParallel { slots: usize },
+    StoreSealParallel { slots: usize },
+    ReadBrickParallel { slots: usize },
+    ReadFrameParallel { slots: usize },
+}
+
+impl ExecutionRoute {
+    /// Effective worker slots implied by this route (1 for sequential).
+    pub const fn slots(&self) -> usize {
+        match self {
+            Self::Sequential => 1,
+            Self::FrameParallel { slots }
+            | Self::StoreSealParallel { slots }
+            | Self::ReadBrickParallel { slots }
+            | Self::ReadFrameParallel { slots } => *slots,
+        }
+    }
+}
+
 /// Result of [`plan_execution`]: a single-operation concurrency plan.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,6 +484,9 @@ pub struct ExecutionPlan {
     write: WriteOptions,
     reason: PlanReason,
     suggested_xz_profile: Option<XzProfile>,
+    route: ExecutionRoute,
+    task_reserve_kib: u64,
+    window_budget_kib: u64,
 }
 
 impl ExecutionPlan {
@@ -463,6 +498,9 @@ impl ExecutionPlan {
             write: WriteOptions::sequential(),
             reason,
             suggested_xz_profile: None,
+            route: ExecutionRoute::Sequential,
+            task_reserve_kib: 0,
+            window_budget_kib: 0,
         }
     }
 
@@ -483,6 +521,29 @@ impl ExecutionPlan {
 
     pub const fn reason(&self) -> PlanReason {
         self.reason
+    }
+
+    /// Concrete route selected from the same reserve/budget arithmetic the
+    /// runtime scheduler uses. Sequential plans report `Sequential`.
+    pub const fn route(&self) -> ExecutionRoute {
+        self.route
+    }
+
+    /// One-task working-memory reserve used by this plan, in KiB. Zero only for
+    /// the bare [`ExecutionPlan::sequential`] constructor without workload
+    /// context; `plan_execution` always fills the workload-dependent value.
+    pub const fn task_reserve_kib(&self) -> u64 {
+        self.task_reserve_kib
+    }
+
+    /// Effective window budget used by this plan, in KiB.
+    pub const fn window_budget_kib(&self) -> u64 {
+        self.window_budget_kib
+    }
+
+    /// Effective worker slots implied by [`Self::route`] (1 when sequential).
+    pub const fn planned_slots(&self) -> usize {
+        self.route.slots()
     }
 
     /// Advisory XZ profile, only when `allow_encoder_tradeoff == true` and the
@@ -531,8 +592,19 @@ pub fn plan_execution(
     validate_inputs(device, policy)?;
 
     let suggestion = suggested_xz(workload, policy);
+    let reserve_kib = task_reserve_kib(workload);
+    let baseline_budget_kib = match policy.mode {
+        ConcurrencyMode::Fixed {
+            max_inflight_mem_kib: Some(budget),
+            ..
+        } => budget,
+        _ => default_budget_kib(workload.operation),
+    };
+    let budget_kib = effective_budget_kib(device, policy, baseline_budget_kib);
     let sequential = |reason| ExecutionPlan {
         suggested_xz_profile: suggestion,
+        task_reserve_kib: reserve_kib,
+        window_budget_kib: budget_kib,
         ..ExecutionPlan::sequential(reason)
     };
 
@@ -543,15 +615,6 @@ pub fn plan_execution(
         return Ok(sequential(PlanReason::DisabledByPolicy));
     }
 
-    let reserve_kib = task_reserve_kib(workload);
-    let baseline_budget_kib = match policy.mode {
-        ConcurrencyMode::Fixed {
-            max_inflight_mem_kib: Some(budget),
-            ..
-        } => budget,
-        _ => default_budget_kib(workload.operation),
-    };
-    let budget_kib = effective_budget_kib(device, policy, baseline_budget_kib);
     let budget_slots = usize::try_from(budget_kib / reserve_kib.max(1)).unwrap_or(usize::MAX);
 
     match policy.mode {
@@ -579,9 +642,10 @@ pub fn plan_execution(
                 }));
             }
             Ok(enabled_plan(
-                workload.operation,
+                workload,
                 planned,
                 budget_kib,
+                reserve_kib,
                 suggestion,
             ))
         }
@@ -635,9 +699,10 @@ pub fn plan_execution(
                 return Ok(sequential(PlanReason::DisabledByMemory));
             }
             Ok(enabled_plan(
-                workload.operation,
+                workload,
                 planned,
                 budget_kib,
+                reserve_kib,
                 suggestion,
             ))
         }
@@ -691,11 +756,13 @@ fn validate_inputs(device: &DeviceProfile, policy: &ExecutionPolicy) -> Result<(
 }
 
 fn enabled_plan(
-    operation: WorkloadOperation,
+    workload: &WorkloadHint,
     threads: usize,
     budget_kib: u64,
+    reserve_kib: u64,
     suggested_xz_profile: Option<XzProfile>,
 ) -> ExecutionPlan {
+    let operation = workload.operation;
     let read = if operation == WorkloadOperation::Pack {
         ReadOptions::sequential()
     } else {
@@ -706,12 +773,34 @@ fn enabled_plan(
     } else {
         WriteOptions::sequential()
     };
+    let route = if operation == WorkloadOperation::Pack {
+        let schedule = write_schedule_from_parts(is_pure_store_pack(workload), write, reserve_kib);
+        match schedule.route {
+            WriteRoute::Sync => ExecutionRoute::Sequential,
+            WriteRoute::FrameParallel { slots } => ExecutionRoute::FrameParallel { slots },
+            WriteRoute::StoreSealParallel { slots } => ExecutionRoute::StoreSealParallel { slots },
+        }
+    } else if workload.estimated_bricks == Some(1) {
+        ExecutionRoute::ReadFrameParallel { slots: threads }
+    } else {
+        ExecutionRoute::ReadBrickParallel { slots: threads }
+    };
+    let multithreading = route.slots() > 1;
     ExecutionPlan {
-        multithreading: true,
+        multithreading,
         read,
         write,
-        reason: PlanReason::Enabled { threads },
+        reason: if multithreading {
+            PlanReason::Enabled {
+                threads: route.slots(),
+            }
+        } else {
+            PlanReason::DisabledByMemory
+        },
         suggested_xz_profile,
+        route,
+        task_reserve_kib: reserve_kib,
+        window_budget_kib: budget_kib,
     }
 }
 
@@ -811,20 +900,9 @@ fn effective_budget_kib(
     baseline_kib.min(policy_cap).min(device_cap)
 }
 
-fn pack_frame_cap(codec: M1Codec, compete: bool) -> u32 {
-    let mut cap = M1_MAX_FRAME_RAW;
-    if codec == M1Codec::PaktLzHc {
-        cap = cap.min(crate::paktlz::PAKTLZ_HC_MAX_FRAME_RAW as u32);
-    }
-    if compete || matches!(codec, M1Codec::PaktLz | M1Codec::Zstd) {
-        cap = cap.min(M2_FAST_MAX_FRAME_RAW);
-    }
-    cap
-}
-
 fn hint_frame_cap(workload: &WorkloadHint) -> u32 {
     match workload.codec {
-        Some(codec) => pack_frame_cap(codec, workload.compete),
+        Some(codec) => descriptor(codec).pack_frame_cap(workload.compete),
         None if workload.compete => M2_FAST_MAX_FRAME_RAW,
         None => M1_MAX_FRAME_RAW,
     }
@@ -864,8 +942,7 @@ fn task_reserve_kib(workload: &WorkloadHint) -> u64 {
         }
         let codec = workload.codec.unwrap_or(M1Codec::Xz);
         let profile = workload.xz_profile.unwrap_or(XzProfile::Max);
-        write_task_reserve_kib_parts(
-            codec,
+        descriptor(codec).write_task_reserve_kib(
             hint_frame_cap(workload),
             profile,
             workload.compete,
@@ -879,6 +956,7 @@ fn task_reserve_kib(workload: &WorkloadHint) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resources::write_task_reserve_kib_parts;
 
     fn pack_hint(codec: M1Codec, input_bytes: u64) -> WorkloadHint {
         let options = PackOptions {

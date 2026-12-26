@@ -160,6 +160,7 @@
 
 pub mod archive;
 pub mod codec;
+mod codec_policy;
 pub mod control;
 pub mod error;
 pub mod extract;
@@ -182,6 +183,7 @@ pub mod tuning;
 
 mod frame_window;
 mod rand;
+mod resources;
 mod schedule;
 mod seal_window;
 
@@ -232,6 +234,6 @@ pub use stream::{
     VerifiedSummary, VerifiedSummaryEntry,
 };
 pub use tuning::{
-    plan_execution, ConcurrencyMode, DeviceProfile, ExecutionPlan, ExecutionPolicy, PlanReason,
-    StorageClass, WorkloadHint, WorkloadOperation,
+    plan_execution, ConcurrencyMode, DeviceProfile, ExecutionPlan, ExecutionPolicy, ExecutionRoute,
+    PlanReason, StorageClass, WorkloadHint, WorkloadOperation,
 };
