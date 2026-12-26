@@ -2,6 +2,26 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## XZ 编码档位抽离与 `--xz-profile` 实验入口（2026-12-26，本地实验分支）
+
+- **背景与范围**：上一轮剖析确认 `0x11 XZ-PASSTHRU` 当前硬编码为 XZ preset 6（Normal + BT4）、单线程，慢主要来自编码器搜索策略而非 Pakt 容器。本轮在本地分支 `experiment/xz-tuning` 落“系统化改造”第一步：把 XZ 编码档位从函数内常量抽成可配置策略，但**不改变默认行为、不换依赖、不 fork/重写编码器、不启用多线程**。
+- **实现改动**：
+  - `pakt-engine` 根导出新增 `XzProfile`：`Max`（默认 → preset 6，历史逐字节输出不变）、`Balanced`（preset 3）、`Fast`（preset 1）；提供 `parse_cli`/`as_str`/`preset`。`codec.rs` 的 `encode_xz_with_dict_profile` 统一构造 `XzOptions`（单 Block、CRC64、清空 filters、按帧/样本字典），非 XZ codec 不受影响；纯编码器公开辅助函数保持 `XzProfile::Max`。
+  - `PackOptions` / 内部 `M1PackOptions` 新增 `xz_profile: XzProfile`（默认 `Max`），经 `pack_paths`、`PushArchiveWriter`、竞争样本/整帧编码和显式 XZ 路径传递；`PackOptions` 的脱敏 `Debug` 输出新增 `xz_profile`。
+  - CLI `pakt pack` 新增 `--xz-profile <max|balanced|fast>`，只允许与 `--codec xz` 或 `--compete` 同用；非法值、重复、缺值、无关 codec 均返回 `E_ARG`；`pakt pack --help` USAGE 同步。
+- **不变与兼容边界**：所有档位仍写标准单 Block、单 LZMA2、CRC64、无尾部填充的 `.xz` 载荷，`0x11` 帧头/`codec_params`/字典与预算规则/读取端校验均不变；旧归档可读，旧读取端可读新档位归档（标准 XZ 解码）。不新增 codec ID、不改 PZL1 位流、加密、FEC、清单、结构或 `vectors/v0..v9`。默认 `Max` 与既有输出逐字节一致；`--compete` 默认仍是 `Max`，未默认切档；本轮未实现显式 XZ 的不可压样本 STORE 回退，留作后续独立改动。
+- **A/B 实测摘要**（本机 Windows i5-10400，release 新 CLI，`--plaintext --no-progress` 子进程墙钟；每档预热 1 次后连续 3 次取中位，8 MiB 随机为每档单次；合成语料仅作档位筛查，**真实 108 文件媒体语料未复测**）：
+
+  | 语料 / 模式 | `max`（preset 6） | `balanced`（preset 3） | `fast`（preset 1） |
+  | --- | --- | --- | --- |
+  | 16 MiB 源码切片，显式 `--codec xz` | 4.862 s / 595,151 B | 0.567 s / 677,071 B（+13.8%） | 0.389 s / 726,223 B（+22.0%） |
+  | 16 MiB 源码切片，`--compete --xz-profile` | 5.235 s / 1,185,071 B | 0.973 s / 1,348,911 B（+13.8%） | 0.683 s / 1,447,215 B（+22.1%） |
+  | 8 MiB 日志语料，显式 `--codec xz` | 5.429 s / 345,295 B | 0.671 s / 615,631 B（+78.3%） | 0.317 s / 623,823 B（+80.7%） |
+  | 8 MiB 随机数据，显式 `--codec xz` | 3.382 s / 8,397,983 B | 3.400 s / 8,397,983 B | 3.369 s / 8,397,983 B |
+
+  读表要点：可压文本上 preset 3 约 5–9 倍加速，但日志这类高重复语料体积代价可到 +78%，因此不把竞争默认切到快档；随机数据三档耗时与体积几乎相同且相对原始 8,388,608 B 有容器/流开销，再次证明调参不能解决视频/图片/随机等不可压输入，后续仍需靠样本 STORE 快速退出。`--compete` 源码组归档体积包含 4 MiB 帧与竞争帧头开销，均高于显式 XZ 的对应档位但差异比例一致。
+- **验证（精简）**：Windows 上 `cargo fmt --all -- --check`、`cargo check --workspace --all-targets --locked --offline`、定向测试（`codec::tests::xz_profiles_roundtrip_and_default_keeps_legacy_bytes`、`s2_public_api::xz_profiles_pack_roundtrip_through_public_options`、`cli::cli_codec_store_zstd_xz_roundtrip_and_argument_errors`）、release `pakt-cli`/`pakt-conformance` 构建、`pakt-vectors check vectors/v0`–`v9` 全过；两个 fast 归档 `pakt verify` 通过。按控制测试时长要求，本轮**未重跑** workspace 全量测试、`clippy -D warnings`、WSL、rustdoc、MSRV、独立 Python 向量脚本与 fuzz；已本地提交到 `experiment/xz-tuning`，未推送/未发版。
+
 ## `--compete` 竞争编码统一 4 MiB 帧与 64 KiB 样本 STORE 快速退出（2026-12-26，本地开发）
 
 - **问题背景**：旧 `--compete` 的帧上限为 8 MiB，而 PaktLZ FAST 契约限定整帧至多 4 MiB，导致 8 MiB 整帧里的 PaktLZ 候选被直接跳过，实际只有 STORE、Zstd（level 3）与 XZ（preset 6、8 MiB 字典、纯 Rust `lzma_rust2`）参与；并且 64 KiB 样本阶段即使已经看出所有非 STORE 候选都压不过 STORE，旧流程仍会对整帧运行 Zstd/XZ。对已编码的 H.264/HEVC 视频与 JPEG 这类高熵数据，整帧 XZ 代价最大：3 个视频小样（233,837,681 B ≈ 0.218 GiB）5 轮中位 `--compete` 为 92.53 s，而新逻辑非竞争 PaktLZ 为 1.57 s、直接 `--codec store` 为 1.00 s，竞争仅比旧 PaktLZ 多省约 0.61 MiB 却慢约 29 倍。这不算实现违反冻结契约的 bug，但属于竞争策略的设计遗留/体验缺陷。

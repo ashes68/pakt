@@ -8,7 +8,7 @@ use pakt_engine::{
     extract_archive, inspect_archive_source, pack_paths, verify_archive_source_with_options, Codec,
     EngineError, ErrorCode, ExtractFailure, ExtractOptions, ExtractReport, ExtractWarning,
     ExtractedEntry, ExtractedKind, FecParams, FileSource, PackOptions, PackSummary, ReadOptions,
-    Secret, SigningKeyPair,
+    Secret, SigningKeyPair, XzProfile,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -530,5 +530,38 @@ fn paktlz_pack_paths_auto_store_roundtrip_and_dict_auto_mix() {
                 fs::read(src.join(&name)).unwrap()
             );
         }
+    }
+}
+
+#[test]
+fn xz_profiles_pack_roundtrip_through_public_options() {
+    let tmp = TestDir::new("xz-profiles");
+    let input = tmp.path().join("notes.txt");
+    let payload = b"2026-12-26 pakt xz profile roundtrip line\n".repeat(800);
+    fs::write(&input, &payload).unwrap();
+    for profile in [XzProfile::Max, XzProfile::Balanced, XzProfile::Fast] {
+        let archive = tmp.path().join(format!("{}.pakt", profile.as_str()));
+        pack_paths(
+            &archive,
+            std::slice::from_ref(&input),
+            Secret::Plaintext,
+            &PackOptions {
+                codec: Codec::Xz,
+                xz_profile: profile,
+                ..PackOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(verify(&archive, Secret::Plaintext).is_ok());
+        let out = tmp.path().join(format!("out-{}", profile.as_str()));
+        extract_archive(
+            &archive,
+            &out,
+            Secret::Plaintext,
+            &[],
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(out.join("notes.txt")).unwrap(), payload);
     }
 }

@@ -978,9 +978,40 @@ fn cli_codec_store_zstd_xz_roundtrip_and_argument_errors() {
         }
     }
 
+    for profile in ["max", "balanced", "fast"] {
+        let archive = dir.path().join(format!("xz-{profile}.pakt"));
+        let archive_s = archive.to_str().unwrap();
+        let out = run(
+            &[
+                "pack",
+                "-o",
+                archive_s,
+                "--plaintext",
+                "--codec",
+                "xz",
+                "--xz-profile",
+                profile,
+                input_dir.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "xz profile={profile} stderr={}",
+            stderr(&out)
+        );
+        let out = run(&["verify", archive_s, "--plaintext"], &[]);
+        assert!(
+            out.status.success(),
+            "xz profile={profile} stderr={}",
+            stderr(&out)
+        );
+    }
+
     let help = run(&["pack", "--help"], &[]);
     assert!(help.status.success());
     assert!(stdout(&help).contains("--codec <store|paktlz|zstd|xz>"));
+    assert!(stdout(&help).contains("--xz-profile <max|balanced|fast>"));
     assert!(!stdout(&help).contains("paktlz-hc"));
 
     let bad_archive = dir.path().join("bad.pakt");
@@ -1009,6 +1040,48 @@ fn cli_codec_store_zstd_xz_roundtrip_and_argument_errors() {
             input_s,
         ],
         vec!["pack", "-o", bad_s, "--plaintext", input_s, "--codec"],
+        vec![
+            "pack",
+            "-o",
+            bad_s,
+            "--plaintext",
+            "--codec",
+            "xz",
+            "--xz-profile",
+            "ultra",
+            input_s,
+        ],
+        vec![
+            "pack",
+            "-o",
+            bad_s,
+            "--plaintext",
+            "--xz-profile",
+            "fast",
+            input_s,
+        ],
+        vec![
+            "pack",
+            "-o",
+            bad_s,
+            "--plaintext",
+            "--codec",
+            "xz",
+            "--xz-profile",
+            "fast",
+            "--xz-profile",
+            "max",
+            input_s,
+        ],
+        vec![
+            "pack",
+            "-o",
+            bad_s,
+            "--plaintext",
+            "--codec",
+            "xz",
+            "--xz-profile",
+        ],
     ] {
         let out = run(&args, &[]);
         assert_eq!(

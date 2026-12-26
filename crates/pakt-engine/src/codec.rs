@@ -30,9 +30,59 @@ pub const CODEC_WORKSPACE_OVERHEAD_KIB: u32 = 2_048;
 /// Default and maximum XZ LZMA2 dictionary sizes written by this encoder.
 pub const XZ_DEFAULT_DICT_SIZE: u32 = 8 * 1024 * 1024;
 pub const XZ_MAX_DICT_SIZE: u32 = 32 * 1024 * 1024;
-/// Preset used for `0x11` encoding (single block, CRC64, patched dict below).
-const XZ_ENCODER_PRESET: u32 = 6;
+/// Presets used for `0x11` encoding (single block, CRC64, patched dict below).
+const XZ_ENCODER_PRESET_MAX: u32 = 6;
+const XZ_ENCODER_PRESET_BALANCED: u32 = 3;
+const XZ_ENCODER_PRESET_FAST: u32 = 1;
 const XZ_FALLBACK_DICT_SIZE: u32 = 4 * 1024 * 1024;
+
+/// Encoder speed/ratio profile for `0x11 XZ-PASSTHRU` frames.
+///
+/// A profile changes only the encoder parameters; every value emits a
+/// standard single-block, single-stream LZMA2 `.xz` payload with CRC64 and
+/// keeps `0x11` frame headers unchanged. Readers accept all profiles without
+/// any archive-format change. The default is [`XzProfile::Max`], which keeps
+/// the historical `preset 6` byte-for-byte behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum XzProfile {
+    /// Historical default: XZ preset 6 (BT4 normal mode), smallest output.
+    #[default]
+    Max,
+    /// XZ preset 3 (HC4 fast mode), balanced speed and ratio.
+    Balanced,
+    /// XZ preset 1 (HC4 fast mode, shorter nice length), fastest.
+    Fast,
+}
+
+impl XzProfile {
+    /// CLI spelling (`max`, `balanced`, `fast`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Max => "max",
+            Self::Balanced => "balanced",
+            Self::Fast => "fast",
+        }
+    }
+
+    /// Parse a CLI spelling (`max`, `balanced`, `fast`).
+    pub fn parse_cli(value: &str) -> Option<Self> {
+        match value {
+            "max" => Some(Self::Max),
+            "balanced" => Some(Self::Balanced),
+            "fast" => Some(Self::Fast),
+            _ => None,
+        }
+    }
+
+    /// Underlying `lzma-rust2` XZ preset number.
+    pub const fn preset(self) -> u32 {
+        match self {
+            Self::Max => XZ_ENCODER_PRESET_MAX,
+            Self::Balanced => XZ_ENCODER_PRESET_BALANCED,
+            Self::Fast => XZ_ENCODER_PRESET_FAST,
+        }
+    }
+}
 
 const XZ_MAGIC: [u8; 6] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
 const XZ_FILTER_LZMA2: u64 = 0x21;
@@ -163,6 +213,21 @@ pub fn encode_frame_body_with_dict(
     max_frame_raw: u32,
     dict: Option<&[u8]>,
 ) -> Result<Vec<u8>, PaktError> {
+    encode_frame_body_with_dict_profile(codec, raw, max_frame_raw, dict, XzProfile::Max)
+}
+
+/// Encode one frame body with an explicit XZ encoder profile.
+///
+/// Non-XZ codecs ignore `xz_profile`. This is crate-internal: archive
+/// callers select the profile through `PackOptions::xz_profile`, while the
+/// public pure-codec helpers keep their historical `XzProfile::Max` output.
+pub(crate) fn encode_frame_body_with_dict_profile(
+    codec: M1Codec,
+    raw: &[u8],
+    max_frame_raw: u32,
+    dict: Option<&[u8]>,
+    xz_profile: XzProfile,
+) -> Result<Vec<u8>, PaktError> {
     let limit = u64::from(max_frame_raw.min(MAX_FRAME_RAW));
     if raw.is_empty() || raw.len() as u64 > limit {
         return Err(PaktError::new(
@@ -189,7 +254,7 @@ pub fn encode_frame_body_with_dict(
         }
         M1Codec::PaktLzHc => crate::paktlz::encode_hc_with_dict(raw, dict.unwrap_or(&[])),
         M1Codec::Zstd => encode_zstd(raw, max_frame_raw, dict),
-        M1Codec::Xz => encode_xz(raw, max_frame_raw),
+        M1Codec::Xz => encode_xz(raw, max_frame_raw, xz_profile),
     }
 }
 
@@ -225,22 +290,22 @@ fn xz_encoder_dict_size(max_frame_raw: u32) -> u32 {
     dict.min(XZ_MAX_DICT_SIZE)
 }
 
-fn encode_xz(raw: &[u8], max_frame_raw: u32) -> Result<Vec<u8>, PaktError> {
+fn encode_xz(raw: &[u8], max_frame_raw: u32, xz_profile: XzProfile) -> Result<Vec<u8>, PaktError> {
     let dict_size = xz_encoder_dict_size(max_frame_raw);
     let encoded = match xz_first_pass_limit(raw.len() as u64, dict_size) {
-        None => encode_xz_with_dict(raw, dict_size, Vec::new())?,
-        Some(0) => encode_xz_with_dict(raw, XZ_FALLBACK_DICT_SIZE, Vec::new())?,
+        None => encode_xz_with_dict_profile(raw, dict_size, xz_profile, Vec::new())?,
+        Some(0) => encode_xz_with_dict_profile(raw, XZ_FALLBACK_DICT_SIZE, xz_profile, Vec::new())?,
         Some(limit) => {
             let mut output = XzCappedOutput {
                 encoded: Vec::new(),
                 limit,
                 limit_exceeded: false,
             };
-            match encode_xz_with_dict(raw, dict_size, &mut output).map(|_| ()) {
+            match encode_xz_with_dict_profile(raw, dict_size, xz_profile, &mut output).map(|_| ()) {
                 Ok(()) => output.encoded,
                 Err(_) if output.limit_exceeded => {
                     drop(output);
-                    encode_xz_with_dict(raw, XZ_FALLBACK_DICT_SIZE, Vec::new())?
+                    encode_xz_with_dict_profile(raw, XZ_FALLBACK_DICT_SIZE, xz_profile, Vec::new())?
                 }
                 Err(err) => return Err(err),
             }
@@ -297,8 +362,13 @@ impl Write for XzCappedOutput {
     }
 }
 
-fn encode_xz_with_dict<W: Write>(raw: &[u8], dict_size: u32, output: W) -> Result<W, PaktError> {
-    let mut options = XzOptions::with_preset(XZ_ENCODER_PRESET);
+fn encode_xz_with_dict_profile<W: Write>(
+    raw: &[u8],
+    dict_size: u32,
+    xz_profile: XzProfile,
+    output: W,
+) -> Result<W, PaktError> {
+    let mut options = XzOptions::with_preset(xz_profile.preset());
     options.lzma_options.dict_size = dict_size;
     options.check_type = CheckType::Crc64;
     options.block_size = None;
@@ -984,6 +1054,44 @@ mod tests {
     }
 
     #[test]
+    fn xz_profiles_roundtrip_and_default_keeps_legacy_bytes() {
+        let raw = sample();
+        let default_body = encode_frame_body(M1Codec::Xz, &raw, 4 * 1024 * 1024).unwrap();
+        let max_body = encode_frame_body_with_dict_profile(
+            M1Codec::Xz,
+            &raw,
+            4 * 1024 * 1024,
+            None,
+            XzProfile::Max,
+        )
+        .unwrap();
+        assert_eq!(default_body, max_body);
+        for profile in [XzProfile::Max, XzProfile::Balanced, XzProfile::Fast] {
+            let body = encode_frame_body_with_dict_profile(
+                M1Codec::Xz,
+                &raw,
+                4 * 1024 * 1024,
+                None,
+                profile,
+            )
+            .unwrap();
+            let layout = validate_xz_layout(&body).unwrap();
+            assert_eq!(layout.dict_size, u64::from(XZ_FALLBACK_DICT_SIZE));
+            assert_eq!(
+                decode_frame_body(0x11, raw.len() as u64, &body, 24_576).unwrap(),
+                raw
+            );
+        }
+        assert_eq!(XzProfile::default(), XzProfile::Max);
+        assert_eq!(XzProfile::parse_cli("max"), Some(XzProfile::Max));
+        assert_eq!(XzProfile::parse_cli("balanced"), Some(XzProfile::Balanced));
+        assert_eq!(XzProfile::parse_cli("fast"), Some(XzProfile::Fast));
+        assert_eq!(XzProfile::parse_cli("ultra"), None);
+        assert_eq!(XzProfile::Balanced.preset(), 3);
+        assert_eq!(XzProfile::Fast.preset(), 1);
+    }
+
+    #[test]
     fn xz_retry_respects_budget_at_byte_boundaries() {
         let mib = 1024 * 1024;
         let dict = XZ_DEFAULT_DICT_SIZE;
@@ -1011,15 +1119,25 @@ mod tests {
     #[test]
     fn xz_cap_includes_the_final_stream_bytes() {
         let raw = sample();
-        let unbounded = encode_xz_with_dict(&raw, XZ_DEFAULT_DICT_SIZE, Vec::new()).unwrap();
-        assert_eq!(encode_xz(&raw, XZ_DEFAULT_DICT_SIZE).unwrap(), unbounded);
+        let unbounded =
+            encode_xz_with_dict_profile(&raw, XZ_DEFAULT_DICT_SIZE, XzProfile::Max, Vec::new())
+                .unwrap();
+        assert_eq!(
+            encode_xz(&raw, XZ_DEFAULT_DICT_SIZE, XzProfile::Max).unwrap(),
+            unbounded
+        );
         for limit in [unbounded.len() - 1, unbounded.len()] {
             let mut output = XzCappedOutput {
                 encoded: Vec::new(),
                 limit,
                 limit_exceeded: false,
             };
-            let result = encode_xz_with_dict(&raw, XZ_DEFAULT_DICT_SIZE, &mut output);
+            let result = encode_xz_with_dict_profile(
+                &raw,
+                XZ_DEFAULT_DICT_SIZE,
+                XzProfile::Max,
+                &mut output,
+            );
             let fits = limit == unbounded.len();
             assert_eq!(result.is_ok(), fits);
             assert_eq!(output.limit_exceeded, !fits);
@@ -1040,10 +1158,13 @@ mod tests {
                 state as u8
             })
             .collect();
-        let legacy = encode_xz_with_dict(&raw, XZ_DEFAULT_DICT_SIZE, Vec::new()).unwrap();
+        let legacy =
+            encode_xz_with_dict_profile(&raw, XZ_DEFAULT_DICT_SIZE, XzProfile::Max, Vec::new())
+                .unwrap();
         let encoded = encode_frame_body(M1Codec::Xz, &raw, 8 * 1024 * 1024).unwrap();
         let unbounded_fallback =
-            encode_xz_with_dict(&raw, XZ_FALLBACK_DICT_SIZE, Vec::new()).unwrap();
+            encode_xz_with_dict_profile(&raw, XZ_FALLBACK_DICT_SIZE, XzProfile::Max, Vec::new())
+                .unwrap();
         assert_eq!(encoded, unbounded_fallback);
         let whole_brick_kib = |body: &[u8]| {
             let plaintext = (16 + body.len() as u64).div_ceil(4096) * 4096;

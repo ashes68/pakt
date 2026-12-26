@@ -131,6 +131,7 @@ impl<W: Write> PushArchiveWriter<W> {
         let mut pack_options = M1PackOptions {
             name_policy: options.name_policy,
             codec: options.codec,
+            xz_profile: options.xz_profile,
             compete: options.compete,
             content_hash: options.content_hash,
             filters: FilterChain::new(&options.filters)

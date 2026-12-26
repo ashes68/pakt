@@ -2,7 +2,7 @@
 //! archive through the streaming writer and two-phase atomic output.
 
 use crate::archive::{M1PackOptions, Secret, M1_DIR_MODE, M1_FILE_MODE, M2_FAST_MAX_FRAME_RAW};
-use crate::codec::M1Codec;
+use crate::codec::{M1Codec, XzProfile};
 use crate::error::EngineError;
 use crate::fec_writer::FecParams;
 use crate::host;
@@ -37,6 +37,13 @@ pub struct PackOptions {
     /// does not shrink the sample or the complete PaktLZ frame is not strictly
     /// smaller than `STORE` (see [`M1Codec::PaktLz`]).
     pub codec: M1Codec,
+    /// Encoder profile for `0x11 XZ-PASSTHRU` frames (default [`XzProfile::Max`]).
+    ///
+    /// Applies when `codec == M1Codec::Xz` or when `compete` is enabled and
+    /// the XZ candidate is encoded. Changing the profile changes only the
+    /// standard `.xz` encoder search effort; the `0x11` frame header and all
+    /// readers stay compatible. `Max` keeps the historical preset-6 bytes.
+    pub xz_profile: XzProfile,
     /// Per-frame competition across codecs (archives compete in `--compete`).
     ///
     /// Competing archives use 4 MiB data frames (the PaktLZ FAST frame limit)
@@ -67,6 +74,7 @@ impl Default for PackOptions {
     fn default() -> Self {
         Self {
             codec: M1Codec::Store,
+            xz_profile: XzProfile::Max,
             compete: false,
             content_hash: true,
             filters: Vec::new(),
@@ -83,6 +91,7 @@ impl fmt::Debug for PackOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PackOptions")
             .field("codec", &self.codec)
+            .field("xz_profile", &self.xz_profile)
             .field("compete", &self.compete)
             .field("content_hash", &self.content_hash)
             .field("filters", &self.filters)
@@ -273,6 +282,7 @@ pub fn pack_paths_with_control(
     let mut pack_options = M1PackOptions {
         name_policy: options.name_policy,
         codec,
+        xz_profile: options.xz_profile,
         compete: options.compete,
         content_hash: options.content_hash,
         filters: FilterChain::new(&options.filters)

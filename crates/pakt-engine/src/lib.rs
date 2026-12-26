@@ -167,7 +167,7 @@ mod rand;
 pub mod testutil;
 
 pub use archive::{InspectInfo, Secret};
-pub use codec::M1Codec as Codec;
+pub use codec::{M1Codec as Codec, XzProfile};
 pub use control::{CancelToken, OperationControl, ProgressEvent, ProgressObserver, ProgressPhase};
 pub use error::EngineError;
 pub use extract::{

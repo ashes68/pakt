@@ -5,7 +5,10 @@
 //! Empty files use the documented 1-brick layout (manifest brick only), see
 //! `docs/Pakt-M0-勘误-v0.4.2.md`.
 
-use crate::codec::{effective_mem_limit, encode_frame_body_with_dict, M1Codec};
+use crate::codec::{
+    effective_mem_limit, encode_frame_body_with_dict, encode_frame_body_with_dict_profile, M1Codec,
+    XzProfile,
+};
 use crate::layout::{
     assemble_manifest_slices, brick_mem_need_kib_for_encoded_frames, decode_single_frame_raw,
     parse_brick_frames, read_brick_budgeted, read_manifest_bytes, validate_generation_chain,
@@ -623,6 +626,8 @@ pub struct M1PackOptions {
     pub codec: M1Codec,
     /// Pre-compression filter chain applied to data frames in header order.
     pub filters: FilterChain,
+    /// Encoder speed/ratio profile for `0x11` frames (`Max` = legacy preset 6).
+    pub xz_profile: XzProfile,
     /// Opt in to deterministic competition among supported frame encoders.
     pub compete: bool,
     /// Include per-file content hashes in the manifest (D-M2-09 default on).
@@ -638,6 +643,7 @@ impl Default for M1PackOptions {
             name_policy: NAME_POLICY_PORTABLE,
             codec: M1Codec::Store,
             filters: FilterChain::empty(),
+            xz_profile: XzProfile::Max,
             compete: false,
             content_hash: true,
         }
@@ -709,9 +715,31 @@ pub(crate) fn encode_m1_frame_with_dict(
     dict: Option<&[u8]>,
     dict_ref: u64,
 ) -> Result<Vec<u8>, PaktError> {
+    encode_m1_frame_with_dict_profile(
+        codec,
+        raw,
+        max_frame_raw,
+        filters,
+        dict,
+        dict_ref,
+        XzProfile::Max,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_m1_frame_with_dict_profile(
+    codec: M1Codec,
+    raw: &[u8],
+    max_frame_raw: u32,
+    filters: FilterChain,
+    dict: Option<&[u8]>,
+    dict_ref: u64,
+    xz_profile: XzProfile,
+) -> Result<Vec<u8>, PaktError> {
     let mut filtered = raw.to_vec();
     pakt_filters::apply_chain(&filters, &mut filtered)?;
-    let body = encode_frame_body_with_dict(codec, &filtered, max_frame_raw, dict)?;
+    let body =
+        encode_frame_body_with_dict_profile(codec, &filtered, max_frame_raw, dict, xz_profile)?;
     let raw_len = u64::try_from(raw.len()).map_err(|_| format_err("frame raw length overflow"))?;
     let body_len =
         u64::try_from(body.len()).map_err(|_| format_err("frame body length overflow"))?;
@@ -814,13 +842,14 @@ pub(crate) fn encode_data_frame(
         } else {
             (None, 0)
         };
-        encode_m1_frame_with_dict(
+        encode_m1_frame_with_dict_profile(
             candidate.codec,
             bytes,
             options.max_frame_raw,
             candidate.filters,
             dict,
             dict_ref,
+            options.xz_profile,
         )
     };
     let selected = FrameCandidate {
@@ -873,13 +902,14 @@ pub(crate) fn encode_data_frame(
                 // XZ ignores dictionaries here; cap its sample dictionary to
                 // the 64 KiB sample length instead of allocating the full
                 // frame dictionary for every probe.
-                encode_m1_frame_with_dict(
+                encode_m1_frame_with_dict_profile(
                     c.codec,
                     &raw[..SAMPLE],
                     SAMPLE as u32,
                     c.filters,
                     None,
                     0,
+                    options.xz_profile,
                 )?
                 .len()
             } else {
@@ -2382,6 +2412,7 @@ mod tests {
             name_policy: NAME_POLICY_PORTABLE,
             codec: M1Codec::Store,
             filters: FilterChain::empty(),
+            xz_profile: XzProfile::Max,
             compete: false,
             content_hash: false,
         }
