@@ -104,6 +104,9 @@ fn progress_is_tty_auto_for_pipes_and_progress_flag_draws_on_stderr_only() {
     assert!(verify_stderr.contains("verify ["), "{verify_stderr}");
     assert!(verify_stderr.contains("100.0%"), "{verify_stderr}");
     assert!(verify_stderr.contains("bricks"), "{verify_stderr}");
+    assert!(verify_stderr.contains("rate "), "{verify_stderr}");
+    assert!(verify_stderr.contains("elapsed "), "{verify_stderr}");
+    assert!(verify_stderr.contains("eta "), "{verify_stderr}");
     assert!(!verify_stderr.contains("StreamFile"), "{verify_stderr}");
 
     // --no-progress keeps piped stderr empty and stdout unchanged.
@@ -169,6 +172,8 @@ fn progress_is_tty_auto_for_pipes_and_progress_flag_draws_on_stderr_only() {
     assert_eq!(ex_default.stdout, ex_progress.stdout);
     let ex_stderr = String::from_utf8_lossy(&ex_progress.stderr);
     assert!(ex_stderr.contains("100.0%"), "{ex_stderr}");
+    assert!(ex_stderr.contains("elapsed "), "{ex_stderr}");
+    assert!(ex_stderr.contains("eta "), "{ex_stderr}");
 
     // Parameter conflicts and duplicates fail with E_ARG exit 2 before writing.
     let bad_out = dir.join("bad.pakt");

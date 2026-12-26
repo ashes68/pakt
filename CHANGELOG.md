@@ -2,6 +2,12 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## CLI 进度条补齐速率/耗时/ETA（2026-12-26，本地实验分支 `experiment/xz-tuning`）
+
+- **范围与改动**：仅在 `crates/pakt-cli/src/progress.rs` 显示层新增 `ProgressTracker`，依据进度回调的增量与墙钟时间做指数平滑（100 ms 采样阈值、系数 0.4），在原有 ASCII 进度条后追加 `rate … | elapsed … | eta …`。字节阶段显示 `B/s`–`TiB/s`，`verify` 按 `bricks/s`、`repair` stripe 阶段按 `stripes/s`；`eta` 按当前阶段剩余量向上取整到秒，未知显示 `--`。不改 `ProgressEvent`、引擎 API、归档字节、默认 `--threads` 或 `Cargo.lock`，无新依赖/无 `unsafe`。
+- **验证**：`cargo test -p pakt-cli --lib progress` 8 项通过（新增速率/ETA/阶段切换/单次观测测试）；`progress_cancel` 集成测试的 `progress_is_tty_auto_for_pipes_and_progress_flag_draws_on_stderr_only` 通过，并断言 stderr 出现 `rate`/`elapsed`/`eta` 且 stdout 不变。未跑 workspace 全量、WSL、fuzz；未推送/未发版。
+- **文档同步**：`README.md`、`docs/pakt-engine-开发指南-v1.md`（§7.1、修订记录 v1.23）。
+
 ## P4 单砖多帧并行解码 + 冷盘/HDD/网络盘/移动盘读并发自适应（2026-12-26，本地实验分支 `experiment/xz-tuning`）
 
 - **范围与背景**：承接 P3 后用户要求继续推进 P4，并把冷盘、HDD、网络盘、移动盘等慢存储场景纳入 `tuning` Auto 规划。本轮只改读侧解码调度与 `tuning` 规则，不改冻结格式/`vectors/v0..v9`/22 错误码/默认 `threads=1`/CLI 参数/默认 codec 档位过滤加密/`Cargo.lock`，无新依赖/无 `unsafe`；未推送/未发版，Opakt 仍 pin crates.io `0.0.0-preview.2`。

@@ -44,7 +44,7 @@ Set-Content -Path hello.txt -Value 'Hello, Pakt' -Encoding UTF8
 
 实测参考（同机 release、不加密的 `--plaintext`，详细口径见 [CHANGELOG](CHANGELOG.md)）：108 个 H.264/HEVC 视频与 JPEG 图片共约 8.82 GiB 混排时，默认 PaktLZ 打包中位耗时从 **124.5 s 降到 39.2 s（约 3.2 倍，接近纯 `--codec store` 的 37.7 s）**，归档比纯 STORE 小且不比原文件膨胀；另一组 1.54 GiB 视频从 21.1 s 降到 7.3 s（约 2.9 倍）。可压源码的压缩码流和帧头与改动前逐字节一致，只多花 64 KiB 采样预检本身的少量常数时间（240 MiB 纯代码三方交错复测 `pack` 中位：无预检基线约 6.41 s、现版约 6.59 s；早期实现多构造 STORE 候选缓冲带来的额外开销已消除）；少数“前 64 KiB 不可压、后半段略可压”的视频帧会比旧 PaktLZ 略少省一点空间（详见 CHANGELOG）。
 
-长耗时命令（`pack`、`extract`、`verify`、`list`、`sign`、`rekey`、`repair`）在终端 stderr 默认显示进度条，脚本/管道下默认关闭；可用 `--progress` 强制开启（管道下按行输出快照）或 `--no-progress` 强制关闭。按 **Ctrl+C**（Windows 也支持 **Ctrl+Break**）在下一个数据块/条带边界协作取消并退出码 **130**（stderr `pakt: cancelled`），不会发布半成品归档；再按一次会立即强制退出（退出码 130，可能留下 `.pakt-tmp-*` 临时文件需手动清理）。
+长耗时命令（`pack`、`extract`、`verify`、`list`、`sign`、`rekey`、`repair`）在终端 stderr 默认显示进度条，脚本/管道下默认关闭；可用 `--progress` 强制开启（管道下按行输出快照）或 `--no-progress` 强制关闭。进度行同时显示实时平滑速率、已耗时与预计剩余（字节阶段按 `MiB/s` 等字节速率，`verify` 按 `bricks/s`；总量或速率未知时显示 `--`）。按 **Ctrl+C**（Windows 也支持 **Ctrl+Break**）在下一个数据块/条带边界协作取消并退出码 **130**（stderr `pakt: cancelled`），不会发布半成品归档；再按一次会立即强制退出（退出码 130，可能留下 `.pakt-tmp-*` 临时文件需手动清理）。
 
 ## 作为 Rust 库使用（`pakt-engine`）
 
