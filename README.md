@@ -4,7 +4,7 @@
 
 Pakt 是一个离线归档格式与命令行工具：把文件和目录打成单个 `.pakt` 归档，在同一个容器里提供压缩、口令或收件人加密、可验证完整性、可选签名与损坏修复，并对外提供可复用的 Rust 归档引擎。
 
-**当前预览版：`v0.0.0-preview.2`。** [GitHub Release](https://github.com/ashes68/pakt/releases/tag/v0.0.0-preview.2)（源码预发行版，不附二进制）；四个 Rust 库 crate（`pakt-spec` / `pakt-crypto` / `pakt-filters` / `pakt-engine`）的 `0.0.0-preview.2` 已发布到 crates.io。仓库已开源：参考实现采用 MIT 或 Apache-2.0 双许可，规范与文档采用 CC BY 4.0。预览版不是稳定版；请只用可丢弃的数据试用，并保留独立备份。
+**当前预览版：`v0.0.0-preview.2`。** [GitHub Release](https://github.com/ashes68/pakt/releases/tag/v0.0.0-preview.2)（源码预发行版，不附二进制）；四个 Rust 库 crate（`pakt-spec` / `pakt-crypto` / `pakt-filters` / `pakt-engine`）的 `0.0.0-preview.2` 已发布到 crates.io；本地实验分支另抽离了内部调度库 crate `pakt-scheduler`（尚未发布，计划随下一次预览版按顺序发布）。仓库已开源：参考实现采用 MIT 或 Apache-2.0 双许可，规范与文档采用 CC BY 4.0。预览版不是稳定版；请只用可丢弃的数据试用，并保留独立备份。
 
 **[查看预览版报告：功能、风险与验证状态](docs/预览版功能与风险报告-v1.md)**
 
@@ -115,13 +115,14 @@ let read_options = plan.read();
 
 完整可编译调用范例（打包、流式写入、解压、校验与成员流式读取）见 [`crates/pakt-engine/examples/developer_integration.rs`](crates/pakt-engine/examples/developer_integration.rs)；该示例已通过 `cargo clippy -p pakt-engine --example developer_integration -- -D warnings`。
 
-四个库 crate 的职责与发布顺序为：
+库 crate 的职责与发布顺序为（`pakt-scheduler` 为本地新增，尚未发布）：
 
 | crate | 职责 |
 |---|---|
 | [`pakt-spec`](https://crates.io/crates/pakt-spec) | PAKT-1 格式基础类型、常量、错误与布局校验 |
 | [`pakt-crypto`](https://crates.io/crates/pakt-crypto) | 密钥槽、AEAD、签名与 FEC MAC |
 | [`pakt-filters`](https://crates.io/crates/pakt-filters) | 强制预压缩过滤器 |
+| `pakt-scheduler`（本地新增） | 读写共用的有界有序窗口内核、`for_each_ordered` 并行原语与槽位收敛公式 |
 | [`pakt-engine`](https://crates.io/crates/pakt-engine) | 归档读/写/提取/签名/修复/换钥引擎 |
 
 完整 API 契约、安全四态、错误码与扩展维护规则见 **[pakt-engine 开发指南](docs/pakt-engine-开发指南-v1.md)**；只依赖 `pakt-engine` 的独立消费端示例见 [`crates/pakt-engine-smoke`](crates/pakt-engine-smoke)。发布与版本记录见 [变更日志](CHANGELOG.md)。

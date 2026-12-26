@@ -24,10 +24,10 @@ use crate::codec::{M1Codec, XzProfile};
 use crate::frame_window::{store_seal_task_reserve_kib, write_task_reserve_kib_parts};
 use crate::pack::PackOptions;
 use crate::pipeline::{
-    effective_slot_cap, single_brick_limit_kib, ReadOptions, WriteOptions,
-    DESKTOP_READ_WINDOW_BUDGET_KIB, DESKTOP_WRITE_WINDOW_BUDGET_KIB, MAX_READ_SLOTS,
-    MAX_WRITE_SLOTS,
+    single_brick_limit_kib, ReadOptions, WriteOptions, DESKTOP_READ_WINDOW_BUDGET_KIB,
+    DESKTOP_WRITE_WINDOW_BUDGET_KIB, MAX_READ_SLOTS, MAX_WRITE_SLOTS,
 };
+use pakt_scheduler::effective_slot_cap;
 use pakt_spec::consts::MAX_BRICK_STORED;
 use pakt_spec::error::{ErrorCode, PaktError};
 

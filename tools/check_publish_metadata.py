@@ -5,7 +5,7 @@ Requires Python 3.11+ (uses ``tomllib``).
 This is a fast, offline preflight gate. It checks the workspace manifests,
 license/readme copies, and the file list cargo would package. Actual
 `cargo publish` still requires the release token and the bottom-up publication
-order (pakt-spec -> pakt-crypto -> pakt-filters -> pakt-engine).
+order (pakt-spec -> pakt-crypto -> pakt-filters -> pakt-scheduler -> pakt-engine).
 """
 
 from __future__ import annotations
@@ -17,13 +17,14 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PUBLISH_CRATES = ("pakt-spec", "pakt-crypto", "pakt-filters", "pakt-engine")
+PUBLISH_CRATES = ("pakt-spec", "pakt-crypto", "pakt-filters", "pakt-scheduler", "pakt-engine")
 NON_PUBLISH_CRATES = ("pakt-cli", "pakt-conformance", "pakt-fuzz", "pakt-engine-smoke")
 ALLOWED_INTERNAL_DEPS = {
     "pakt-spec": set(),
     "pakt-crypto": {"pakt-spec"},
     "pakt-filters": {"pakt-spec"},
-    "pakt-engine": {"pakt-spec", "pakt-crypto", "pakt-filters"},
+    "pakt-scheduler": {"pakt-spec"},
+    "pakt-engine": {"pakt-spec", "pakt-crypto", "pakt-filters", "pakt-scheduler"},
 }
 REQUIRED_PACKAGE_FILES = {
     "Cargo.toml",

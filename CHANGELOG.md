@@ -2,6 +2,21 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 调度服务整理：抽离 `pakt-scheduler` 统一有序窗口与执行路线（2026-12-26，本地实验分支 `experiment/xz-tuning`）
+
+- **范围与目标**：解决此前“读写各一套有序窗口实现、执行路线决策分散在 `stream.rs`/`layout.rs`/`pipeline.rs`”的问题。本轮仅整理调度架构与测试，不改冻结格式/`vectors/v0..v9`/错误码/默认 codec 档位过滤加密/CLI 默认 `--threads`/公开 `pakt-engine` API；未推送/未发版。
+- **新增 `crates/pakt-scheduler` 库 crate**（仅依赖 `pakt-spec`，`#![forbid(unsafe_code)]`）：
+  - 一套 `Core<J, O>` 有序窗口状态机（队列、固定槽位、`Condvar`、按提交顺序消费、错误顺序、槽位 Drop 守卫、worker panic→`E_FORMAT`、线程拉起失败→`E_LOCAL_BUDGET`）同时支撑两个适配器：`OrderedWindow<J, O>`（owned 持久 worker，写侧 `frame_window`/`seal_window`）与 `for_each_ordered`（scoped 借用并行，读侧 `stream` 与砖内帧解码 `layout`）。
+  - 统一槽位收敛公式 `effective_slot_cap` 迁入本 crate；`ReadOptions`/`WriteOptions`、默认预算与公开访问器仍留在 `pakt-engine::pipeline`，模块路径和公共 API 不变。
+  - crate 内单测 11 项覆盖有序/有界并发、scoped 错误顺序、inline 路径、worker panic、consume 错误停止、拉起失败清理、满/关闭窗口拒绝。
+- **引擎侧整理**：
+  - 删除 `crates/pakt-engine/src/ordered_window.rs`；`frame_window.rs`/`seal_window.rs` 改为 `pakt_scheduler::OrderedWindow` 薄封装；`tuning.rs` 槽位公式改引 `pakt_scheduler::effective_slot_cap`。
+  - 新增内部 `crates/pakt-engine/src/schedule.rs`：`plan_write` 唯一输出 `Sync`/`FrameParallel{slots}`/`StoreSealParallel{slots}`，`plan_read` 唯一输出砖级槽位与砖内帧 worker 并避免嵌套超订阅；`stream.rs` 改为持有/消费 `WriteRoute`/`ReadSchedule`，删除原先分散的 `pure_store_bypass`/`should_parallelize`/`should_parallel_seal` 等判定方法；`layout.rs` 改调 `pakt_scheduler::for_each_ordered`。
+  - `layout.rs` 测试计数器 `PARALLEL_FRAME_DECODES` 改为 `#[cfg(test)]` thread-local，修复并行单测间计数竞态（本次全量单测曾复现，单跑通过，改造后全量通过）。
+- **发布元数据**：`tools/check_publish_metadata.py` 与 README/开发指南已登记 `pakt-scheduler` 为第五个库 crate 及未来发布顺序（`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-scheduler` → `pakt-engine`）；本分支仅本地 path 依赖并更新 `Cargo.lock`，尚未发布到 crates.io。
+- **验证（精简短测）**：`cargo test -p pakt-scheduler` 11 项通过；`cargo test -p pakt-engine --lib` 165 项通过；`cargo test -p pakt-engine --test write_options_public_api` 2 项、`tuning_public_api` 6 项、`storage_scenarios` 2 项通过；`cargo fmt --all` 与 `cargo clippy -p pakt-scheduler -p pakt-engine --all-targets --offline -- -D warnings` 通过。按控制时长要求，未跑 workspace 全量、CLI 长测、WSL、fuzz、rustdoc 与性能复测。
+- **文档同步**：`README.md`、`docs/pakt-engine-开发指南-v1.md`（v1.24：§1 状态、§9 #25、§10.1 模块表、修订记录）、`docs/三编码器统一多线程设计草案-v1.md`（实施进展/模块边界更新）与本 CHANGELOG。
+
 ## CLI 进度条补齐速率/耗时/ETA（2026-12-26，本地实验分支 `experiment/xz-tuning`）
 
 - **范围与改动**：仅在 `crates/pakt-cli/src/progress.rs` 显示层新增 `ProgressTracker`，依据进度回调的增量与墙钟时间做指数平滑（100 ms 采样阈值、系数 0.4），在原有 ASCII 进度条后追加 `rate … | elapsed … | eta …`。字节阶段显示 `B/s`–`TiB/s`，`verify` 按 `bricks/s`、`repair` stripe 阶段按 `stripes/s`；`eta` 按当前阶段剩余量向上取整到秒，未知显示 `--`。不改 `ProgressEvent`、引擎 API、归档字节、默认 `--threads` 或 `Cargo.lock`，无新依赖/无 `unsafe`。

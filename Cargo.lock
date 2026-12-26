@@ -527,6 +527,7 @@ dependencies = [
  "lzma-rust2",
  "pakt-crypto",
  "pakt-filters",
+ "pakt-scheduler",
  "pakt-spec",
  "sha2 0.10.9",
  "structured-zstd",
@@ -554,6 +555,13 @@ dependencies = [
  "pakt-crypto",
  "pakt-engine",
  "pakt-filters",
+ "pakt-spec",
+]
+
+[[package]]
+name = "pakt-scheduler"
+version = "0.0.0-preview.2"
+dependencies = [
  "pakt-spec",
 ]
 

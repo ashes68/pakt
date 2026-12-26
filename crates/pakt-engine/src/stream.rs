@@ -15,16 +15,15 @@ use crate::archive::{
 use crate::codec::{effective_mem_limit, M1Codec};
 use crate::control::{OperationControl, ProgressPhase};
 use crate::fec_writer::{FecParams, FecWriter, FecWriterError};
-use crate::frame_window::{
-    store_seal_task_reserve_kib, write_task_reserve_kib, FrameEncoder, FrameWindow,
-};
+use crate::frame_window::{FrameEncoder, FrameWindow};
 use crate::layout::{
     brick_mem_need_kib_for_encoded_frames, decode_dictionary_frame, decode_single_frame_raw,
     parse_brick_frames_parallel_observed, read_brick_budgeted_with_directory_entry,
     read_brick_header_with_directory_entry, read_manifest_bytes_with_directory,
     validate_generation_chain, validate_static_directory, FrameSpan, ParsedBrick,
 };
-use crate::pipeline::{self, ReadOptions, WriteOptions};
+use crate::pipeline::{ReadOptions, WriteOptions};
+use crate::schedule::{plan_read, plan_write, WriteRoute};
 use crate::seal_window::SealWindow;
 use crate::source::{BrickSource, FileSource};
 use pakt_crypto::brick::{open_brick, seal_brick};
@@ -33,6 +32,7 @@ use pakt_crypto::fec::ParityMacHasher;
 use pakt_crypto::hash::{blake3_hash, sb_mac, KeyedHasher};
 use pakt_crypto::merkle::{leaf_hash, merkle_root, LeafHasher};
 use pakt_crypto::signature::SigningKeyPair;
+use pakt_scheduler::for_each_ordered;
 use pakt_spec::brick::{BrickHeader, BRICK_FLAG_PARITY};
 use pakt_spec::consts::{
     BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, FORMAT_VERSION, KEYSLOT_FIXED_LEN, MAX_BRICK_STORED,
@@ -259,7 +259,7 @@ impl FrameEncoder for PackFrameEncoder {
 pub struct M1StreamingArchive<W: Write> {
     writer: W,
     options: M1PackOptions,
-    write_options: WriteOptions,
+    write_route: WriteRoute,
     frame_window: Option<FrameWindow>,
     seal_window: Option<SealWindow>,
     entries: Vec<M1StreamEntry>,
@@ -377,6 +377,7 @@ impl<W: Write> M1StreamingArchive<W> {
             .map_err(|_| format_err("max_frame_raw overflow"))?;
         let max_brick_plain = usize::try_from(MAX_BRICK_STORED - 16)
             .map_err(|_| format_err("brick size cap overflow"))?;
+        let write_route = plan_write(options, write_options, max_brick_plain);
         if let Some(dict) = &plan.dictionary {
             if dict.is_empty() || dict.len() > max_raw {
                 return Err(format_err(
@@ -427,7 +428,7 @@ impl<W: Write> M1StreamingArchive<W> {
         let archive = Self {
             writer,
             options: *options,
-            write_options,
+            write_route,
             frame_window: None,
             seal_window: None,
             entries: entries.to_vec(),
@@ -488,42 +489,13 @@ impl<W: Write> M1StreamingArchive<W> {
         u64::from(effective_mem_limit(self.options.max_decoder_mem_kib))
     }
 
-    fn pure_store_bypass(&self) -> bool {
-        self.options.codec == M1Codec::Store && !self.options.compete
-    }
-
-    fn frame_parallel_capacity(&self) -> usize {
-        if self.pure_store_bypass() || self.write_options.threads() <= 1 {
-            return 1;
-        }
-        self.write_options
-            .effective_slots(write_task_reserve_kib(&self.options))
-    }
-
-    fn seal_parallel_capacity(&self) -> usize {
-        if !self.pure_store_bypass() || self.write_options.threads() <= 1 {
-            return 1;
-        }
-        self.write_options
-            .effective_slots(store_seal_task_reserve_kib(self.max_brick_plain))
-    }
-
-    fn should_parallelize(&self) -> bool {
-        self.write_options.threads() > 1 && self.frame_parallel_capacity() > 1
-    }
-
-    fn should_parallel_seal(&self) -> bool {
-        self.write_options.threads() > 1 && self.seal_parallel_capacity() > 1
-    }
-
     fn ensure_frame_window(&mut self) -> Result<(), StreamError> {
         if self.frame_window.is_some() {
             return Ok(());
         }
-        let capacity = self.frame_parallel_capacity();
-        if capacity <= 1 {
+        let WriteRoute::FrameParallel { slots } = self.write_route else {
             return Ok(());
-        }
+        };
         let encoder: Arc<dyn FrameEncoder> = Arc::new(PackFrameEncoder {
             options: self.options,
             dict: self
@@ -533,7 +505,7 @@ impl<W: Write> M1StreamingArchive<W> {
             dict_ref: self.dict_ref,
             max_brick_plain: self.max_brick_plain,
         });
-        self.frame_window = Some(FrameWindow::new(capacity, encoder)?);
+        self.frame_window = Some(FrameWindow::new(slots, encoder)?);
         Ok(())
     }
 
@@ -541,11 +513,10 @@ impl<W: Write> M1StreamingArchive<W> {
         if self.seal_window.is_some() {
             return Ok(());
         }
-        let capacity = self.seal_parallel_capacity();
-        if capacity <= 1 {
+        let WriteRoute::StoreSealParallel { slots } = self.write_route else {
             return Ok(());
-        }
-        self.seal_window = Some(SealWindow::new(capacity, &self.dek, self.pad)?);
+        };
+        self.seal_window = Some(SealWindow::new(slots, &self.dek, self.pad)?);
         Ok(())
     }
 
@@ -554,7 +525,7 @@ impl<W: Write> M1StreamingArchive<W> {
         entry_index: usize,
         raw: Vec<u8>,
     ) -> Result<(), StreamError> {
-        if !self.should_parallelize() {
+        if !self.write_route.is_frame_parallel() {
             return self.finalize_frame_sync(entry_index, &raw);
         }
         self.ensure_frame_window()?;
@@ -1030,7 +1001,7 @@ impl<W: Write> M1StreamingArchive<W> {
     }
 
     fn emit_data_brick(&mut self, frames: Vec<Vec<u8>>) -> Result<u64, StreamError> {
-        if self.should_parallel_seal() {
+        if self.write_route.is_store_seal_parallel() {
             self.ensure_seal_window()?;
             let full = self
                 .seal_window
@@ -2416,9 +2387,6 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
         .checked_add(u64::from(sb.manifest_brick_count))
         .ok_or_else(|| format_err("manifest brick range overflow"))?;
     let reserve_kib = u64::from(effective_mem_limit(sb.max_decoder_mem_kib));
-    let slots = options
-        .effective_slots(sb.total_bricks, reserve_kib)
-        .min(brick_count);
     let heavy_brick_count = directory
         .iter()
         .enumerate()
@@ -2432,12 +2400,7 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
     // toward useful brick-level parallelism. When fewer than two data bricks
     // exist (or the window fits one brick), use those threads inside a
     // multi-frame data brick instead of spawning idle brick workers.
-    let brick_workers = slots.min(heavy_brick_count.max(1));
-    let sequential_frame_workers = if options.threads > 1 {
-        options.threads
-    } else {
-        1
-    };
+    let read_schedule = plan_read(options, sb.total_bricks, reserve_kib, heavy_brick_count);
     let mut scan = VerifyScan::new(
         &manifest,
         hash_extents,
@@ -2455,11 +2418,15 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
         manifest_end,
     };
     let mut processed_bytes = 0u64;
-    if options.threads <= 1 || brick_workers <= 1 {
+    if !read_schedule.brick_parallel() {
         for i in 0..sb.total_bricks {
             control.check_pakt()?;
-            let decoded =
-                decode_brick_verified(&verify_context, i, &mut observe, sequential_frame_workers)?;
+            let decoded = decode_brick_verified(
+                &verify_context,
+                i,
+                &mut observe,
+                read_schedule.frame_workers,
+            )?;
             processed_bytes = processed_bytes.saturating_add(decoded.shape.logical_len);
             scan.consume(i, decoded);
             control.emit(
@@ -2471,9 +2438,9 @@ fn verify_archive_core<S: BrickSource + ?Sized>(
             );
         }
     } else {
-        pipeline::for_each_ordered::<BrickJobOutput, _, _, PaktError>(
+        for_each_ordered::<BrickJobOutput, _, _, PaktError>(
             brick_count,
-            brick_workers,
+            read_schedule.brick_slots,
             |job| {
                 let mut ignore = |_phase: VerifyPhase| {};
                 decode_brick_verified(&verify_context, job as u64, &mut ignore, 1)
@@ -2827,13 +2794,10 @@ impl<S: BrickSource> ArchiveReader<S> {
         }
         let dict_table_bytes = dicts_table_bytes(&self.dicts)?;
         let reserve_kib = u64::from(effective_mem_limit(self.sb.max_decoder_mem_kib));
-        let slots = options
-            .effective_slots(self.sb.total_bricks, reserve_kib)
-            .min(runs.len());
         // With a single effective brick run, spend the requested thread count
         // decoding that brick's frames concurrently. With multiple brick runs
         // active, avoid nested parallelism and parallelize at brick level.
-        let frame_workers = if slots > 1 { 1 } else { options.threads.max(1) };
+        let read_schedule = plan_read(options, self.sb.total_bricks, reserve_kib, runs.len());
         let read_context = BrickReadContext {
             source: &self.source,
             sb: &self.sb,
@@ -2844,14 +2808,19 @@ impl<S: BrickSource> ArchiveReader<S> {
         };
         let mut written = 0u64;
         let total_bricks = runs.len() as u64;
-        pipeline::for_each_ordered::<ParsedBrick, _, _, StreamError>(
+        for_each_ordered::<ParsedBrick, _, _, StreamError>(
             runs.len(),
-            slots,
+            read_schedule.brick_slots,
             |job| {
                 let (brick_index, _, _) = runs[job];
                 let directory_entry =
                     read_context.directory[to_usize(brick_index, "brick index overflow")?];
-                decode_reader_brick(&read_context, brick_index, directory_entry, frame_workers)
+                decode_reader_brick(
+                    &read_context,
+                    brick_index,
+                    directory_entry,
+                    read_schedule.frame_workers,
+                )
             },
             |job, parsed| {
                 control.check_pakt()?;
@@ -3344,8 +3313,7 @@ mod tests {
         assert_eq!(info.superblock.total_bricks, 2);
         assert_eq!(info.superblock.manifest_brick_count, 1);
 
-        let before =
-            crate::layout::PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+        let before = crate::layout::parallel_frame_decodes();
         let sequential = verify_archive_source_with_options(
             &source,
             len,
@@ -3354,10 +3322,7 @@ mod tests {
             ReadOptions::sequential(),
         )
         .unwrap();
-        assert_eq!(
-            crate::layout::PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed),
-            before
-        );
+        assert_eq!(crate::layout::parallel_frame_decodes(), before);
         let parallel = verify_archive_source_with_options(
             &source,
             len,
@@ -3368,23 +3333,20 @@ mod tests {
         .unwrap();
         assert_eq!(parallel.merkle_root, sequential.merkle_root);
         assert!(
-            crate::layout::PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed)
-                > before,
+            crate::layout::parallel_frame_decodes() > before,
             "single-data-brick verify must use the intra-brick frame path"
         );
 
         let reader = ArchiveReader::open(&source, len, Secret::Plaintext).unwrap();
         for (index, expected) in payloads.iter().enumerate() {
             let mut out = Vec::new();
-            let before =
-                crate::layout::PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+            let before = crate::layout::parallel_frame_decodes();
             reader
                 .stream_file_with_options(index, &mut out, ReadOptions::new(4, 98_304))
                 .unwrap();
             assert_eq!(&out, expected);
             assert!(
-                crate::layout::PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed)
-                    > before,
+                crate::layout::parallel_frame_decodes() > before,
                 "single-brick member stream must use the intra-brick frame path"
             );
         }

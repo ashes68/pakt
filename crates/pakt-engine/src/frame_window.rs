@@ -1,13 +1,13 @@
 //! Bounded dynamic ordered window and worker pool for parallel frame encoding.
 //!
 //! This module owns the frame-specific contract and memory reservation; the
-//! shared scheduling machinery lives in [`crate::ordered_window`]. It
+//! shared scheduling machinery lives in the `pakt-scheduler` crate. It
 //! deliberately knows nothing about archive state, writers, bricks, or
 //! concrete codecs.
 
 use crate::archive::M1PackOptions;
 use crate::codec::{encoder_workspace_upper_kib, M1Codec, XzProfile};
-use crate::ordered_window::OrderedWindow;
+use pakt_scheduler::OrderedWindow;
 use pakt_spec::error::PaktError;
 use std::sync::Arc;
 
@@ -145,7 +145,7 @@ impl FrameWindow {
         })
     }
 
-    pub(crate) const fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.inner.capacity()
     }
 
@@ -183,7 +183,6 @@ impl FrameWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ordered_window::TEST_FAIL_SPAWN_AT;
     use pakt_spec::error::ErrorCode;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -240,19 +239,6 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Format);
         assert!(error.context.contains("panicked"));
         window.close();
-    }
-
-    #[test]
-    fn spawn_failure_cleans_up_created_workers() {
-        TEST_FAIL_SPAWN_AT.with(|cell| cell.set(Some(1)));
-        let encoder = Arc::new(|raw: &[u8]| Ok(raw.to_vec()));
-        let result = FrameWindow::new(2, encoder);
-        TEST_FAIL_SPAWN_AT.with(|cell| cell.set(None));
-        let error = match result {
-            Ok(_) => panic!("spawn failure was not injected"),
-            Err(error) => error,
-        };
-        assert_eq!(error.code, ErrorCode::LocalBudget);
     }
 
     #[test]

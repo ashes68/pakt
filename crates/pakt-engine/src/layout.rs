@@ -701,8 +701,19 @@ pub enum VerifyPhase {
 const MIN_FRAME_PARALLEL_BYTES: usize = 512 * 1024;
 
 #[cfg(test)]
-pub(crate) static PARALLEL_FRAME_DECODES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static PARALLEL_FRAME_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn parallel_frame_decodes() -> usize {
+    PARALLEL_FRAME_DECODES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn note_parallel_frame_decode() {
+    PARALLEL_FRAME_DECODES.with(|count| count.set(count.get() + 1));
+}
 
 pub(crate) fn parse_brick_frames_observed(
     opened: &[u8],
@@ -891,9 +902,9 @@ fn parse_brick_frames_inner(
     let mut frames: Vec<FrameSpan> = Vec::with_capacity(pending.len());
     if frame_workers > 1 {
         #[cfg(test)]
-        PARALLEL_FRAME_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        note_parallel_frame_decode();
         observe(VerifyPhase::Decode);
-        crate::pipeline::for_each_ordered::<Vec<u8>, _, _, PaktError>(
+        pakt_scheduler::for_each_ordered::<Vec<u8>, _, _, PaktError>(
             pending.len(),
             frame_workers,
             |index| {
@@ -1620,13 +1631,13 @@ mod tests {
         ];
         let plain = multi_frame_plaintext(&frames);
         let sequential = parse_brick_frames(&plain, &sb).expect("sequential");
-        let before = PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+        let before = parallel_frame_decodes();
         let same = parse_brick_frames_parallel_observed(&plain, &sb, &[], 4, &mut |_| {})
             .expect("store only");
         assert_eq!(same.logical, sequential.logical);
         assert_eq!(same.frames, sequential.frames);
         assert_eq!(
-            PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed),
+            parallel_frame_decodes(),
             before,
             "plain STORE copies must not pay worker spawn overhead"
         );
@@ -1669,14 +1680,14 @@ mod tests {
         }
         brick.resize(brick.len().div_ceil(pad) * pad, 0);
         let sequential = parse_brick_frames(&brick, &sb).expect("sequential compressed");
-        let before = PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+        let before = parallel_frame_decodes();
         let parallel = parse_brick_frames_parallel_observed(&brick, &sb, &[], 4, &mut |_| {})
             .expect("parallel compressed");
         assert_eq!(parallel.logical, sequential.logical);
         assert_eq!(parallel.frames, sequential.frames);
         assert_eq!(parallel.logical.len(), 4 * raw.len());
         assert!(
-            PARALLEL_FRAME_DECODES.load(std::sync::atomic::Ordering::Relaxed) > before,
+            parallel_frame_decodes() > before,
             "compressed fixture must exercise the parallel frame path"
         );
     }

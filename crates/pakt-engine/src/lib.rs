@@ -149,7 +149,9 @@
 //!   threads while the coordinator remains the only archive state writer.
 //!   FEC observes data bricks in submission order. For fixed metadata/manifest,
 //!   `threads > 1` produces byte-identical archives to `threads = 1`. The
-//!   desktop write-window budget (256 MiB) and per-task reservations follow
+//!   shared ordered-window core and slot clamp live in the `pakt-scheduler`
+//!   workspace crate; Pakt-specific route selection lives in `schedule.rs`.
+//!   The desktop write-window budget (256 MiB) and per-task reservations follow
 //!   the P0 record in `frame_window.rs`; the pure STORE seal task reserve is
 //!   `store_seal_task_reserve_kib`. This layer does not change codecs,
 //!   profiles, filters, encryption, frozen format/vectors, or error codes.
@@ -179,8 +181,8 @@ pub mod stream;
 pub mod tuning;
 
 mod frame_window;
-mod ordered_window;
 mod rand;
+mod schedule;
 mod seal_window;
 
 #[cfg(any(test, feature = "testutil"))]
