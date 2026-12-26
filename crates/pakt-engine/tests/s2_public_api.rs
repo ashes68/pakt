@@ -5,9 +5,10 @@
 //! behavior, dictionary fallback, password/FEC/signing, and threads.
 
 use pakt_engine::{
-    extract_archive, pack_paths, verify_archive_source_with_options, Codec, EngineError, ErrorCode,
-    ExtractFailure, ExtractOptions, ExtractReport, ExtractWarning, ExtractedEntry, ExtractedKind,
-    FecParams, FileSource, PackOptions, PackSummary, ReadOptions, Secret, SigningKeyPair,
+    extract_archive, inspect_archive_source, pack_paths, verify_archive_source_with_options, Codec,
+    EngineError, ErrorCode, ExtractFailure, ExtractOptions, ExtractReport, ExtractWarning,
+    ExtractedEntry, ExtractedKind, FecParams, FileSource, PackOptions, PackSummary, ReadOptions,
+    Secret, SigningKeyPair,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -119,6 +120,31 @@ fn default_pack_uses_store_and_roundtrips_with_extract() {
         "PaktLz should compress the repetitive payload smaller than STORE"
     );
     verify(&compressed_archive, Secret::Plaintext).unwrap();
+}
+
+#[test]
+fn compete_pack_records_4_mib_frame_limit() {
+    let tmp = TestDir::new("compete-frame-cap");
+    let input = tmp.path().join("input.bin");
+    let payload = b"PAKT_COMPETE_4MIB_FRAME_CAP_PAYLOAD_".repeat(4096);
+    fs::write(&input, payload.as_slice()).unwrap();
+    let archive = tmp.path().join("compete.pakt");
+    let summary = pack_paths(
+        &archive,
+        std::slice::from_ref(&input),
+        Secret::Plaintext,
+        &PackOptions {
+            codec: Codec::Store,
+            compete: true,
+            ..PackOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.logical_input_bytes, payload.len() as u64);
+    let source = FileSource::open(&archive).unwrap();
+    let info = inspect_archive_source(&source, source.len()).unwrap();
+    assert_eq!(info.superblock.max_frame_raw, 4 * 1024 * 1024);
+    verify(&archive, Secret::Plaintext).unwrap();
 }
 
 #[test]

@@ -81,6 +81,11 @@
 //!   not shrink it or the full PaktLZ frame is not strictly smaller than
 //!   `STORE`; frames of at most 64 KiB and the pure `paktlz` encoder functions
 //!   are unchanged.
+//! * Competing archive writing (`compete == true`) uses 4 MiB frames so PaktLZ
+//!   FAST is eligible for every frame alongside ZSTD, XZ and STORE. Frames
+//!   larger than 64 KiB rank candidates on a 64 KiB sample first; when no
+//!   non-STORE candidate beats the STORE sample frame, the frame is written as
+//!   `STORE` without any whole-frame candidate encode.
 //! * [`Codec::PaktLzHc`] is an experimental `0x02` codec retained for decoding
 //!   existing frames and internal experiments. [`Codec::parse_cli`] rejects
 //!   `paktlz-hc`, the CLI does not expose it, and it is excluded from the

@@ -1,10 +1,10 @@
 use pakt_engine::{
-    extract_archive_with_control, pack_paths_with_control, rekey_archive_with_control,
-    repair_keyed_with_control, repair_no_key_with_control, sign_archive_with_control,
-    verify_archive_source_with_control, ArchiveReader, CancelToken, Codec, EngineError, ErrorCode,
-    ExtractOptions, FecParams, MemorySource, OperationControl, PackEntry, PackOptions,
-    ProgressEvent, ProgressObserver, ProgressPhase, PushArchiveWriter, ReadOptions, RekeyOptions,
-    Secret, ShredOldSlots, SignOptions, SigningKeyPair,
+    extract_archive_with_control, inspect_archive_source, pack_paths_with_control,
+    rekey_archive_with_control, repair_keyed_with_control, repair_no_key_with_control,
+    sign_archive_with_control, verify_archive_source_with_control, ArchiveReader, CancelToken,
+    Codec, EngineError, ErrorCode, ExtractOptions, FecParams, MemorySource, OperationControl,
+    PackEntry, PackOptions, ProgressEvent, ProgressObserver, ProgressPhase, PushArchiveWriter,
+    ReadOptions, RekeyOptions, Secret, ShredOldSlots, SignOptions, SigningKeyPair,
 };
 use std::fs;
 use std::io::Cursor;
@@ -457,6 +457,25 @@ fn repair_cancel_removes_temporary_copy_and_keeps_archive() {
         .collect();
     assert_eq!(names, vec!["fec.pakt".to_string()]);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn push_compete_uses_4_mib_frame_limit() {
+    let payload = b"PAKT_PUSH_COMPETE_4MIB_FRAME_LIMIT_".repeat(6000);
+    let entries = [PackEntry::file("data.bin", payload.len() as u64, 0)];
+    let options = PackOptions {
+        codec: Codec::Store,
+        compete: true,
+        ..PackOptions::default()
+    };
+    let bytes = push_archive(&entries, std::slice::from_ref(&payload), &options);
+    let source = MemorySource::new(&bytes);
+    let info = inspect_archive_source(&source, bytes.len() as u64).unwrap();
+    assert_eq!(info.superblock.max_frame_raw, 4 * 1024 * 1024);
+    let reader = ArchiveReader::open(&source, bytes.len() as u64, Secret::Plaintext).unwrap();
+    let mut output = Vec::new();
+    reader.stream_file(0, &mut output).unwrap();
+    assert_eq!(output, payload);
 }
 
 #[test]

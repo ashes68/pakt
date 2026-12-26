@@ -300,7 +300,7 @@ impl<W: Write> M1StreamingArchive<W> {
         if options.max_frame_raw == 0 || options.max_frame_raw > pakt_spec::consts::MAX_FRAME_RAW {
             return Err(format_err("max_frame_raw out of range"));
         }
-        let options = &options.with_hc_frame_cap();
+        let options = &options.with_effective_frame_cap();
         if options.max_decoder_mem_kib == 0 || options.max_decoder_mem_kib > M1_MAX_DECODER_MEM_KIB
         {
             return Err(format_err("max_decoder_mem_kib out of builder range"));

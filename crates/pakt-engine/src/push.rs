@@ -137,7 +137,7 @@ impl<W: Write> PushArchiveWriter<W> {
                 .map_err(|_| EngineError::arg("invalid filter chain"))?,
             ..M1PackOptions::default()
         };
-        if !options.compete && matches!(options.codec, crate::Codec::PaktLz | crate::Codec::Zstd) {
+        if options.compete || matches!(options.codec, crate::Codec::PaktLz | crate::Codec::Zstd) {
             pack_options.max_frame_raw = M2_FAST_MAX_FRAME_RAW;
         }
         let created_ns = host::now_ns();

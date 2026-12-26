@@ -35,7 +35,7 @@
 
 - `pakt-engine` 只向下依赖 `pakt-spec`、`pakt-crypto`、`pakt-filters`（及既有锁定第三方库），**不得依赖 `pakt-cli`**；CI 用 `cargo tree -p pakt-engine --edges normal --locked | grep -q pakt-cli` 断言。
 - `#![forbid(unsafe_code)]`；库代码不新增 `unwrap` / `expect` / `panic!`（测试除外）。
-- CLI 与 Opakt 的差异（默认 codec、退出码、文案）留在调用方：**库默认 `STORE`，CLI `pack` 默认 PaktLZ FAST** 这类双轨由调用方显式选。注意库调用方一旦显式传 `Codec::PaktLz` 且 `compete: false`，归档数据帧层会自动做非竞争 PaktLZ 的大帧 STORE 预检与回退（见 §9 #15），这与纯编码器 `paktlz::encode_fast*` 的逐帧纯 PaktLZ 输出不同。
+- CLI 与 Opakt 的差异（默认 codec、退出码、文案）留在调用方：**库默认 `STORE`，CLI `pack` 默认 PaktLZ FAST** 这类双轨由调用方显式选。注意库调用方一旦显式传 `Codec::PaktLz` 且 `compete: false`，归档数据帧层会自动做非竞争 PaktLZ 的大帧 STORE 预检与回退（见 §9 #15），这与纯编码器 `paktlz::encode_fast*` 的逐帧纯 PaktLZ 输出不同；显式 `compete: true` 时帧上限自动收敛到 4 MiB，且 >64 KiB 帧适用 64 KiB 样本 STORE 快速退出（见 §9 #16）。
 - 冻结字节（`docs/spec-pakt-1.md`、`vectors/v0..v9`、22 个错误码）不因库改造而变。
 
 ---
@@ -189,7 +189,7 @@ fn pack_and_extract(
 要点：
 
 - `pack_paths` 的输出目标是"新建"：目标已存在返回 `E_PATH`；先写同目录 `.pakt-tmp-*` 临时文件，成功 fsync 后才原子 rename，失败自动清理临时文件。
-- 库默认 codec 是 `Store`（与 CLI `pack` 默认 PaktLz FAST 不同）；需要压缩时显式传 `Codec::PaktLz` 等。非 `compete` 且 `PaktLz`/`Zstd` 时自动用 4 MiB 帧上限（对齐 CLI FAST 语义）。
+- 库默认 codec 是 `Store`（与 CLI `pack` 默认 PaktLz FAST 不同）；需要压缩时显式传 `Codec::PaktLz` 等。非 `compete` 且 `PaktLz`/`Zstd` 时自动用 4 MiB 帧上限（对齐 CLI FAST 语义）；`compete: true` 时无论所选 codec 都收敛到 4 MiB 帧上限（见 §9 #16）。
 - `ExtractOptions::default()` 是顺序读（`ReadOptions::sequential()`）；可用 `ReadOptions::with_threads(n)` 启用所选成员的并行读取。
 - 提取失败时 `extract_archive` 返回 `ExtractFailure { error, report }`：`report` 里包含失败前已完成的条目/告警；单个文件不会留下半成品（临时文件自动删除、目标未覆盖）。
 - 不选成员的全量提取先整档 verify（含 Merkle 根）；选成员只校验所选普通文件，不能把部分提取当整档认证。
@@ -461,13 +461,13 @@ pub struct PaktError {
 | 符号 | 签名 / 形态 | 说明 |
 |---|---|---|
 | `EngineError` | `Pakt(PaktError)` / `Io { context: &'static str, source: std::io::Error }` / `Arg(String)` | S2 操作错误；方法 `arg(msg)`、`io(context, source)`、`code() -> Option<ErrorCode>`、`is_io() -> bool`；`From<PaktError>`、`From<StreamError>`、`From<std::io::Error>` |
-| `Codec` | `pakt_engine::Codec`（即 `M1Codec`） | 公开变体 `Store` / `PaktLz` / `Zstd` / `Xz`；`PaktLz` 在非竞争归档写出时对 >64 KiB 数据帧自动做 64 KiB 预检与整帧 STORE 回退（见 §9 #15）；`PaktLzHc`（`0x02`）为实验性变体，CLI 不暴露、不默认、不推荐新归档使用，仅保留 `0x02` 解码与内部实验（见 §9 #14）；`parse_cli(&str)` 只解析 `store` / `paktlz` / `zstd` / `xz`，`paktlz-hc` 返回 `None`；`from_codec_id(0x02)` 仍返回 `PaktLzHc` 以读取既有 `0x02` 帧 |
+| `Codec` | `pakt_engine::Codec`（即 `M1Codec`） | 公开变体 `Store` / `PaktLz` / `Zstd` / `Xz`；`PaktLz` 在非竞争归档写出时对 >64 KiB 数据帧自动做 64 KiB 预检与整帧 STORE 回退（见 §9 #15）；`compete: true` 时归档层统一 4 MiB 帧并适用 >64 KiB 帧的 64 KiB 样本 STORE 快速退出（见 §9 #16）；`PaktLzHc`（`0x02`）为实验性变体，CLI 不暴露、不默认、不推荐新归档使用，仅保留 `0x02` 解码与内部实验（见 §9 #14）；`parse_cli(&str)` 只解析 `store` / `paktlz` / `zstd` / `xz`，`paktlz-hc` 返回 `None`；`from_codec_id(0x02)` 仍返回 `PaktLzHc` 以读取既有 `0x02` 帧 |
 | `FecParams` | 字段 `data_count: u16`、`parity_count: u16`；`FecParams::new(k, r) -> Result<Self, PaktError>`、`validate()` | k∈4..=64，r∈1..=8，k+r<=255 |
 | `FEC_DEFAULT_K` / `FEC_DEFAULT_R` | `16` / `2` | CLI 裸 `--fec` 与库默认推荐值 |
 | `FilterSpec` | re-export 自 `pakt-spec::frame::FilterSpec { id: u8, param: u8 }` | 过滤器链元素；常量在 `pakt-spec::consts::FILTER_ID_*` |
 | `NAME_POLICY_LOOSE` / `NAME_POLICY_PORTABLE` | `0` / `1` | 归档名称策略常量 |
 | `SigningKeyPair` | re-export 自 `pakt-crypto::signature::SigningKeyPair` | `generate()`、`from_file_bytes(&[u8])`、`fingerprint()`；文件生成/加载优先用 `keygen_signing_key`/`read_signing_key`（`PAKSIGN1`，80 B） |
-| `PackOptions` | 字段：`codec: Codec`（默认 `Store`）、`compete: bool`、`content_hash: bool`（默认 `true`）、`filters: Vec<FilterSpec>`、`dict_auto: bool`、`isolate: bool`、`fec: Option<FecParams>`、`name_policy: u8`（默认 portable）、`signing_key: Option<SigningKeyPair>`；`Default` + 脱敏 `Debug`（只显示签名密钥指纹） | 写侧全部选项；后续新增字段走 `Default` 扩展（调用方用 `..Default::default()` 构造）。当 `codec == PaktLz && !compete` 时 >64 KiB 数据帧自动 STORE 预检/回退（见 §9 #15） |
+| `PackOptions` | 字段：`codec: Codec`（默认 `Store`）、`compete: bool`、`content_hash: bool`（默认 `true`）、`filters: Vec<FilterSpec>`、`dict_auto: bool`、`isolate: bool`、`fec: Option<FecParams>`、`name_policy: u8`（默认 portable）、`signing_key: Option<SigningKeyPair>`；`Default` + 脱敏 `Debug`（只显示签名密钥指纹） | 写侧全部选项；后续新增字段走 `Default` 扩展（调用方用 `..Default::default()` 构造）。当 `codec == PaktLz && !compete` 时 >64 KiB 数据帧自动 STORE 预检/回退（见 §9 #15）；`compete` 时统一 4 MiB 帧并适用 >64 KiB 帧样本 STORE 快速退出（见 §9 #16） |
 | `PackSummary` | `archive_len`、`entry_count`、`total_bricks`、`data_bricks`、`manifest_brick`、`manifest_brick_count`、`logical_input_bytes`、`merkle_root`、`dictionary_bytes`、`dict_auto_fallback: Option<&'static str>`、`signed: bool` | 成功打包摘要；`dict_auto_fallback` 供调用方转发回退原因 |
 | `pack_paths` | `fn(out_path: &Path, inputs: &[impl AsRef<Path>], secret: Secret<'_>, options: &PackOptions) -> Result<PackSummary, EngineError>` | 收集路径（排序、NFC/loose、拒 symlink）、可选 dict auto 训练/FEC/签名，流式写入并原子发布；目标已存在 `E_PATH` |
 | `pack_paths_with_control` | 同 `pack_paths` 加 `control: OperationControl<'_>` | S4 受控路径打包：每 1 MiB 读取块检查取消并发 `Pack` 事件；取消清理临时文件、不创建目标 |
@@ -480,7 +480,7 @@ pub struct PaktError {
 | `ExtractFailure` | `{ error: EngineError, report: ExtractReport }`；`Display`/`Error` | 失败与已完成的条目/告警（单文件不留半成品） |
 | `extract_archive` | `fn(archive_path: &Path, dest_dir: &Path, secret: Secret<'_>, members: &[String], options: &ExtractOptions) -> Result<ExtractReport, ExtractFailure>` | 全量/选成员提取；安全路径、Windows loose 碰撞检查、不覆盖、同目录临时文件 + 原子 rename、mtime/mode 告警 |
 
-> 库默认值 vs CLI 默认值：`PackOptions::default()` 的 `codec` 是 `Store`；CLI `pack` 无 `--codec` 且无 `--compete` 时用 `PaktLz`（4 MiB FAST 帧），`--compete` 缺省 codec 为 `Store`。库在 `!compete` 且 `PaktLz`/`Zstd` 时与 CLI 一样把 `max_frame_raw` 设为 `M2_FAST_MAX_FRAME_RAW`（4 MiB）。
+> 库默认值 vs CLI 默认值：`PackOptions::default()` 的 `codec` 是 `Store`；CLI `pack` 无 `--codec` 且无 `--compete` 时用 `PaktLz`（4 MiB FAST 帧），`--compete` 缺省 codec 为 `Store`。库在 `!compete` 且 `PaktLz`/`Zstd` 时与 CLI 一样把 `max_frame_raw` 设为 `M2_FAST_MAX_FRAME_RAW`（4 MiB）；`compete: true` 时同样把有效 `max_frame_raw` 收敛到 4 MiB（见 §9 #16）。
 >
 > `pack_paths` 是路径打包入口（内部复用 `M1StreamingArchive` 的 `begin_file`/`push_file_chunk`/`end_file`）；不需要输入路径的调用方使用 §6.10 的公开 `PushArchiveWriter`，两者写入的归档格式一致。
 >
@@ -571,7 +571,7 @@ pub struct PaktError {
 | `pakt verify ARCHIVE [--threads N] [--expect-root] [--trust]` | `verify_archive_source_with_options` | 根/指纹解析、`--trust` 信任判定、退出码、文本 |
 | `pakt list ARCHIVE` | `ArchiveReader::open` + `entries()` | 输出格式 |
 | `pakt extract ARCHIVE -C DIR MEMBER...` | `extract_archive`（安全 join、Windows loose 碰撞、原子写、mtime/mode 告警、`ExtractReport`） | 参数/口令解析、报告逐条打印、退出码 |
-| `pakt pack` | `pack_paths` + `PackOptions`（CLI 填默认 codec：无 `--compete` 时 `PaktLz` FAST 4 MiB；无 `--codec` 且 `--compete` 时 `Store`） | 参数解析、`--dedupe` no-op/冲突、`--dict auto` 回退 stderr 文案、stdout |
+| `pakt pack` | `pack_paths` + `PackOptions`（CLI 填默认 codec：无 `--compete` 时 `PaktLz` FAST 4 MiB；无 `--codec` 且 `--compete` 时 `Store`；竞争模式统一 4 MiB 帧并启用 >64 KiB 帧样本 STORE 快速退出，见 §9 #16） | 参数解析、`--dedupe` no-op/冲突、`--dict auto` 回退 stderr 文案、stdout |
 | `pakt repair` / `pakt rekey` / `pakt sign` | `repair_no_key` / `repair_keyed`（`RepairOutcome`/`RepairMode`）、`rekey_archive`（`RekeyOptions`/`ShredOldSlots`）、`sign_archive`（`SignOptions`/`SignSummary`） | 参数解析与选项冲突、`--confirm`/`--no-key` 安全闸、密码文件读取、同路径参数检查顺序、无信息回显的报错、不可逆/降级警告、stdout/退出码 |
 | `pakt keygen` / `pakt sign-keygen` | `keygen_identity` / `keygen_signing_key`（`IdentityKeySummary`/`SigningKeySummary`） | 参数解析、重复/缺值/未知选项、stdout 公钥或指纹、退出码映射 |
 | 密钥文件加载（`--identity`/`--sign-key`/`--old-identity` 等） | `read_identity_key` / `read_signing_key` | 参数解析与口令文件/`PAKT_PASSWORD` 规则、CLI 退出码 |
@@ -656,9 +656,13 @@ pub struct PaktError {
 13. **密钥文件 API（API 化补遗）的边界**：`keygen_identity`/`keygen_signing_key` 每次只生成一对文件，不做跨文件事务——并发读取方可能在可选侧文件出现前先看到私钥文件；若侧文件写出失败会删除本次私钥文件，但不会回滚调用方并发观察。POSIX 权限设为 `0600`/`0644`，不宣称 Windows ACL、加密磁盘或防内存窃取；不实现 KMS/硬件槽/口令派生。`read_identity_key`/`read_signing_key` 的 symlink 与非普通文件检查是检查时点判断（TOCTOU 边界由宿主文件系统权限负责），不替代受控目录权限。库不提供"只返回内存私钥、不落盘"的生成 API（避免扩大私钥暴露面；确有内存密钥需求时另行评审新增 API）。
 14. **`Codec::PaktLzHc` 是实验性公开变体，不是推荐编码器**：`0x02` 编码器 2026-12-25 已实现于 engine 内部并在 PZL1 主语料上未通过竞争门槛（帧体比 XZ4 大 1.48%，整档大 3.05%，未达解码吞吐验收），因此 CLI `pack`/`bench` 隐藏该入口，`Codec::parse_cli("paktlz-hc")` 返回 `None`。为保持 `0x02` 解码兼容与内部实验，枚举变体与 `from_codec_id(0x02)` 保留；库调用方显式选择 `PackOptions { codec: Codec::PaktLzHc, .. }` 仍可生成 `0x02` 归档，但不受推荐/默认/稳定性承诺保护，不应写入新数据流程。默认与竞速路径保持 `Store`/`PaktLz`/`Zstd`/`Xz` 不变。
 15. **非竞争 `Codec::PaktLz` 的归档层 STORE 预检与回退（2026-12-26）**：调用 `pack_paths`（含 `*_with_control`）或 `PushArchiveWriter`（或内部内存构建器）传入 `codec: Codec::PaktLz` 且 `compete: false` 时，`>64 KiB` 的数据帧（含固实组帧）先取前 64 KiB（应用相同 `filters` 与 `dict`）做 PaktLZ 预检：压缩体不小于 64 KiB 就直接写 `STORE` 帧、跳过整帧 PaktLZ 编码；预检通过后，只有完整 PaktLZ 编码帧严格小于完整 `STORE` 帧才保留 PaktLZ（平局归 `STORE`）。预检/整帧的精确规则与动机见 [M3 勘误](Pakt-M3-勘误-v0.3.md) E-M3-01.2.1。调用方需知：
-    - `<=64 KiB` 小帧、库默认 `Codec::Store`、`Store`/`Zstd`/`Xz`/`PaktLzHc`、`compete: true`、以及纯编码器函数 `paktlz::encode_fast*` / CLI `bench codec` 均**完全不变**（`pakt bench codec` 与内部编码器 Oracle 衡量的仍是纯 PaktLZ 编码器本身）。`PackOptions` 不新增字段，公开函数签名不变。
+    - `<=64 KiB` 小帧、库默认 `Codec::Store`、`Store`/`Zstd`/`Xz`/`PaktLzHc`、以及纯编码器函数 `paktlz::encode_fast*` / CLI `bench codec` 均**完全不变**（`pakt bench codec` 与内部编码器 Oracle 衡量的仍是纯 PaktLZ 编码器本身）。`PackOptions` 不新增字段，公开函数签名不变。#15 最初记录时写作完全不变的 `compete: true` 已由同日后续的 §9 #16 调整（4 MiB 帧 + 样本 STORE 快速退出），不再保持旧的 8 MiB 竞争行为。
     - 回退帧是标准 `STORE` 帧（`codec_id=0x00`、`filter_count=0`、`dict_ref=0`），砖内可同时含 `0x01` 与 `0x00` 帧（格式原生支持，`--compete` 即混合 codec）；`META.tier_id` 仍为 `1`（策略档位标签），读取端按每帧帧头 `codec_id` 分派，旧版 `pakt` 或其他 PAKT-1 实现可正常读取（不存在读取端版本兼容门槛，双向兼容：新读旧归档不变，旧读新归档也不变）。需要纯 STORE 位流给外部只支持固定 codec 的工具看时，显式传 `--codec store`（纯 `STORE` 归档不经过回退逻辑）。
-    - 整个归档全落 `STORE` 回退时，分帧/砖切分粒度仍是 PaktLZ 的 `max_frame_raw`（CLI 4 MiB），因此整包字节可能比 `--codec store`（8 MiB 帧）略高（多出的砖对齐/头开销，按 4096 B 对齐填充估算约 +0.05% 量级的容器侧上限），但**帧体无压缩膨胀**，且打包耗时接近 `STORE`、提取/校验也不用为压不动的帧跑 PaktLZ 解码。若前端针对纯视频集合想极致省时省容器开销，可自行提示用户选 `Codec::Store`（不建议纯视频开 `compete: true`：实测小样视频 `--compete` 比新 PaktLZ 慢约 59 倍，体积仅多省约 0.3%）。
+    - 整个归档全落 `STORE` 回退时，分帧/砖切分粒度仍是 PaktLZ 的 `max_frame_raw`（CLI 4 MiB），因此整包字节可能比 `--codec store`（8 MiB 帧）略高（多出的砖对齐/头开销，按 4096 B 对齐填充估算约 +0.05% 量级的容器侧上限），但**帧体无压缩膨胀**，且打包耗时接近 `STORE`、提取/校验也不用为压不动的帧跑 PaktLZ 解码。若前端针对纯视频集合想极致省时省容器开销，可自行提示用户选 `Codec::Store`；`compete: true` 自 §9 #16 起已对不可压视频做样本 STORE 快速退出（不会再像旧版那样慢几十倍），但纯视频仍以 `Codec::Store` 为最短路径，可压混合内容才更适合竞争模式。
+16. **竞争模式统一 4 MiB 帧与 64 KiB 样本 STORE 快速退出（2026-12-26）**：调用 `pack_paths`（含 `*_with_control`）、`PushArchiveWriter` 或内部内存构建器传入 `compete: true` 时，有效 `max_frame_raw = min(调用方上限, 4 MiB)`：`M2_FAST_MAX_FRAME_RAW` 同时是 `pack.rs`/`push.rs` 的显式设置值和其他入口 `with_effective_frame_cap` 的收敛值；原有输入上界 ≤8 MiB 与 24 MiB 预算校验保留。这样 PaktLZ FAST（整帧 ≤4 MiB）在每帧都成为合法候选，不再被 8 MiB 帧上限跳过。对 `raw.len() > 65,536` 的数据帧：先编码所有非 STORE 候选的 64 KiB 样本帧（含空过滤链与显式 `filters`，字典只给匹配 codec；XZ 样本按 65,536 B 样本上限使用 64 KiB 字典，避免每帧分配 4 MiB 整帧字典），与无过滤 STORE 样帧比较完整帧字节长度；若所有非 STORE 候选均 `>= STORE` 样帧（平局归 STORE），候选集直接收为 `[store]`，只生成/复验完整 STORE 帧，不再整帧运行 PaktLZ/Zstd/XZ。若有候选严格胜出，仍沿用原规则（样本排名前两的非 STORE 候选 + STORE 做整帧实测、预算检查、解码往返复验与 tie-break）。≤64 KiB 帧仍全候选实测；样本编码错误按原错误上报。精确规则、兼容边界、测试与合成基准见 [M3 勘误](Pakt-M3-勘误-v0.3.md) E-M3-01.2.2 与 [CHANGELOG](../CHANGELOG.md)。调用方需知：
+    - 这是 `compete: true` 归档布局/字节的有意变更：与旧版 8 MiB 竞争归档相比，同样输入在相同 META/固定随机源下不再逐字节相同（但仍确定性可复现）；旧版 8 MiB 竞争归档仍可读，冻结 `vectors/v0..v9` 不涉及竞争归档、逐字节不变。
+    - 非竞争路径（含 E-M3-01.2.1 的 PaktLZ 预检/回退）不变；`META.tier_id=2`、候选集合、各帧 `codec_id`/`codec_params`/过滤链记录、`--dict auto` 归属、固实组/FEC/签名/加密均不变；纯编码器函数与 `pakt bench codec` 不变；`PackOptions` 不新增字段、公开函数签名不变、无新依赖、22 个错误码与 `Cargo.lock` 不变。
+    - XZ 在竞争中的单帧最大上下文/字典随 4 MiB 帧上限由旧版 8 MiB 降到 4 MiB，可压数据的竞争收益可能略小于旧版；容器砖数因帧粒度减半而略增。旧版 `--compete` 在 3 视频小样（223 MiB）上中位 92.5 s 的异常耗时代价已消除；合成 64 MiB 随机数据的 `--compete` 中位约 0.53 s（`--codec store` 约 0.335 s），真实 108 文件规模尚未本轮复测。
 
 ---
 
@@ -758,7 +762,7 @@ cargo run --release --locked --offline -p pakt-conformance --bin pakt-vectors --
 .venv\Scripts\python.exe tools\check_publish_metadata.py --allow-dirty                # 发布元数据/文件清单预检
 ```
 
-- WSL Ubuntu-26.04 工作副本同样跑一遍（含 `cfg(unix)` 用例；最近一次 Windows 全量实测 **402** 项通过，WSL 最近一次全量实测 **407** 项——WSL 那次尚未包含后加在 `archive.rs` 的 1 个非 `cfg` 门控通用测试，以各自 `cargo test --workspace --locked` 实测为准）。跨平台共用同一工作树时用独立 `CARGO_TARGET_DIR`（如 `$HOME/pakt-target-wsl`），避免覆盖对方平台的 `target/` 产物。
+- WSL Ubuntu-26.04 工作副本同样跑一遍（含 `cfg(unix)` 用例；最近一次 Windows 全量实测 **405** 项通过，WSL 最近一次全量实测 **407** 项——WSL 那次尚未包含后加在 `archive.rs` 的通用测试与竞争模式新增用例，以各自 `cargo test --workspace --locked` 实测为准）。跨平台共用同一工作树时用独立 `CARGO_TARGET_DIR`（如 `$HOME/pakt-target-wsl`），避免覆盖对方平台的 `target/` 产物。
 - 改了 `.github/workflows/ci.yml`：`actionlint .github/workflows/ci.yml`。
 - 本地 `git diff --check`。
 - 改动发布相关 manifest/README/许可证时跑 `tools/check_publish_metadata.py`（CI 的 "Publish metadata preflight (library crates)" 步骤自动执行；该步骤依赖前面 Clippy 已拉取的锁文件依赖，不访问 crates.io 索引）。
@@ -829,3 +833,4 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 | v1.11 | 2026-12-25 | 仓库由私有转为公开（开源）；更新当前仓库可见性与外部发布形态说明为公开仓库口径，代码、API、版本与 crates.io 包不变。 |
 | v1.12 | 2026-12-25 | 公开文档精简：移除内部过程文档引用与路径，参考文档改为公开核心文档；扩展门禁中的内部进度/backlog/bench-results 改为“内部维护记录（不随公开仓库发布）”；同步发布状态与历史条目链接。 |
 | v1.13 | 2026-12-26 | 非竞争 `Codec::PaktLz` 数据帧层对 `>64 KiB` 帧增加 64 KiB 预检与整帧 STORE 回退（平局归 STORE）：补充 §1 架构约束、§6.6 `Codec`/`PackOptions` 说明与 §9 #15（含 `tier_id` 与混合 codec 帧兼容口径、容器砖粒度开销边界）；`<=64 KiB` 小帧、纯编码器函数/`bench codec`、库默认 `Store`、`--compete`、PZL1 位流、`vectors/v0..v9`、公开选项字段与依赖不变。同步 M2 勘误 E-M2-11 补充说明与 M3 勘误 E-M3-01.2.1；§11.1 测试基线更新（首个提交 Windows 401 / WSL 407，同日追加 STORE 候选零分配帧长比较 `store_frame_encoded_len` 后 Windows 全量实测 402 项通过，编码决策与输出字节不变）；A/B 与三方复测摘要记入 [CHANGELOG](../CHANGELOG.md)。 |
+| v1.14 | 2026-12-26 | 竞争模式改为统一 4 MiB 帧（使 PaktLZ FAST 在每帧参与竞争）并对 `>64 KiB` 帧增加 64 KiB 样本 STORE 快速退出（平局归 STORE）：补充 §1 架构约束、§4 包/写侧上限说明、§6.6 `Codec`/`PackOptions` 与 §9 #16；同步 M2 勘误 E-M2-04.1 追加、M3 勘误 E-M3-01.2.2、README、预览风险报告、CLI `pack` USAGE 与 CHANGELOG；非竞争路径、纯编码器/`bench codec`、PZL1 位流、`vectors/v0..v9`、公开选项字段与依赖不变。§11.1 测试基线更新为 Windows 405 项通过（本轮未重跑 WSL 全量）。 |

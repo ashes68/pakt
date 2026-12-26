@@ -55,11 +55,13 @@ pub enum M1Codec {
     /// passes, PaktLZ is kept only when its complete encoded frame is strictly
     /// smaller than the `STORE` frame (ties prefer `STORE`).
     ///
-    /// Data frames of at most 64 KiB, `compete == true` (`--compete`), other
-    /// codecs, and pure codec entry points (`paktlz::encode_fast*`,
-    /// `pakt bench codec`) are unchanged. The PZL1 bitstream and `META.tier_id`
-    /// (`1`, policy label) are unchanged; readers dispatch each frame by its
-    /// own frame-header `codec_id`.
+    /// Data frames of at most 64 KiB, other codecs, and pure codec entry points
+    /// (`paktlz::encode_fast*`, `pakt bench codec`) are unchanged. Competing
+    /// archives (`compete == true`) use their own 4 MiB frame limit and 64 KiB
+    /// sample fast-exit rule: when no non-STORE candidate beats STORE on the
+    /// sample, the frame is written as STORE without whole-frame encodes. The
+    /// PZL1 bitstream and `META.tier_id` (`1`, policy label) are unchanged;
+    /// readers dispatch each frame by its own frame-header `codec_id`.
     PaktLz,
     /// Experimental PaktLZ-HC encoder (PAKT-1 codec id `0x02`).
     ///

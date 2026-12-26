@@ -38,6 +38,12 @@ pub struct PackOptions {
     /// smaller than `STORE` (see [`M1Codec::PaktLz`]).
     pub codec: M1Codec,
     /// Per-frame competition across codecs (archives compete in `--compete`).
+    ///
+    /// Competing archives use 4 MiB data frames (the PaktLZ FAST frame limit)
+    /// so PaktLZ, ZSTD, XZ and STORE are all eligible for every full frame.
+    /// Frames larger than 64 KiB first rank candidates on their 64 KiB prefix;
+    /// when no non-STORE candidate beats the STORE sample frame, the frame is
+    /// written as STORE without encoding any whole-frame candidate.
     pub compete: bool,
     /// Store per-entry BLAKE3 content hashes (default `true`).
     pub content_hash: bool,
@@ -273,7 +279,7 @@ pub fn pack_paths_with_control(
             .map_err(|_| EngineError::arg("invalid filter chain"))?,
         ..M1PackOptions::default()
     };
-    if !options.compete && matches!(codec, M1Codec::PaktLz | M1Codec::Zstd) {
+    if options.compete || matches!(codec, M1Codec::PaktLz | M1Codec::Zstd) {
         pack_options.max_frame_raw = M2_FAST_MAX_FRAME_RAW;
     }
     let dictionary_bytes = plan.dictionary.as_ref().map_or(0, Vec::len);

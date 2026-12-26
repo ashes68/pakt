@@ -653,17 +653,20 @@ impl M1PackOptions {
         }
     }
 
-    pub(crate) fn with_hc_frame_cap(self) -> Self {
+    /// Apply the effective per-frame raw cap for modes whose frame limit is
+    /// lower than the 8 MiB M1 default: experimental PaktLZ-HC frames cap at
+    /// `PAKTLZ_HC_MAX_FRAME_RAW`, and competition frames cap at the 4 MiB
+    /// PaktLZ FAST frame limit so PaktLZ remains eligible for every frame.
+    pub(crate) fn with_effective_frame_cap(mut self) -> Self {
         if self.codec == M1Codec::PaktLzHc {
-            Self {
-                max_frame_raw: self
-                    .max_frame_raw
-                    .min(crate::paktlz::PAKTLZ_HC_MAX_FRAME_RAW as u32),
-                ..self
-            }
-        } else {
-            self
+            self.max_frame_raw = self
+                .max_frame_raw
+                .min(crate::paktlz::PAKTLZ_HC_MAX_FRAME_RAW as u32);
         }
+        if self.compete {
+            self.max_frame_raw = self.max_frame_raw.min(M2_FAST_MAX_FRAME_RAW);
+        }
+        self
     }
 
     pub(crate) fn validate_competition(&self) -> Result<(), PaktError> {
@@ -673,7 +676,7 @@ impl M1PackOptions {
                 || self.max_decoder_mem_kib != M1_MAX_DECODER_MEM_KIB)
         {
             return Err(format_err(
-                "competition requires at most 8 MiB frames and the 24 MiB budget",
+                "competition input requires max_frame_raw <= 8 MiB (effective compete frames are capped to 4 MiB) and the 24 MiB budget",
             ));
         }
         Ok(())
@@ -866,13 +869,37 @@ pub(crate) fn encode_data_frame(
     if raw.len() > SAMPLE {
         let mut ranked = Vec::new();
         for c in candidates.into_iter().filter(|c| c.codec != M1Codec::Store) {
-            let size = encode(c, &raw[..SAMPLE])?.len();
+            let size = if c.codec == M1Codec::Xz {
+                // XZ ignores dictionaries here; cap its sample dictionary to
+                // the 64 KiB sample length instead of allocating the full
+                // frame dictionary for every probe.
+                encode_m1_frame_with_dict(
+                    c.codec,
+                    &raw[..SAMPLE],
+                    SAMPLE as u32,
+                    c.filters,
+                    None,
+                    0,
+                )?
+                .len()
+            } else {
+                encode(c, &raw[..SAMPLE])?.len()
+            };
             ranked.push((c, size));
         }
-        ranked.sort_by(|(a, a_size), (b, b_size)| a.cmp(*a_size, *b, *b_size));
-        candidates = std::iter::once(store)
-            .chain(ranked.into_iter().take(2).map(|(c, _)| c))
-            .collect();
+        // Fast exit for incompressible large frames: when no non-STORE
+        // candidate even beats the STORE sample frame on the 64 KiB prefix,
+        // skip every whole-frame candidate encode and use STORE directly.
+        // Ties go to STORE, matching the full-frame ordering rule.
+        let store_sample_len = store_frame_encoded_len(SAMPLE)?;
+        if ranked.iter().all(|(_, size)| *size >= store_sample_len) {
+            candidates = vec![store];
+        } else {
+            ranked.sort_by(|(a, a_size), (b, b_size)| a.cmp(*a_size, *b, *b_size));
+            candidates = std::iter::once(store)
+                .chain(ranked.into_iter().take(2).map(|(c, _)| c))
+                .collect();
+        }
     }
     let mut best: Option<(FrameCandidate, Vec<u8>)> = None;
     let dict_table_bytes = dict.map_or(0, <[u8]>::len);
@@ -969,7 +996,7 @@ pub fn build_m1_archive_with_options(
     if options.max_frame_raw == 0 || options.max_frame_raw > MAX_FRAME_RAW {
         return Err(format_err("max_frame_raw out of range"));
     }
-    let options = &options.with_hc_frame_cap();
+    let options = &options.with_effective_frame_cap();
     if options.max_decoder_mem_kib == 0 || options.max_decoder_mem_kib > M1_MAX_DECODER_MEM_KIB {
         return Err(format_err("max_decoder_mem_kib out of builder range"));
     }
@@ -2983,6 +3010,51 @@ mod tests {
         let mixed_frame =
             encode_data_frame(&options, &mixed, None, 0, max_brick_plain).expect("mixed encode");
         assert_encoded_data_frame_roundtrip(&options, &mixed_frame, &mixed, None);
+    }
+
+    #[test]
+    fn compete_sample_fast_exit_and_compressible_competition() {
+        let max_brick_plain = usize::try_from(MAX_BRICK_STORED - 16).unwrap();
+        let mut options = m1_options(4 * 1024 * 1024);
+        options.codec = M1Codec::PaktLz;
+        options.compete = true;
+
+        // Large incompressible frame: all non-STORE candidates lose to STORE
+        // on the 64 KiB sample, so the frame exits directly as an unfiltered
+        // STORE frame.
+        let random = store_fallback_prng_bytes(512 * 1024, 0xC0FFEE);
+        let frame = encode_data_frame(&options, &random, None, 0, max_brick_plain).unwrap();
+        assert_store_fallback_frame(&options, &frame, &random);
+
+        // Same fast exit with a configured filter chain: STORE has no filters.
+        let mut filtered = options;
+        filtered.filters = FilterChain::new(&[FilterSpec {
+            id: pakt_spec::consts::FILTER_ID_DELTA,
+            param: 0,
+        }])
+        .unwrap();
+        let frame = encode_data_frame(&filtered, &random, None, 0, max_brick_plain).unwrap();
+        assert_store_fallback_frame(&filtered, &frame, &random);
+
+        // Compressible large frame: sample passes, normal competition runs and
+        // picks a compressed candidate that round-trips.
+        let text = b"2026-12-26 pakt compete sample fast exit line\n".repeat(20_000);
+        let frame = encode_data_frame(&options, &text, None, 0, max_brick_plain).unwrap();
+        let (header, _) =
+            FrameHeader::decode_m1_with_dict(&frame, u64::from(options.max_frame_raw)).unwrap();
+        assert_ne!(header.codec_id, M1Codec::Store.codec_id());
+        assert!(frame.len() < text.len());
+        assert_encoded_data_frame_roundtrip(&options, &frame, &text, None);
+
+        // Small (<=64 KiB) frames still try every candidate without the
+        // sample fast exit and always round-trip.
+        for raw in [
+            store_fallback_prng_bytes(32 * 1024, 0x5A),
+            b"pakt small compressible line\n".repeat(1_000),
+        ] {
+            let frame = encode_data_frame(&options, &raw, None, 0, max_brick_plain).unwrap();
+            assert_encoded_data_frame_roundtrip(&options, &frame, &raw, None);
+        }
     }
 
     #[test]

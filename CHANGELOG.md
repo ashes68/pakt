@@ -2,6 +2,28 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## `--compete` 竞争编码统一 4 MiB 帧与 64 KiB 样本 STORE 快速退出（2026-12-26，本地开发）
+
+- **问题背景**：旧 `--compete` 的帧上限为 8 MiB，而 PaktLZ FAST 契约限定整帧至多 4 MiB，导致 8 MiB 整帧里的 PaktLZ 候选被直接跳过，实际只有 STORE、Zstd（level 3）与 XZ（preset 6、8 MiB 字典、纯 Rust `lzma_rust2`）参与；并且 64 KiB 样本阶段即使已经看出所有非 STORE 候选都压不过 STORE，旧流程仍会对整帧运行 Zstd/XZ。对已编码的 H.264/HEVC 视频与 JPEG 这类高熵数据，整帧 XZ 代价最大：3 个视频小样（233,837,681 B ≈ 0.218 GiB）5 轮中位 `--compete` 为 92.53 s，而新逻辑非竞争 PaktLZ 为 1.57 s、直接 `--codec store` 为 1.00 s，竞争仅比旧 PaktLZ 多省约 0.61 MiB 却慢约 29 倍。这不算实现违反冻结契约的 bug，但属于竞争策略的设计遗留/体验缺陷。
+- **方案选择（改竞争策略，不扩展 PaktLZ 到 8 MiB）**：将竞争归档有效帧上限收敛为 4 MiB，使 PaktLZ FAST 在每帧都成为合法候选；不扩展 PaktLZ FAST 到 8 MiB，因为 `E-M2-02` 已冻结 PZL1 FAST 单帧 1..=4 MiB 且编码器对 >4 MiB 硬拒绝，扩展会触及冻结契约、独立实现假设及编码器 hash 表内存（8 MiB 原始帧约为 4 MiB 帧两倍表内存）。改竞争帧上限不动线格式、编码器位流或读取端，旧读取端也能按超块 `max_frame_raw` 正常读取新的 4 MiB 竞争归档。
+- **实现改动**：
+  - `archive.rs` 的 `M1PackOptions::with_effective_frame_cap`（原 `with_hc_frame_cap` 扩展）对 `compete == true` 将 `max_frame_raw` 收敛为 `min(调用方上限, M2_FAST_MAX_FRAME_RAW)`（4 MiB）；`pack.rs` / `push.rs` 在 `compete` 或 `PaktLz`/`Zstd` 时显式设 4 MiB；`stream.rs` 与内存构建器走同一收敛函数。原有调用方 ≤8 MiB 与 24 MiB 预算校验保留。
+  - `encode_data_frame` 竞争分支：对 `raw.len() > 64 KiB` 的帧，先编码各非 STORE 候选（含空过滤链与显式 `filters`，字典只给匹配 codec）的 64 KiB 样本帧并与无过滤 STORE 样帧比较完整帧字节长度（含帧头）；若所有非 STORE 候选都 **`>= STORE` 样帧长度**（没有任何候选严格更小，平局归 STORE），候选集直接收为 `[store]`，只对完整 `raw` 生成标准 STORE 帧并走原有预算检查/解码复验，不再整帧编码 PaktLZ/Zstd/XZ。若有候选样本严格胜出，仍按原规则取样本排名前两的非 STORE 候选 + STORE 做整帧对比与复验。样本编码错误按原错误上报，不吞成 STORE。
+  - 样本探测阶段 XZ 使用按样本长度计算的 64 KiB 字典（传 `max_frame_raw = 65,536` 给样帧编码），避免为每帧探测分配 4 MiB 整帧字典；样本帧不写入归档，不影响最终归档帧参数。`raw.len() <= 64 KiB` 的帧仍全候选实测；`raw.len() > 4 MiB` 的 PaktLZ skip 守卫保留作低层兜底，正常竞争路径已不会产生 >4 MiB 帧。
+- **明确边界与不变承诺**：非竞争路径（含同日的非竞争 PaktLZ 64 KiB 预检/整帧 STORE 回退）完全不变；`paktlz::encode_fast*`、`encode_frame_body*`、`encode_m1_frame*` 纯编码器函数、`pakt bench codec`、编码器 Oracle、PZL1 位流与 `vectors/v0..v9` 不变（无冻结向量依赖 `--compete`）；`META.tier_id=2`、候选集合、各帧 `codec_id`/`codec_params`/过滤链记录、`--dict auto` 归属、固实组、FEC、签名与加密容器布局不变；`PackOptions`/`M1PackOptions` 字段、公开函数签名、22 个冻结错误码与 `Cargo.lock` 不变。旧版 8 MiB 竞争归档仍可读，旧版读取端也能读取新版 4 MiB 竞争归档。**有意代价**：`tier_id=2` 竞争归档相对旧版布局/字节改变（同输入同 META/固定随机源下仍确定性可复现，但不再与旧版逐字节相同）；可压语料上 XZ 单帧上下文/字典范围由 8 MiB 降到 4 MiB；4 MiB 粒度使容器砖数略增。
+- **测试覆盖**：新增 3 个测试函数并扩充 2 个既有 CLI 测试——`archive::tests::compete_sample_fast_exit_and_compressible_competition`（512 KiB PRNG 随机数据在显式 `delta` 过滤链下直接落标准无过滤 STORE 帧；860 KB 重复文本仍正常竞争选出压缩候选并可往返；32 KiB 小帧仍往返）、`s2_public_api::compete_pack_records_4_mib_frame_limit`（`pack_paths` + `inspect_archive_source` 校验 `max_frame_raw == 4 MiB`、逻辑字节与 verify）、`s4_public_api::push_compete_uses_4_mib_frame_limit`（`PushArchiveWriter` 流式同样 4 MiB 且 `ArchiveReader` 提取一致）、既有 CLI `cli_compete_with_shared_dictionary_roundtrip` 追加 `pakt inspect --all-fields` 中 `max_frame_raw: 4194304` 断言，以及既有 `cli_pack_defaults_to_paktlz_fast_and_preserves_overrides` 的竞争超块断言由旧 8 MiB 更新为 4 MiB。精确规范见 [M3 勘误](docs/Pakt-M3-勘误-v0.3.md) E-M3-01.2.2 与 [M2 勘误](docs/Pakt-M2-勘误-v0.2.md) E-M2-04.1 追加条目。
+- **A/B 实测摘要**（Windows 本机 Intel Core i5-10400、15.8 GiB 内存、NVMe C:（NTFS）release 构建，`--plaintext` 排除口令 KDF 干扰，`pack` 子进程墙钟，先做一次预热后连续 5 次取中位；热缓存；合成数据仅验证快速退出路径与量级，**真实 108 文件 / 8.82 GiB 语料本轮未复测**）：
+
+  | 64 MiB 合成语料 | 模式 | n | 归档字节 | `pack` 中位 s [逐次] |
+  | --- | --- | ---: | ---: | --- |
+  | 随机不可压（`RandomNumberGenerator` 填充） | `--compete` | 5 | 67,180,399 | **0.530** [0.507, 0.530, 0.545, 0.509, 0.539] |
+  | 同上 | `--codec store` | 5 | 67,147,247 | 0.335 [0.311, 0.335, 0.349, 0.351, 0.328] |
+  | 重复日志行文本 | `--compete` | 5 | 13,519 | **0.412** [0.401, 0.418, 0.413, 0.412, 0.409] |
+  | 同上 | `--codec store` | 5 | 5,383,327 | 0.073 [0.088, 0.075, 0.073, 0.073, 0.071] |
+
+  读表要点：随机数据 `--compete` 中位 0.530 s 相对 `--codec store` 的 0.335 s 多约 0.20 s（约 1.6×，主要是 16 个 4 MiB 帧各跑一次 64 KiB 样本探测，其中 XZ 样本占大头；已通过样本级 64 KiB 字典裁剪降低部分成本），不再出现旧版对每帧整帧运行 8 MiB 字典 XZ 的小时级耗时；归档仅比纯 STORE 多 33,152 B（多出的砖对齐/目录固定开销）。可压文本仍正常竞争，`--compete` 归档 13,519 B 远小于 `--codec store` 的 5,383,327 B。最终实现随机 64 MiB 归档 `pakt verify` 通过，`pakt extract` 后源/解包 SHA-256 一致，`pakt inspect` 显示 `max_frame_raw: 4194304`、`total_bricks: 17`。旧 3 视频小样（约 223 MiB）`--compete` 5 轮中位 92.53 s 的对照见本文件前一条非竞争 PaktLZ 记录；本轮因原始小样文件已移除，未重新在真实视频上测新旧竞争耗时。
+- **门禁验证（Windows 精简门禁，实测通过）**：按控制测试时长要求，本轮在 Windows（Rust 1.100.1 MSVC）执行并通过 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`（4.5 s）、`cargo test --workspace --locked --offline`（232.2 s，**405 passed / 0 failed**，较上轮 402 项新增 3 个测试函数；首次运行发现既有 `cli_pack_defaults_to_paktlz_fast_and_preserves_overrides` 仍断言旧 8 MiB 竞争帧，已更新为 4 MiB 后全过）、`cargo build --release --workspace --locked --offline`（70.1 s）与 `pakt-vectors check vectors/v0`–`v9`（4.5 s，全过）；`vectors/` 与 `Cargo.lock` 零改动。最终 release 二进制新打的 8 MiB 随机竞争归档 `verify`、`extract` 与 SHA-256 核对通过。本轮未重跑 WSL Linux 全量、rustdoc `-D warnings`、MSRV Rust 1.92.0、独立 Python 向量脚本与 fuzz（改动在跨平台共享路径，未新增 `cfg` 分支/公开 API/依赖）；远端 GitHub Actions 需推送后另行确认。
+
 ## 非竞争 PaktLZ 自动 STORE 预检与整帧回退（2026-12-26，本地开发）
 
 - **问题背景**：实测 108 个已编码媒体文件（43 个 H.264 MP4、4 个 HEVC MOV、61 张 JPEG，共 9,470,572,257 B ≈ 8.82 GiB）用普通 `pack`（默认 PaktLZ FAST）打包，归档体积只比输入小约 0.63%，却远比直接 `--codec store` 慢。原因是 H.264/HEVC 视频码流与 JPEG 本身已高度压缩，PaktLZ 在不可压帧上既产生少量 PZL1 表头/编码开销导致体积微胀，又白白消耗整帧匹配与 rANS 编码及后续解码时间。

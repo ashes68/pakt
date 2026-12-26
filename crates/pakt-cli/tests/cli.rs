@@ -1079,7 +1079,7 @@ fn cli_pack_defaults_to_paktlz_fast_and_preserves_overrides() {
     let (old_compete, _) = pack("compete-store", &["--compete", "--codec", "store"]);
     assert!(note.contains("--dict auto requires --codec paktlz or --codec zstd"));
     let competition = first_frame(&compete);
-    assert_eq!(competition.0, 8 * 1024 * 1024);
+    assert_eq!(competition.0, 4 * 1024 * 1024);
     assert_eq!(competition, first_frame(&old_compete));
 
     let out = run(&["verify", default.to_str().unwrap(), "--plaintext"], &[]);
@@ -2088,6 +2088,13 @@ fn cli_compete_with_shared_dictionary_roundtrip() {
     assert!(!stderr(&out).contains("--dict auto fallback:"));
     let out = run(&["verify", archive_s, "--plaintext"], &[]);
     assert!(out.status.success(), "{}", stderr(&out));
+    let out = run(&["inspect", archive_s, "--all-fields"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("max_frame_raw: 4194304"),
+        "compete must use 4 MiB frames:\n{}",
+        stdout(&out)
+    );
     let target = dir.path().join("target");
     let out = run(
         &[
