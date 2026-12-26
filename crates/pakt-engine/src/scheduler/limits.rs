@@ -3,7 +3,7 @@
 /// Clamp a requested thread ceiling by the hard slot cap and by the memory
 /// budget expressed in KiB. `threads == 0` yields `0`; otherwise the result is
 /// at least `1`, even when the budget fits no full reservation.
-pub fn effective_slot_cap(
+pub(crate) fn effective_slot_cap(
     threads: usize,
     max_slots: usize,
     budget_kib: u64,

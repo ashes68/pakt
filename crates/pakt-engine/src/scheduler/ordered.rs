@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{Builder, JoinHandle};
 
 /// Type-erased pure job function accepted by an owned [`OrderedWindow`].
-pub type OrderedWork<J, O> = dyn Fn(J) -> Result<O, PaktError> + Send + Sync + 'static;
+pub(crate) type OrderedWork<J, O> = dyn Fn(J) -> Result<O, PaktError> + Send + Sync + 'static;
 
 pub(crate) struct PendingJob<J> {
     pub(crate) seq: u64,
@@ -275,7 +275,7 @@ where
 ///
 /// The coordinator submits at most `capacity` jobs and consumes results strictly
 /// in sequence order. Workers own their inputs and never touch archive state.
-pub struct OrderedWindow<J, O> {
+pub(crate) struct OrderedWindow<J, O> {
     core: Core<J, O>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -284,7 +284,7 @@ impl<J: Send + 'static, O: Send + 'static> OrderedWindow<J, O> {
     /// Spawn `capacity` workers named `worker_name` running the pure `work`
     /// closure. Spawn failure closes the window and joins any workers already
     /// created before returning `E_LOCAL_BUDGET`.
-    pub fn new(
+    pub(crate) fn new(
         capacity: usize,
         worker_name: &'static str,
         work: Arc<OrderedWork<J, O>>,
@@ -320,26 +320,26 @@ impl<J: Send + 'static, O: Send + 'static> OrderedWindow<J, O> {
         Ok(Self { core, workers })
     }
 
-    pub fn in_flight(&self) -> usize {
+    pub(crate) fn in_flight(&self) -> usize {
         self.core.in_flight()
     }
 
-    pub fn submit(&mut self, input: J) -> Result<(), PaktError> {
+    pub(crate) fn submit(&mut self, input: J) -> Result<(), PaktError> {
         self.core.submit(input)
     }
 
-    pub fn wait_next(&mut self) -> Result<O, PaktError> {
+    pub(crate) fn wait_next(&mut self) -> Result<O, PaktError> {
         self.core.wait_next()
     }
 }
 
 impl<J, O> OrderedWindow<J, O> {
-    pub fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.core.capacity()
     }
 
     /// Close the queue, wake workers, and join them. Safe to call repeatedly.
-    pub fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         if self.workers.is_empty() {
             return;
         }

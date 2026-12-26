@@ -1,6 +1,6 @@
 //! Scoped parallel-for adapter over the shared ordered-window core.
 
-use crate::ordered::{run_worker, test_hooks, Core};
+use super::ordered::{run_worker, test_hooks, Core};
 use pakt_spec::error::{ErrorCode, PaktError};
 use std::thread::Builder;
 
@@ -12,7 +12,7 @@ use std::thread::Builder;
 /// work runs inline on the caller thread without spawning workers. Scoped
 /// worker threads borrow `work`; all workers are joined before this function
 /// returns.
-pub fn for_each_ordered<T, F, C, E>(
+pub(crate) fn for_each_ordered<T, F, C, E>(
     count: usize,
     slots: usize,
     work: F,
@@ -101,7 +101,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ordered::test_hooks;
+    use crate::scheduler::ordered::test_hooks;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
     use std::time::Duration;

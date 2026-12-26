@@ -23,7 +23,6 @@ testutil = []
 pakt-spec = { version = "=0.0.0-preview.3", path = "../pakt-spec" }
 pakt-crypto = { version = "=0.0.0-preview.3", path = "../pakt-crypto" }
 pakt-filters = { version = "=0.0.0-preview.3", path = "../pakt-filters" }
-pakt-scheduler = { version = "=0.0.0-preview.3", path = "../pakt-scheduler" }
 getrandom = "=0.2.17"
 zeroize = "=1.9.2"
 structured-zstd = "=0.5.0"

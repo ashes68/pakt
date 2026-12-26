@@ -4,7 +4,7 @@
 //! archive parameters into the concrete parallel route used by `tuning.rs`,
 //! `stream.rs` and `layout.rs`: frame window, STORE seal window, brick-level
 //! read, or intra-brick frame parallel. Generic queue/worker machinery lives in
-//! `pakt-scheduler`; codec capability and task-memory reservation formulas
+//! the internal `scheduler` module; codec capability and task-memory reservation formulas
 //! live in `resources.rs` / `frame_window.rs`.
 
 use crate::archive::M1PackOptions;

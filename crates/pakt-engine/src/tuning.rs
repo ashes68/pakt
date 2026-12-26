@@ -28,7 +28,7 @@ use crate::pipeline::{
 };
 use crate::resources::{descriptor, store_seal_task_reserve_kib};
 use crate::schedule::{write_schedule_from_parts, WriteRoute};
-use pakt_scheduler::effective_slot_cap;
+use crate::scheduler::effective_slot_cap;
 use pakt_spec::consts::MAX_BRICK_STORED;
 use pakt_spec::error::{ErrorCode, PaktError};
 

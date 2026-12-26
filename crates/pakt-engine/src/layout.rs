@@ -904,7 +904,7 @@ fn parse_brick_frames_inner(
         #[cfg(test)]
         note_parallel_frame_decode();
         observe(VerifyPhase::Decode);
-        pakt_scheduler::for_each_ordered::<Vec<u8>, _, _, PaktError>(
+        crate::scheduler::for_each_ordered::<Vec<u8>, _, _, PaktError>(
             pending.len(),
             frame_workers,
             |index| {

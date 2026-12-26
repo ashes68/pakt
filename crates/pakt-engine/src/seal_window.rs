@@ -7,9 +7,9 @@
 //! to the synchronous path.
 
 use crate::archive::build_m1_brick_plaintext;
+use crate::scheduler::OrderedWindow;
 use pakt_crypto::brick::seal_brick;
 use pakt_crypto::merkle::leaf_hash;
-use pakt_scheduler::OrderedWindow;
 use pakt_spec::brick::BrickHeader;
 use pakt_spec::error::PaktError;
 use std::sync::Arc;

@@ -13,7 +13,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "crates" / "pakt-engine"
-SCHED = ROOT / "crates" / "pakt-scheduler"
+SCHEDULER = ENGINE / "src" / "scheduler"
+SCHEDULER_FILES = ("mod.rs", "limits.rs", "ordered.rs", "scoped.rs")
 
 
 def fail(message: str, errors: list[str]) -> None:
@@ -23,43 +24,44 @@ def fail(message: str, errors: list[str]) -> None:
 def main() -> int:
     errors: list[str] = []
 
-    for crate, display in ((ENGINE, "pakt-engine"), (SCHED, "pakt-scheduler")):
-        lib = crate / "src" / "lib.rs"
-        if not lib.is_file():
-            fail(f"{display}: missing src/lib.rs", errors)
-            continue
-        if "#![forbid(unsafe_code)]" not in lib.read_text(encoding="utf-8"):
-            fail(f"{display}: lib.rs must keep #![forbid(unsafe_code)]", errors)
-        for path in (crate / "src").rglob("*.rs"):
-            text = path.read_text(encoding="utf-8")
-            if re.search(r"\bunsafe\s*\{", text) or re.search(r"\bunsafe\s+fn\b", text):
-                fail(f"{display}: unsafe code found in {path.relative_to(ROOT)}", errors)
+    lib = ENGINE / "src" / "lib.rs"
+    if not lib.is_file():
+        fail("pakt-engine: missing src/lib.rs", errors)
+    elif "#![forbid(unsafe_code)]" not in lib.read_text(encoding="utf-8"):
+        fail("pakt-engine: lib.rs must keep #![forbid(unsafe_code)]", errors)
+    for path in (ENGINE / "src").rglob("*.rs"):
+        text = path.read_text(encoding="utf-8")
+        if re.search(r"\bunsafe\s*\{", text) or re.search(r"\bunsafe\s+fn\b", text):
+            fail(f"pakt-engine: unsafe code found in {path.relative_to(ROOT)}", errors)
 
-    sched_toml = (SCHED / "Cargo.toml").read_text(encoding="utf-8")
-    deps_block = re.search(r"(?ms)^\[dependencies\]\s*(.*?)(?=^\[|\Z)", sched_toml)
-    if not deps_block:
-        fail("pakt-scheduler: missing [dependencies]", errors)
-    else:
-        deps = [
-            line.split("=", 1)[0].strip()
-            for line in deps_block.group(1).splitlines()
-            if line.strip() and not line.strip().startswith("#")
-        ]
-        if deps != ["pakt-spec"]:
-            fail(f"pakt-scheduler: dependencies must be only pakt-spec, got {deps}", errors)
-
-    engine_toml = (ENGINE / "Cargo.toml").read_text(encoding="utf-8")
+    # The scheduler is an internal engine module, not a separately published crate.
+    if (ROOT / "crates" / "pakt-scheduler").exists():
+        fail("legacy crates/pakt-scheduler must stay removed (internal module only)", errors)
     root_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    workspace_version_match = re.search(
-        r'(?ms)^\[workspace\.package\]\s*.*?^version\s*=\s*"([^"]+)"', root_toml
+    if "pakt-scheduler" in root_toml:
+        fail("workspace Cargo.toml must not reference pakt-scheduler", errors)
+    engine_toml = (ENGINE / "Cargo.toml").read_text(encoding="utf-8")
+    if "pakt-scheduler" in engine_toml:
+        fail("pakt-engine: must not depend on the historical pakt-scheduler crate", errors)
+    if not re.search(r"(?m)^mod scheduler;\s*$", lib.read_text(encoding="utf-8")):
+        fail("lib.rs: missing private `mod scheduler;` declaration", errors)
+    for filename in SCHEDULER_FILES:
+        if not (SCHEDULER / filename).is_file():
+            fail(f"engine: missing scheduler/{filename}", errors)
+    scheduler_text = "\n".join(
+        (SCHEDULER / filename).read_text(encoding="utf-8")
+        for filename in SCHEDULER_FILES
+        if (SCHEDULER / filename).is_file()
     )
-    if not workspace_version_match:
-        fail("workspace: missing [workspace.package] version", errors)
-    else:
-        expected_pin = f'pakt-scheduler = {{ version = "={workspace_version_match.group(1)}"'
-        if expected_pin not in engine_toml:
-            fail("pakt-engine: pakt-scheduler must stay exact-version pinned to the workspace version", errors)
-    if "tokio" in engine_toml.lower() or "tokio" in sched_toml.lower():
+    if re.search(
+        r"\bcrate::(archive|codec|stream|layout|resources|schedule|tuning)\b",
+        scheduler_text,
+    ):
+        fail("scheduler module must not depend on archive/codec/I/O engine internals", errors)
+    if re.search(r"\bpakt_(crypto|filters|scheduler)\b", scheduler_text):
+        fail("scheduler module may only use pakt-spec error types, not other workspace crates", errors)
+
+    if "tokio" in engine_toml.lower():
         fail("workspace crates must not introduce an async runtime dependency", errors)
 
     pipeline = (ENGINE / "src" / "pipeline.rs").read_text(encoding="utf-8")
@@ -82,8 +84,7 @@ def main() -> int:
     if not (ENGINE / "src" / "codec_policy.rs").is_file():
         fail("engine: missing codec_policy.rs (separated encode strategy)", errors)
 
-    engine_lib = (ENGINE / "src" / "lib.rs").read_text(encoding="utf-8")
-    if not re.search(r'#\[cfg\(feature = "async"\)\]\s*pub mod future;', engine_lib):
+    if not re.search(r'#\[cfg\(feature = "async"\)\]\s*pub mod future;', lib.read_text(encoding="utf-8")):
         fail("engine: future module must stay gated by feature = \"async\"", errors)
     if not re.search(r"(?m)^async\s*=\s*\[\s*\]\s*$", engine_toml):
         fail("engine: async feature must stay dependency-free (`async = []`)", errors)

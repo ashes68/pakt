@@ -1,10 +1,11 @@
 //! Public read/write concurrency options and desktop window budgets.
 //!
-//! The slot-count formula lives in `pakt_scheduler::effective_slot_cap`; the
-//! ordered worker window implementations live in the `pakt-scheduler` crate.
-//! This module only owns the Pakt-facing option types, defaults and budgets.
+//! The slot-count formula lives in `crate::scheduler::effective_slot_cap`; the
+//! ordered worker window implementations live in the internal `scheduler`
+//! module. This module only owns the Pakt-facing option types, defaults and
+//! budgets.
 
-use pakt_scheduler::effective_slot_cap;
+use crate::scheduler::effective_slot_cap;
 use pakt_spec::error::{ErrorCode, PaktError};
 
 /// Default read concurrency for M2 CLI and library wrappers.

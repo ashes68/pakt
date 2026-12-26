@@ -26,6 +26,7 @@ use crate::layout::{
 use crate::pipeline::{ReadOptions, WriteOptions};
 use crate::report::ExecutionRecorder;
 use crate::schedule::{plan_read, plan_write, WriteRoute};
+use crate::scheduler::for_each_ordered;
 use crate::seal_window::SealWindow;
 use crate::source::{BrickSource, FileSource};
 use pakt_crypto::brick::{open_brick, seal_brick};
@@ -34,7 +35,6 @@ use pakt_crypto::fec::ParityMacHasher;
 use pakt_crypto::hash::{blake3_hash, sb_mac, KeyedHasher};
 use pakt_crypto::merkle::{leaf_hash, merkle_root, LeafHasher};
 use pakt_crypto::signature::SigningKeyPair;
-use pakt_scheduler::for_each_ordered;
 use pakt_spec::brick::{BrickHeader, BRICK_FLAG_PARITY};
 use pakt_spec::consts::{
     BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, FORMAT_VERSION, KEYSLOT_FIXED_LEN, MAX_BRICK_STORED,

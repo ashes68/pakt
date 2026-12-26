@@ -1,13 +1,13 @@
 //! Bounded dynamic ordered window and worker pool for parallel frame encoding.
 //!
 //! This module owns the frame-specific contract and memory reservation; the
-//! shared scheduling machinery lives in the `pakt-scheduler` crate. It
+//! shared scheduling machinery lives in the internal `scheduler` module. It
 //! deliberately knows nothing about archive state, writers, bricks, or
 //! concrete codecs.
 
 #[cfg(test)]
 use crate::resources::store_seal_task_reserve_kib;
-use pakt_scheduler::OrderedWindow;
+use crate::scheduler::OrderedWindow;
 use pakt_spec::error::PaktError;
 use std::sync::Arc;
 

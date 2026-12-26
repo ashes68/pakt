@@ -2,6 +2,13 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 调度内核合并回 `pakt-engine` 内部模块（2026-12-26，`main`，未发版）
+
+- **范围**：把 `pakt-scheduler` 独立 crate 合并回 `pakt-engine/src/scheduler/` 私有模块（`mod.rs` / `ordered.rs` / `scoped.rs` / `limits.rs`），保留统一 `Core<J, O>`、`OrderedWindow`、`for_each_ordered` 与 `effective_slot_cap` 抽象及全部实现/测试；不改变公开 `pakt-engine` API、CLI、归档字节、冻结格式/向量、错误码、默认 `threads=1` 与并发行为；不 bump 版本。
+- **变更**：`Cargo.toml` workspace 移除 `crates/pakt-scheduler` 成员，`pakt-engine/Cargo.toml` 移除对 `pakt-scheduler` 的精确依赖，`Cargo.lock` 清理 `pakt-scheduler` 包；`lib.rs` 增加私有 `mod scheduler;`，引擎 6 处引用改为 `crate::scheduler::*`，模块内公开项收为 `pub(crate)`；删除 `crates/pakt-scheduler` 目录。`pakt-scheduler 0.0.0-preview.3` 已发布包保留在 crates.io、不 yank，避免破坏 `pakt-engine 0.0.0-preview.3` 的精确依赖解析；下一预览版起发布集合恢复为四个 crate（`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`）。
+- **工具与文档**：`tools/check_publish_metadata.py` 发布集合改为四个 crate；`tools/check_architecture_guards.py` 改为检查内部 `scheduler` 模块文件存在、私有模块声明、仅使用 `std` + `pakt-spec` 错误类型、不引用 archive/codec/I/O 内部模块，并禁止重新引入 `pakt-scheduler` 依赖或目录；同步 README、`docs/ADR-0001-长期架构边界.md`、`docs/pakt-engine-开发指南-v1.md`（v1.30）、`docs/三编码器统一多线程设计草案-v1.md`、`docs/路线图与预览版退出条件-v1.md`、`docs/预览版功能与风险报告-v1.md`。上方 `v0.0.0-preview.3` 历史条目保留当时的五库发布事实。
+- **验证**：`cargo fmt --all -- --check`、`cargo clippy -p pakt-engine -p pakt-cli --all-targets --offline -- -D warnings`、`cargo check --workspace --all-targets --offline`、`python tools/check_architecture_guards.py`、`python tools/check_publish_metadata.py --allow-dirty`（四库元数据与打包清单：pakt-spec 23 / pakt-crypto 19 / pakt-filters 9 / pakt-engine 67 个文件）、`cargo test -p pakt-engine --lib`（184 项，含原 `pakt-scheduler` 11 项）、`write_options_public_api`（2）、`tuning_public_api`（6）、`storage_scenarios`（2）、`execution_report_public_api`（3）、`pakt-conformance`（29）均通过；按控制时长未跑 workspace 全量、WSL、fuzz、rustdoc 与性能复测。
+
 ## v0.0.0-preview.3（2026-12-26，公开仓库源码预览 + crates.io 五库）
 
 - **版本与发布目标**：workspace 与五个库 crate 版本升至 `0.0.0-preview.3`（内部依赖精确 pin 同步、`Cargo.lock` 同步）；`pakt-spec` → `pakt-crypto` → `pakt-filters` → **`pakt-scheduler`（首次发布）** → `pakt-engine` 按序发布到 crates.io；GitHub 创建 `v0.0.0-preview.3` 源码预览 tag/Release（pre-release，无二进制）。
