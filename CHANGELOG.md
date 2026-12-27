@@ -2,6 +2,18 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## v1.0.0（2026-12-27，首个稳定版；退出预览阶段）
+
+- **版本与发布目标**：workspace 版本 `0.0.0-preview.3` → `1.0.0`（内部依赖精确 pin 同步）；四个库 crate 按序发布 `1.0.0` 到 crates.io：`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`；GitHub 创建 `v1.0.0` 源码发行 tag/Release（非 pre-release，不附二进制）。`pakt-scheduler 0.0.0-preview.3` 为历史预览包，保留在 crates.io、不 yank，不再独立发布。
+- **内容**：与 `v0.0.0-preview.3` 之后的 `main` 一致（含调度内核合并回 `pakt-engine` 内部 `scheduler` 模块、`docs/ADR-0001` 架构边界收口）；不改变 PAKT-1 字节格式、冻结向量、22 个错误码、默认 `threads = 1` 与库默认 `Codec::Store`。
+- **负责人决定（2026-12-27）**：跳过尚未闭合的预览版退出条件，直接退出预览版并发布 `v1.0.0`。以下项目保持**未完成 / 未验证**，按已知风险接受并公开披露，不计为通过：
+  - 安全审查：`ml-dsa 0.1.3` 及 Pakt 集成未完成独立审查，风险接受记录未签署；
+  - 解析稳健性：coverage-guided fuzz 只有一次 91 秒结构解析冒烟，24 小时 fuzz 未运行；
+  - 性能与资源：`A5-WIN-STARTUP`（Windows 启动/短命令变慢）未修复、未判 PASS；10 GiB 与多帧性能矩阵未随本版复跑；真实 HDD/网络盘硬件、Windows 冷缓存与 extract 多阶段聚合未实测；
+  - 平台与发布：仅验证 Windows x64 MSVC 与 WSL Ubuntu-26.04 x86_64 GNU；Windows ARM64、Linux musl、Android、macOS/iOS 未验证；不附桌面二进制；未做发布回滚演练与漏洞报告邮箱端到端验证。
+- **稳定版承诺**：自 `1.0.0` 起遵守 PAKT-1 的 `1.x` 向后兼容承诺（`1.x` 读取既有归档；不兼容变更需提升主版本号）；安全修复按维护者能力在 CHANGELOG / SECURITY 披露，不构成 SLA。
+- **边界**：`v1.0.0` 由预览线直接转正，不表示上述未完成项已闭合；决定记录见 `docs/路线图与预览版退出条件-v1.md#v100-exit`，已知限制见 `docs/预览版功能与风险报告-v1.md`。
+
 ## 调度内核合并回 `pakt-engine` 内部模块（2026-12-26，`main`，未发版）
 
 - **范围**：把 `pakt-scheduler` 独立 crate 合并回 `pakt-engine/src/scheduler/` 私有模块（`mod.rs` / `ordered.rs` / `scoped.rs` / `limits.rs`），保留统一 `Core<J, O>`、`OrderedWindow`、`for_each_ordered` 与 `effective_slot_cap` 抽象及全部实现/测试；不改变公开 `pakt-engine` API、CLI、归档字节、冻结格式/向量、错误码、默认 `threads=1` 与并发行为；不 bump 版本。
