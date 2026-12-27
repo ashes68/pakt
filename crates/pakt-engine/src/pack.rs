@@ -4,7 +4,7 @@
 use crate::archive::{M1PackOptions, Secret, M1_DIR_MODE, M1_FILE_MODE, M2_FAST_MAX_FRAME_RAW};
 use crate::codec::{M1Codec, XzProfile};
 use crate::error::EngineError;
-use crate::fec_writer::FecParams;
+use crate::fec_writer::{FecAutoConfig, FecParams, FecProfile, FEC_DEFAULT_K, FEC_DEFAULT_R};
 use crate::host;
 use crate::pipeline::WriteOptions;
 use crate::stream::{
@@ -17,13 +17,30 @@ use pakt_spec::frame::{FilterChain, FilterSpec};
 use pakt_spec::name_policy::{normalize_component_nfc, NAME_POLICY_PORTABLE};
 use std::fmt;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 const MAX_ARCHIVE_PATH_LEN: usize = 4096;
 const MAX_WALK_DEPTH: usize = 256;
 const STREAM_READ_BUF: usize = 1024 * 1024;
+
+/// Candidate frame/brick raw targets for adaptive `light`/`balanced` FEC,
+/// in KiB. The default cap is always considered separately. Smaller archives
+/// may use the 256 KiB floor; large archives raise the floor in
+/// [`adaptive_min_frame_raw`] to avoid brick/metadata blow-up.
+const ADAPTIVE_FEC_CANDIDATE_KIB: &[u32] = &[
+    8192, 7168, 6144, 5120, 4096, 3840, 3584, 3328, 3072, 2816, 2560, 2304, 2048, 1792, 1536, 1280,
+    1024, 768, 512, 256,
+];
+/// Conservative per-brick metadata cost (brick header + directory record +
+/// manifest/frame extent growth) used only to rank candidate targets.
+const ADAPTIVE_FEC_BRICK_COST_BYTES: u64 = 128;
+/// Per-stripe FEC table entry size.
+const ADAPTIVE_FEC_STRIPE_COST_BYTES: u64 = 64;
+/// Sample size per large file for the frame-splitting compression guard.
+const ADAPTIVE_FEC_SAMPLE_BYTES: usize = 64 * 1024;
+const ADAPTIVE_FEC_SAMPLE_FILES: usize = 4;
 
 /// Options for [`pack_paths`].
 ///
@@ -264,6 +281,77 @@ pub fn pack_paths_with_context(
     write_options: WriteOptions,
     context: crate::control::OperationContext<'_>,
 ) -> Result<PackSummary, EngineError> {
+    pack_paths_impl(
+        out_path,
+        inputs,
+        secret,
+        options,
+        write_options,
+        context,
+        None,
+    )
+}
+
+/// Path-based packing with an automatic FEC profile.
+///
+/// `Light` (r=1) and `Balanced` (r=2) divide each contiguous data-brick
+/// segment into evenly sized stripes with `k <= 64` and cover the tail stripe
+/// as well (segments with fewer than 4 bricks cannot form a PAKT-1 stripe).
+/// They also search candidate frame/brick raw targets against a
+/// parity-plus-metadata cost model (with an input-size floor and a small
+/// compressible-sample guard; dictionary/solid plans keep the historical cap).
+/// `Strong` maps to the legacy fixed 16,2 parameters and layout used by bare
+/// `--fec` / `--fec=16,2` and does not use adaptive targeting.
+///
+/// Setting both `options.fec` and a profile is rejected with `E_ARG`.
+pub fn pack_paths_with_fec_profile(
+    out_path: &Path,
+    inputs: &[impl AsRef<Path>],
+    secret: Secret<'_>,
+    options: &PackOptions,
+    fec_profile: FecProfile,
+) -> Result<PackSummary, EngineError> {
+    pack_paths_impl(
+        out_path,
+        inputs,
+        secret,
+        options,
+        WriteOptions::sequential(),
+        crate::control::OperationContext::new(),
+        Some(fec_profile),
+    )
+}
+
+/// Full-context variant of [`pack_paths_with_fec_profile`].
+pub fn pack_paths_with_context_and_fec_profile(
+    out_path: &Path,
+    inputs: &[impl AsRef<Path>],
+    secret: Secret<'_>,
+    options: &PackOptions,
+    write_options: WriteOptions,
+    context: crate::control::OperationContext<'_>,
+    fec_profile: FecProfile,
+) -> Result<PackSummary, EngineError> {
+    pack_paths_impl(
+        out_path,
+        inputs,
+        secret,
+        options,
+        write_options,
+        context,
+        Some(fec_profile),
+    )
+}
+
+fn pack_paths_impl(
+    out_path: &Path,
+    inputs: &[impl AsRef<Path>],
+    secret: Secret<'_>,
+    options: &PackOptions,
+    write_options: WriteOptions,
+    context: crate::control::OperationContext<'_>,
+    fec_profile: Option<FecProfile>,
+) -> Result<PackSummary, EngineError> {
     let control = context.control();
     let recorder = context.recorder();
     use crate::control::ProgressPhase;
@@ -276,6 +364,11 @@ pub fn pack_paths_with_context(
     if matches!(secret, Secret::Identity(_)) {
         return Err(EngineError::arg(
             "recipient identity can only unlock an existing archive",
+        ));
+    }
+    if options.fec.is_some() && fec_profile.is_some() {
+        return Err(EngineError::arg(
+            "fec profile conflicts with explicit FEC parameters",
         ));
     }
     options.codec.validate_pack_mode(options.compete)?;
@@ -338,7 +431,19 @@ pub fn pack_paths_with_context(
                 )
             }
         };
-    plan.fec = options.fec;
+    plan.fec = match (options.fec, fec_profile) {
+        (Some(params), None) => Some(params),
+        (None, Some(FecProfile::Strong)) => Some(
+            FecParams::new(FEC_DEFAULT_K, FEC_DEFAULT_R)
+                .map_err(|_| EngineError::arg("invalid default FEC parameters"))?,
+        ),
+        _ => None,
+    };
+    let auto_fec_profile = match fec_profile {
+        Some(FecProfile::Light) => Some(FecProfile::Light),
+        Some(FecProfile::Balanced) => Some(FecProfile::Balanced),
+        Some(FecProfile::Strong) | None => None,
+    };
 
     let created_ns = host::now_ns();
     let uuid = host::random_bytes::<16>()?;
@@ -369,24 +474,47 @@ pub fn pack_paths_with_context(
     feed_order.extend(
         (0..owned.len()).filter(|&idx| owned[idx].kind == 1 && !plan.solid_members.contains(&idx)),
     );
+    let base_frame_cap = pack_options.with_effective_frame_cap().max_frame_raw;
+    let fec_auto = match auto_fec_profile {
+        Some(profile) => {
+            let frame_cap = select_adaptive_fec_frame_cap(
+                &owned,
+                &entries,
+                &feed_order,
+                &plan,
+                &pack_options,
+                base_frame_cap,
+                profile,
+                total_input_bytes,
+            );
+            pack_options.max_frame_raw = frame_cap;
+            Some(FecAutoConfig {
+                profile,
+                segment_bricks: auto_fec_segment_bricks(&entries, &feed_order, &plan, frame_cap),
+            })
+        }
+        None => None,
+    };
     let signed = options.signing_key.is_some();
     let summary = host::write_new_atomic_stream(out_path, None, |file| {
-        let mut streaming = M1StreamingArchive::new_with_plan_and_write_options_and_recorder(
-            file,
-            &entries,
-            &pack_options,
-            M1StreamMeta {
-                created_ns,
-                uuid,
-                salt,
-                dek: &dek,
-                secret,
-                signing_key: options.signing_key.as_ref(),
-            },
-            plan,
-            write_options,
-            recorder,
-        )?;
+        let mut streaming =
+            M1StreamingArchive::new_with_plan_and_write_options_and_recorder_and_fec_auto(
+                file,
+                &entries,
+                &pack_options,
+                M1StreamMeta {
+                    created_ns,
+                    uuid,
+                    salt,
+                    dek: &dek,
+                    secret,
+                    signing_key: options.signing_key.as_ref(),
+                },
+                plan,
+                write_options,
+                recorder,
+                fec_auto,
+            )?;
         let mut buf = vec![0u8; STREAM_READ_BUF];
         let mut fed = 0u64;
         for idx in feed_order {
@@ -436,6 +564,273 @@ pub fn pack_paths_with_context(
         })
     })?;
     Ok(summary)
+}
+
+/// Predict the data-brick count of every non-empty FEC segment in stream
+/// order for automatic profile striping. The streaming writer emits:
+/// - an optional dictionary brick as its own segment when solid members exist
+///   (or merged with the non-solid segment otherwise);
+/// - one brick per SOLID group frame, as its own segment;
+/// - greedily raw-capped bricks for non-solid files, as one segment.
+///
+/// The prediction drives only stripe-size selection; if a pathological frame
+/// overhead flush produces more bricks than predicted, the remaining bricks
+/// stay valid but uncovered instead of corrupting the FEC table.
+fn auto_fec_segment_bricks(
+    entries: &[M1StreamEntry],
+    feed_order: &[usize],
+    plan: &M1ArchivePlan,
+    max_frame_raw: u32,
+) -> Vec<u64> {
+    let max_raw = u64::from(max_frame_raw);
+    if max_raw == 0 {
+        return Vec::new();
+    }
+    let mut solid_bricks = 0u64;
+    let mut solid_frame_raw = 0u64;
+    for &idx in &plan.solid_members {
+        let size = entries.get(idx).map_or(0, |entry| entry.size);
+        if solid_frame_raw > 0 && solid_frame_raw.saturating_add(size) > max_raw {
+            solid_bricks = solid_bricks.saturating_add(1);
+            solid_frame_raw = 0;
+        }
+        solid_frame_raw = solid_frame_raw.saturating_add(size);
+    }
+    if solid_frame_raw > 0 {
+        solid_bricks = solid_bricks.saturating_add(1);
+    }
+
+    let mut file_bricks = 0u64;
+    let mut brick_raw = 0u64;
+    for &idx in feed_order {
+        let Some(entry) = entries.get(idx) else {
+            continue;
+        };
+        if entry.kind != 1 || plan.solid_members.binary_search(&idx).is_ok() {
+            continue;
+        }
+        let mut remaining = entry.size;
+        while remaining > 0 {
+            let frame = remaining.min(max_raw);
+            if brick_raw > 0 && brick_raw.saturating_add(frame) > max_raw {
+                file_bricks = file_bricks.saturating_add(1);
+                brick_raw = 0;
+            }
+            brick_raw = brick_raw.saturating_add(frame);
+            remaining -= frame;
+        }
+    }
+    if brick_raw > 0 {
+        file_bricks = file_bricks.saturating_add(1);
+    }
+
+    let mut segments = Vec::new();
+    if plan.dictionary.is_some() {
+        if solid_bricks > 0 {
+            segments.push(1);
+            segments.push(solid_bricks);
+            if file_bricks > 0 {
+                segments.push(file_bricks);
+            }
+        } else {
+            segments.push(1u64.saturating_add(file_bricks));
+        }
+    } else if file_bricks > 0 {
+        segments.push(file_bricks);
+    }
+    segments
+}
+
+/// Minimum adaptive frame/brick target for a given logical input size. Large
+/// archives keep a coarse floor to bound brick count and metadata growth;
+/// smaller archives may go down to 256 KiB so files near the 4-brick FEC
+/// boundary can become strippable.
+fn adaptive_min_frame_raw(total_input_bytes: u64) -> u32 {
+    const MIB: u64 = 1024 * 1024;
+    if total_input_bytes >= 256 * MIB {
+        1536 * 1024
+    } else if total_input_bytes >= 64 * MIB {
+        1024 * 1024
+    } else if total_input_bytes >= 16 * MIB {
+        512 * 1024
+    } else {
+        256 * 1024
+    }
+}
+
+/// Rank a candidate frame/brick cap by upper-bound parity bytes plus
+/// conservative metadata growth. Returns `(stripe_count, cost)`.
+fn adaptive_fec_cost(segments: &[u64], parity_count: u16, frame_cap: u32) -> (u64, u128) {
+    let mut stripes = 0u64;
+    let mut total_bricks = 0u64;
+    let mut parity_bytes = 0u128;
+    for &bricks in segments {
+        total_bricks = total_bricks.saturating_add(bricks);
+        if bricks < 4 {
+            continue;
+        }
+        let q = bricks.div_ceil(64);
+        stripes = stripes.saturating_add(q);
+        parity_bytes = parity_bytes
+            .saturating_add(u128::from(parity_count) * u128::from(q) * u128::from(frame_cap));
+    }
+    let metadata = u128::from(total_bricks.saturating_mul(ADAPTIVE_FEC_BRICK_COST_BYTES))
+        .saturating_add(u128::from(
+            stripes.saturating_mul(ADAPTIVE_FEC_STRIPE_COST_BYTES),
+        ));
+    (stripes, parity_bytes.saturating_add(metadata))
+}
+
+/// Choose the best candidate frame/brick raw target for `light`/`balanced`
+/// FEC using only size/brick-count prediction. Candidates are evaluated from
+/// largest to smallest, so equal estimated costs keep the coarser target.
+fn choose_adaptive_fec_frame_cap(
+    entries: &[M1StreamEntry],
+    feed_order: &[usize],
+    plan: &M1ArchivePlan,
+    base_cap: u32,
+    parity_count: u16,
+    total_input_bytes: u64,
+) -> u32 {
+    if base_cap == 0 {
+        return base_cap;
+    }
+    let min_cap = adaptive_min_frame_raw(total_input_bytes).min(base_cap);
+    let mut candidates = Vec::with_capacity(ADAPTIVE_FEC_CANDIDATE_KIB.len() + 1);
+    candidates.push(base_cap);
+    for &kib in ADAPTIVE_FEC_CANDIDATE_KIB {
+        let cap = kib.saturating_mul(1024);
+        if cap <= base_cap && cap >= min_cap {
+            candidates.push(cap);
+        }
+    }
+    candidates.sort_unstable_by(|a, b| b.cmp(a));
+    candidates.dedup();
+
+    let mut best: Option<(u32, u128)> = None;
+    for cap in candidates {
+        let segments = auto_fec_segment_bricks(entries, feed_order, plan, cap);
+        let (stripes, cost) = adaptive_fec_cost(&segments, parity_count, cap);
+        if stripes == 0 {
+            continue;
+        }
+        if best.is_none_or(|(_, best_cost)| cost < best_cost) {
+            best = Some((cap, cost));
+        }
+    }
+    best.map_or(base_cap, |(cap, _)| cap)
+}
+
+/// Sample up to four large files (> chosen cap) and test whether a 64 KiB
+/// middle chunk compresses under the configured codec/compete/filter policy.
+/// Returning `true` makes adaptive packing keep the historical frame cap so
+/// splitting frames never silently trades compression ratio for FEC parity.
+fn sample_frames_compressible(
+    owned: &[OwnedEntry],
+    chosen_cap: u32,
+    pack_options: &M1PackOptions,
+) -> bool {
+    let mut candidates: Vec<&OwnedEntry> = owned
+        .iter()
+        .filter(|entry| {
+            entry.kind == 1 && entry.size > u64::from(chosen_cap) && entry.source_path.is_some()
+        })
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    candidates.sort_by(|a, b| {
+        b.size
+            .cmp(&a.size)
+            .then_with(|| a.path.as_bytes().cmp(b.path.as_bytes()))
+    });
+    let mut picks = Vec::with_capacity(ADAPTIVE_FEC_SAMPLE_FILES);
+    if candidates.len() <= ADAPTIVE_FEC_SAMPLE_FILES {
+        picks.extend(0..candidates.len());
+    } else {
+        let last = candidates.len() - 1;
+        for slot in 0..ADAPTIVE_FEC_SAMPLE_FILES {
+            picks.push(last * slot / (ADAPTIVE_FEC_SAMPLE_FILES - 1));
+        }
+        picks.sort_unstable();
+        picks.dedup();
+    }
+
+    let Ok(store_len) = crate::codec_policy::store_frame_encoded_len(ADAPTIVE_FEC_SAMPLE_BYTES)
+    else {
+        return true;
+    };
+    let mut probe_options = *pack_options;
+    probe_options.max_frame_raw = ADAPTIVE_FEC_SAMPLE_BYTES as u32;
+    for idx in picks {
+        let entry = candidates[idx];
+        let Some(path) = entry.source_path.as_ref() else {
+            continue;
+        };
+        let Ok(mut file) = fs::File::open(path) else {
+            return true;
+        };
+        let offset = (entry.size - ADAPTIVE_FEC_SAMPLE_BYTES as u64) / 2;
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            return true;
+        }
+        let mut sample = vec![0u8; ADAPTIVE_FEC_SAMPLE_BYTES];
+        if file.read_exact(&mut sample).is_err() {
+            return true;
+        }
+        let Ok(frame) = crate::codec_policy::encode_data_frame(
+            &probe_options,
+            &sample,
+            None,
+            0,
+            2 * 1024 * 1024,
+        ) else {
+            return true;
+        };
+        if frame.len() < store_len {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_adaptive_fec_frame_cap(
+    owned: &[OwnedEntry],
+    entries: &[M1StreamEntry],
+    feed_order: &[usize],
+    plan: &M1ArchivePlan,
+    pack_options: &M1PackOptions,
+    base_cap: u32,
+    profile: FecProfile,
+    total_input_bytes: u64,
+) -> u32 {
+    let Some(parity_count) = profile.auto_parity_count() else {
+        return base_cap;
+    };
+    // Keep dictionary/solid plans on the historical frame cap: changing the
+    // solid frame size would alter dictionary-assisted compression behavior.
+    if plan.dictionary.is_some() {
+        return base_cap;
+    }
+    let chosen = choose_adaptive_fec_frame_cap(
+        entries,
+        feed_order,
+        plan,
+        base_cap,
+        parity_count,
+        total_input_bytes,
+    );
+    if chosen >= base_cap {
+        return base_cap;
+    }
+    if matches!(pack_options.codec, M1Codec::Store) && !pack_options.compete {
+        return chosen;
+    }
+    if sample_frames_compressible(owned, chosen, pack_options) {
+        return base_cap;
+    }
+    chosen
 }
 
 fn collect_input(

@@ -2,6 +2,25 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 未发布（v1.0.0 之后）：自动分条带 FEC 档位与自适应砖目标（不改 PAKT-1 字节格式）
+
+- **背景**：排查确认 Pakt 1.0 归档比源文件平均大约 20% 的根因不是 `--compete`，而是旧固定 FEC（尤其 4:2 在小/中等归档上写入约 50% 校验砖）。本次不改 PAKT-1 读取兼容性和冻结向量，仅新增自动分条带 FEC 档位、为 `light`/`balanced` 增加 FEC 感知的自适应砖目标，并调整 Opakt 界面档位。
+- **引擎与 CLI**：
+  - 新增公开 `pakt_engine::FecProfile`（`Light` / `Balanced` / `Strong`）与入口 `pack_paths_with_fec_profile`、`pack_paths_with_context_and_fec_profile`；CLI 新增 `--fec-profile <light|balanced|strong>`，与 `--fec` 互斥。
+  - `light`（r=1）和 `balanced`（r=2）按每个连续数据砖段自动均分条带（k≤64、覆盖尾砖、不足 4 砖的段跳过；若整包没有可建条带的段仍返回 `E_ARG` 且不落盘）；`strong` 等价固定 16,2，沿用旧 `--fec` 的固定条带参数与布局语义。旧 `--fec` / `--fec=K,R` 行为、归档字节与冻结向量不变。
+  - **自适应砖目标（仅 `light`/`balanced`）**：在写侧预扫描输入大小/砖数，对候选帧/砖 raw 上限（256 KiB 起至默认上限）估算“校验上界 `r × Σ条带数 × cap` + 元数据增长（128 B/砖 + 64 B/条带）”，选总代价最低且能形成至少一条条带的候选；代价相同时保留较粗粒度。大归档设下限避免砖数爆炸：逻辑输入 ≥256 MiB→1.5 MiB、≥64 MiB→1 MiB、≥16 MiB→512 KiB、其余→256 KiB；因此 3 砖左右无法建条带的小归档可自动细分为 ≥4 砖并启用 FEC。
+  - **压缩率保护**：当候选目标小于默认帧上限时，对 >候选上限的大文件最多抽 4 个（按大小分布）读取中部 64 KiB，用当前 codec/`--compete`/过滤器选项试编码；任一抽样帧小于对应 STORE 帧即判定可压缩，放弃自适应并保持默认上限。纯 STORE 非竞争模式无需探测。含字典/固实组计划时直接保持默认上限，不改固实帧与字典压缩行为。`strong` 与显式 `--fec` 不参与自适应。
+  - 读取/校验/修复端无需修改：PAKT-1 的 FEC 表本就支持每条带不同 k，旧读取端可校验自动档位归档；自适应只改写侧帧/砖分块与目录，不新增格式字段。
+- **Opakt**：
+  - 打包界面「纠错保护（FEC）」改为 关闭（默认）/ 轻量 / 均衡 / 强化，并保留 4:2 作为明确提示“高冗余高级选项、预计体积开销 ≥50%”的选项；移除“4:2 适合较小归档”的旧误导文案。
+  - `opakt-pakt` 新增 `PackConfig.fec_profile`（与旧 `fec` 互斥），`opakt-bridge` 支持 `off`/`light`/`balanced`/`strong` 并兼容旧 `16,2`/`4,2`；同步更新界面底部提示、README 与 UI mock 文案。Opakt 侧尚未随自适应改动重新验证或重新打包（其 `pakt-engine = "=1.0.0"` pin 仍待发布版本与 pin 同步决策）。
+- **实测体积（release CLI，`--plaintext --compete`，verify 均通过；改造前数据来自同一 release 基线）**：
+  - 微信目录（源 73,889,326 B）：关闭 FEC 73,197,663 B（-0.94%）；自动轻量 77,396,179 B → **自适应 74,878,723 B**（-2,517,456 B / -3.25%，相对源 +4.75% → **+1.34%**，1.5 MiB 砖）；自动均衡 81,594,627 B → **76,455,731 B**（-5,138,896 B / -6.30%，相对源 +10.43% → **+3.47%**）；原 4:2 为 114,748,291 B（+55.30%）。
+  - QQ 目录（源 311,592,547 B）：关闭 FEC 231,162,927 B（-25.81%）；自动轻量 239,559,955 B → **237,120,515 B**（-2,439,440 B / -1.02%，相对源 -23.12% → **-23.90%**，2.75 MiB 砖）；自动均衡 247,956,851 B → **242,895,971 B**（-5,060,880 B / -2.04%，相对源 -20.42% → **-22.05%**）；原 4:2 为 378,179,923 B（+21.37%）。
+  - 可压缩日志语料（12×2 MiB 重复日志，24 MiB）：改造前后轻量归档均 34,307 B、`max_frame_raw` 均 4 MiB、总砖数均 8（抽样保护生效，未改布局）；STORE 模式微信目录轻量归档 82,409,203 B → **75,718,403 B**（-6,690,800 B / -8.12%，`max_frame_raw` 8 MiB → 1.5 MiB）。
+- **验证**：`cargo fmt --all -- --check`、`cargo clippy -p pakt-engine -p pakt-cli --all-targets --offline -- -D warnings`、`cargo test --workspace --all-targets --offline`、`cargo build --release -p pakt-cli --offline`、`python tools/check_architecture_guards.py` 全部通过（含 `fec_pack` 8 项：新增不可压自适应、可压保护与旧 `--fec=4,2` 不回归；`pakt-conformance` 29 项冻结向量；`pakt-engine` 186 项）。四个自适应实测归档与 STORE 对照均 `verify --plaintext --threads 2` 通过；Opakt 侧本轮未重新验证或打包（上一轮使用临时本地 path patch 编译测试；不改变仓库 `pakt-engine = "=1.0.0"` pin）。
+- **边界**：可压缩保护是 64 KiB 抽样启发式（最多 4 个超过候选上限的大文件），不是全量压缩率证明；字典/固实组计划不启用自适应；极端帧开销导致实际砖数多于预测时，多出的尾砖保持合法归档但不被 FEC 覆盖（不改 FEC 表/不产生坏包）。自适应会改变砖/帧粒度：小归档可到 256 KiB，会升高目录/清单条目与随机访问粒度，代价模型只按保守元数据估算，不承诺所有语料都更小。真实大归档 A.pakt 仅做基线核对，未重打 10 GiB 样本；未重跑 WSL/fuzz/性能矩阵。
+
 ## v1.0.0（2026-12-27，首个稳定版；退出预览阶段）
 
 - **版本与发布目标**：workspace 版本 `0.0.0-preview.3` → `1.0.0`（内部依赖精确 pin 同步）；四个库 crate 按序发布 `1.0.0` 到 crates.io：`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`；GitHub 创建 `v1.0.0` 源码发行 tag/Release（非 pre-release，不附二进制）。`pakt-scheduler 0.0.0-preview.3` 为历史预览包，保留在 crates.io、不 yank，不再独立发布。

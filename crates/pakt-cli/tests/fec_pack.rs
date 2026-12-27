@@ -76,6 +76,25 @@ fn write_zero_files(dir: &Path, count: usize, size: usize) {
     }
 }
 
+fn write_incompressible_files(dir: &Path, count: usize, size: usize) {
+    fs::create_dir_all(dir).unwrap();
+    for i in 0..count {
+        let mut state =
+            0x9E37_79B9_7F4A_7C15u64 ^ ((i as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03));
+        let mut data = Vec::with_capacity(size);
+        while data.len() < size {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            data.extend_from_slice(&z.to_le_bytes());
+        }
+        data.truncate(size);
+        fs::write(dir.join(format!("f{i:02}.bin")), &data).unwrap();
+    }
+}
+
 fn write_dict_small_files(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     for i in 0..64u32 {
@@ -260,6 +279,10 @@ fn pack_help_lists_both_fec_forms() {
         let text = stdout(&out);
         assert!(text.contains("--fec"), "{text}");
         assert!(text.contains("--fec=K,R"), "{text}");
+        assert!(text.contains("--fec-profile"), "{text}");
+        assert!(text.contains("light"), "{text}");
+        assert!(text.contains("balanced"), "{text}");
+        assert!(text.contains("strong"), "{text}");
     }
 }
 
@@ -597,6 +620,56 @@ fn pack_fec_tail_uncovered_and_dict_auto_segment_boundaries() {
         "stderr: {}",
         stderr(&verify_dict)
     );
+    // --fec-profile light with dict auto: dictionary (1 brick) and SOLID
+    // group (1 brick) stay separate under-4-brick segments; the 16-brick
+    // non-solid segment gets its own k=16 stripe.
+    let profile_dict_archive = dir.path().join("dict-profile.pakt");
+    let out = run(&[
+        "pack",
+        "-o",
+        profile_dict_archive.to_str().unwrap(),
+        "--plaintext",
+        "--codec",
+        "paktlz",
+        "--dict",
+        "auto",
+        "--fec-profile",
+        "light",
+        dict_input.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("--dict auto fallback:"),
+        "{}",
+        stderr(&out)
+    );
+    let bytes = fs::read(&profile_dict_archive).unwrap();
+    let parsed_profile = parse_fec_archive(&bytes, Some(&ZERO_DEK));
+    assert_eq!(parsed_profile.data_bricks, 18);
+    assert_eq!(parsed_profile.table.entries.len(), 1);
+    let entry = &parsed_profile.table.entries[0];
+    assert_eq!((entry.data_count, entry.parity_count), (16, 1));
+    assert_eq!(entry.data_start_brick, 2);
+    assert_eq!(entry.parity_start_brick, 18);
+    assert_eq!(parsed_profile.sb.manifest_brick, 19);
+    assert_eq!(parsed_profile.sb.total_bricks, 20);
+    assert_eq!(parsed_profile.directory[0].flags, 0);
+    assert_eq!(parsed_profile.directory[1].flags, 0);
+    assert_eq!(parsed_profile.directory[18].flags, BRICK_FLAG_PARITY);
+    assert_eq!(parsed_profile.directory[19].flags, 0);
+    let verify_profile = run(&[
+        "verify",
+        profile_dict_archive.to_str().unwrap(),
+        "--plaintext",
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        verify_profile.status.success(),
+        "stderr: {}",
+        stderr(&verify_profile)
+    );
+
     let verify_tail = run(&[
         "verify",
         tail_archive.to_str().unwrap(),
@@ -609,4 +682,308 @@ fn pack_fec_tail_uncovered_and_dict_auto_segment_boundaries() {
         "stderr: {}",
         stderr(&verify_tail)
     );
+}
+
+#[test]
+fn pack_fec_profile_invalid_and_conflicting_options_are_e_arg() {
+    let dir = TestDir::new("fec-profile-invalid");
+    let input = dir.path().join("in.bin");
+    fs::write(&input, b"hello fec profile").unwrap();
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["--fec-profile", "extreme"],
+        vec!["--fec-profile", ""],
+        vec!["--fec-profile"],
+        vec!["--fec-profile", "light", "--fec-profile", "balanced"],
+        vec!["--fec", "--fec-profile", "light"],
+        vec!["--fec=4,2", "--fec-profile", "balanced"],
+        vec!["--fec-profile", "light", "--fec=4,2"],
+        vec!["--fec-profile", "strong", "--fec"],
+    ];
+    for (idx, extra) in cases.iter().enumerate() {
+        let out_path = dir.path().join(format!("bad-{idx}.pakt"));
+        let mut args: Vec<String> = vec![
+            "pack".into(),
+            "-o".into(),
+            out_path.to_string_lossy().into_owned(),
+            "--plaintext".into(),
+            "--no-progress".into(),
+        ];
+        args.extend(extra.iter().map(|s| (*s).to_string()));
+        args.push(input.to_string_lossy().into_owned());
+        let out = Command::new(pakt_bin())
+            .args(&args)
+            .env_remove("PAKT_PASSWORD")
+            .output()
+            .expect("spawn pakt");
+        assert!(!out.status.success(), "case {extra:?} unexpectedly passed");
+        let err = stderr(&out);
+        assert!(err.contains("E_ARG"), "case {extra:?}: {err}");
+        assert!(!out_path.exists(), "case {extra:?} left output");
+    }
+}
+
+#[test]
+fn pack_fec_profile_auto_covers_tail_and_strong_is_fixed_16_2() {
+    let dir = TestDir::new("fec-profile-layout");
+
+    // 20 identical 4 MiB zero files with PaktLZ -> exactly 20 data bricks.
+    let input = dir.path().join("profile-in");
+    write_zero_files(&input, 20, 4 * 1024 * 1024);
+
+    // Light (r=1) on 20 bricks -> one k=20 stripe covering every data brick.
+    let light_archive = dir.path().join("light.pakt");
+    let out = run(&[
+        "pack",
+        "-o",
+        light_archive.to_str().unwrap(),
+        "--plaintext",
+        "--codec",
+        "paktlz",
+        "--fec-profile",
+        "light",
+        input.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let bytes = fs::read(&light_archive).unwrap();
+    let parsed = parse_fec_archive(&bytes, Some(&ZERO_DEK));
+    assert_eq!(parsed.data_bricks, 20);
+    assert_eq!(parsed.table.entries.len(), 1);
+    let entry = &parsed.table.entries[0];
+    assert_eq!((entry.data_count, entry.parity_count), (20, 1));
+    assert_eq!(entry.data_start_brick, 0);
+    assert_eq!(entry.parity_start_brick, 20);
+    assert_eq!(parsed.sb.manifest_brick, 21);
+    assert_eq!(parsed.sb.total_bricks, 22);
+    assert_eq!(parsed.directory[20].flags, BRICK_FLAG_PARITY);
+    assert_eq!(parsed.directory[21].flags, 0, "manifest brick");
+
+    // Balanced (r=2) on 20 bricks -> one k=20 stripe with two parity bricks.
+    let balanced_archive = dir.path().join("balanced.pakt");
+    let out = run(&[
+        "pack",
+        "-o",
+        balanced_archive.to_str().unwrap(),
+        "--plaintext",
+        "--codec",
+        "paktlz",
+        "--fec-profile",
+        "balanced",
+        input.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let bytes = fs::read(&balanced_archive).unwrap();
+    let parsed = parse_fec_archive(&bytes, Some(&ZERO_DEK));
+    assert_eq!(parsed.data_bricks, 20);
+    assert_eq!(parsed.table.entries.len(), 1);
+    let entry = &parsed.table.entries[0];
+    assert_eq!((entry.data_count, entry.parity_count), (20, 2));
+    assert_eq!(entry.data_start_brick, 0);
+    assert_eq!(entry.parity_start_brick, 20);
+    assert_eq!(parsed.sb.manifest_brick, 22);
+    assert_eq!(parsed.sb.total_bricks, 23);
+
+    // Strong and bare --fec both stay fixed 16,2: one k=16 stripe, tail 4
+    // bricks uncovered (legacy semantics preserved).
+    let strong_archive = dir.path().join("strong.pakt");
+    let out = run(&[
+        "pack",
+        "-o",
+        strong_archive.to_str().unwrap(),
+        "--plaintext",
+        "--codec",
+        "paktlz",
+        "--fec-profile",
+        "strong",
+        input.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let strong_bytes = fs::read(&strong_archive).unwrap();
+    let strong = parse_fec_archive(&strong_bytes, Some(&ZERO_DEK));
+
+    let fixed_archive = dir.path().join("fixed.pakt");
+    let out = run(&[
+        "pack",
+        "-o",
+        fixed_archive.to_str().unwrap(),
+        "--plaintext",
+        "--codec",
+        "paktlz",
+        "--fec",
+        input.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let fixed_bytes = fs::read(&fixed_archive).unwrap();
+    let fixed = parse_fec_archive(&fixed_bytes, Some(&ZERO_DEK));
+
+    for parsed in [&strong, &fixed] {
+        assert_eq!(parsed.data_bricks, 20);
+        assert_eq!(parsed.table.entries.len(), 1);
+        let entry = &parsed.table.entries[0];
+        assert_eq!((entry.data_count, entry.parity_count), (16, 2));
+        assert_eq!(entry.data_start_brick, 0);
+        assert_eq!(entry.parity_start_brick, 20);
+        assert_eq!(parsed.sb.manifest_brick, 22);
+        assert_eq!(parsed.sb.total_bricks, 23);
+        assert_eq!(parsed.directory[20].flags, BRICK_FLAG_PARITY);
+        assert_eq!(parsed.directory[21].flags, BRICK_FLAG_PARITY);
+        assert_eq!(parsed.directory[4].flags, 0, "uncovered tail brick");
+        assert_eq!(parsed.directory[22].flags, 0, "manifest brick");
+    }
+    assert_eq!(strong.table, fixed.table);
+
+    for archive in [
+        &light_archive,
+        &balanced_archive,
+        &strong_archive,
+        &fixed_archive,
+    ] {
+        let verify = run(&[
+            "verify",
+            archive.to_str().unwrap(),
+            "--plaintext",
+            "--threads",
+            "2",
+        ]);
+        assert!(verify.status.success(), "stderr: {}", stderr(&verify));
+        assert!(stdout(&verify).contains("OK"), "{}", stdout(&verify));
+    }
+}
+
+#[test]
+fn pack_fec_profile_adaptive_uses_smaller_bricks_for_incompressible_input() {
+    let dir = TestDir::new("fec-adaptive-incompressible");
+    let input = dir.path().join("in");
+    write_incompressible_files(&input, 4, 4 * 1024 * 1024);
+    let input_s = input.to_str().unwrap();
+
+    for (profile, parity_count) in [("light", 1u16), ("balanced", 2u16)] {
+        let archive = dir.path().join(format!("{profile}.pakt"));
+        let out = run(&[
+            "pack",
+            "-o",
+            archive.to_str().unwrap(),
+            "--plaintext",
+            "--no-progress",
+            "--codec",
+            "paktlz",
+            "--fec-profile",
+            profile,
+            input_s,
+        ]);
+        assert!(out.status.success(), "{profile}: {}", stderr(&out));
+        let bytes = fs::read(&archive).unwrap();
+        let parsed = parse_fec_archive(&bytes, Some(&ZERO_DEK));
+        assert!(
+            parsed.data_bricks > 4,
+            "{profile}: adaptive target should split below the 4 MiB default, got {} bricks",
+            parsed.data_bricks
+        );
+        assert_eq!(parsed.table.entries.len(), 1, "{profile}");
+        let entry = &parsed.table.entries[0];
+        assert_eq!(entry.parity_count, parity_count, "{profile}");
+        assert_eq!(
+            u64::from(entry.data_count),
+            parsed.data_bricks,
+            "{profile}: one stripe covers all bricks"
+        );
+        assert_eq!(entry.data_start_brick, 0, "{profile}");
+        assert_eq!(entry.parity_start_brick, parsed.data_bricks, "{profile}");
+        assert!(
+            entry.block_len < 1024 * 1024,
+            "{profile}: expected sub-1 MiB adaptive bricks, got {}",
+            entry.block_len
+        );
+        assert_eq!(
+            parsed.sb.manifest_brick,
+            parsed.data_bricks + u64::from(parity_count),
+            "{profile}"
+        );
+        let verify = run(&[
+            "verify",
+            archive.to_str().unwrap(),
+            "--plaintext",
+            "--threads",
+            "2",
+        ]);
+        assert!(verify.status.success(), "{profile}: {}", stderr(&verify));
+        assert!(
+            stdout(&verify).contains("OK"),
+            "{profile}: {}",
+            stdout(&verify)
+        );
+    }
+
+    // Explicit legacy --fec=K,R must remain unadapted: four 4 MiB incompressible
+    // files still produce exactly four 4 MiB bricks and one 4,2 stripe.
+    let fixed_archive = dir.path().join("fixed-4-2.pakt");
+    let out = run(&[
+        "pack",
+        "-o",
+        fixed_archive.to_str().unwrap(),
+        "--plaintext",
+        "--no-progress",
+        "--codec",
+        "paktlz",
+        "--fec=4,2",
+        input_s,
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let fixed_bytes = fs::read(&fixed_archive).unwrap();
+    let fixed = parse_fec_archive(&fixed_bytes, Some(&ZERO_DEK));
+    assert_eq!(fixed.data_bricks, 4);
+    assert_eq!(fixed.table.entries.len(), 1);
+    let entry = &fixed.table.entries[0];
+    assert_eq!((entry.data_count, entry.parity_count), (4, 2));
+    assert!(entry.block_len >= 4 * 1024 * 1024, "{}", entry.block_len);
+}
+
+#[test]
+fn pack_fec_profile_adaptive_keeps_default_bricks_for_compressible_input() {
+    let dir = TestDir::new("fec-adaptive-compressible");
+    let input = dir.path().join("in");
+    write_zero_files(&input, 8, 2 * 1024 * 1024);
+    let input_s = input.to_str().unwrap();
+
+    for (profile, parity_count) in [("light", 1u16), ("balanced", 2u16)] {
+        let archive = dir.path().join(format!("{profile}.pakt"));
+        let out = run(&[
+            "pack",
+            "-o",
+            archive.to_str().unwrap(),
+            "--plaintext",
+            "--no-progress",
+            "--codec",
+            "paktlz",
+            "--fec-profile",
+            profile,
+            input_s,
+        ]);
+        assert!(out.status.success(), "{profile}: {}", stderr(&out));
+        let bytes = fs::read(&archive).unwrap();
+        let parsed = parse_fec_archive(&bytes, Some(&ZERO_DEK));
+        assert_eq!(
+            parsed.data_bricks, 4,
+            "{profile}: compressible sample must keep the historical 4 MiB brick target"
+        );
+        assert_eq!(parsed.table.entries.len(), 1, "{profile}");
+        let entry = &parsed.table.entries[0];
+        assert_eq!(
+            (entry.data_count, entry.parity_count),
+            (4, parity_count),
+            "{profile}"
+        );
+        let verify = run(&[
+            "verify",
+            archive.to_str().unwrap(),
+            "--plaintext",
+            "--threads",
+            "2",
+        ]);
+        assert!(verify.status.success(), "{profile}: {}", stderr(&verify));
+        assert!(
+            stdout(&verify).contains("OK"),
+            "{profile}: {}",
+            stdout(&verify)
+        );
+    }
 }

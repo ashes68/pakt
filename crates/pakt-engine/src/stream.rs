@@ -15,7 +15,7 @@ use crate::archive::{
 use crate::codec::{effective_mem_limit, M1Codec};
 use crate::codec_policy::encode_data_frame;
 use crate::control::{OperationControl, ProgressPhase};
-use crate::fec_writer::{FecParams, FecWriter, FecWriterError};
+use crate::fec_writer::{FecAutoConfig, FecParams, FecWriter, FecWriterError};
 use crate::frame_window::{FrameEncoder, FrameWindow};
 use crate::layout::{
     brick_mem_need_kib_for_encoded_frames, decode_dictionary_frame, decode_single_frame_raw,
@@ -372,6 +372,35 @@ impl<W: Write> M1StreamingArchive<W> {
         write_options: WriteOptions,
         recorder: Option<&ExecutionRecorder>,
     ) -> Result<Self, PaktError> {
+        Self::new_with_plan_and_write_options_and_recorder_and_fec_auto(
+            writer,
+            entries,
+            options,
+            meta,
+            plan,
+            write_options,
+            recorder,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_plan_and_write_options_and_recorder_and_fec_auto(
+        writer: W,
+        entries: &[M1StreamEntry],
+        options: &M1PackOptions,
+        meta: M1StreamMeta<'_>,
+        plan: M1ArchivePlan,
+        write_options: WriteOptions,
+        recorder: Option<&ExecutionRecorder>,
+        fec_auto: Option<FecAutoConfig>,
+    ) -> Result<Self, PaktError> {
+        if plan.fec.is_some() && fec_auto.is_some() {
+            return Err(err(
+                ErrorCode::Arg,
+                "fixed FEC parameters and FEC profile cannot be combined",
+            ));
+        }
         write_options.validate()?;
         options.validate_competition()?;
         if !pakt_spec::consts::PAD_UNITS.contains(&options.pad_unit) {
@@ -457,9 +486,16 @@ impl<W: Write> M1StreamingArchive<W> {
             &zero_dek,
             DEFAULT_ARGON2,
         )?;
-        let fec_writer = match plan.fec {
-            Some(params) => Some(FecWriter::new(params, dek_ref)?),
-            None => None,
+        let fec_writer = match (plan.fec, fec_auto) {
+            (Some(params), None) => Some(FecWriter::new(params, dek_ref)?),
+            (None, Some(auto)) => Some(FecWriter::new_auto(auto, dek_ref)?),
+            (None, None) => None,
+            (Some(_), Some(_)) => {
+                return Err(err(
+                    ErrorCode::Arg,
+                    "fixed FEC parameters and FEC profile cannot be combined",
+                ));
+            }
         };
         let archive = Self {
             writer,

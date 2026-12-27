@@ -15,7 +15,7 @@ Pakt 是一个离线归档格式与命令行工具：把文件和目录打成单
 - **单文件离线归档**：64 B 文件头、自包含清单、按砖（brick）校验与可校验跳读。
 - **压缩与过滤器**：默认 PaktLZ FAST（非竞争下大于 64 KiB 的数据帧会自动做 64 KiB STORE 预检与回退，压不动的帧直接按 STORE 存储）；另支持 STORE、Zstd、XZ（显式 `--codec xz` 对大于 64 KiB 的帧同样先做 64 KiB 预检与整帧 STORE 回退；默认 preset 6（Normal BT4），`--codec xz` 或 `--compete` 下可用 `--xz-profile max|balanced|fast` 选择编码策略（`balanced`=Normal HC4 `nice_len=32` 中间档，`fast`=preset 1 Fast HC4），码流与读取端不变）与逐帧竞争选择（竞争统一 4 MiB 帧，大于 64 KiB 的帧先做 64 KiB 样本探测，所有候选样本都压不过 STORE 时直接写 STORE、不再整帧编码）；支持强制预压缩过滤器、字典与固实组。
 - **加密与签名**：口令或收件人公钥加密；可选 Ed25519 + ML-DSA-65 双算法归档签名。
-- **完整性与修复**：BLAKE3 链与逐砖 AEAD；可选 FEC 冗余与 `pakt repair` 原地修复；`pakt rekey` 支持换密换钥。
+- **完整性与修复**：BLAKE3 链与逐砖 AEAD；可选 FEC 冗余（`--fec-profile light|balanced` 按连续数据段自动均分 k≤64 条带、覆盖尾砖，并按校验开销与元数据代价自动选择更小的帧/砖目标；抽样发现大文件仍可压缩或含字典/固实组时保持默认帧上限，`strong`/旧 `--fec` 保持固定 16,2）与 `pakt repair` 原地修复；`pakt rekey` 支持换密换钥。
 - **CLI 体验**：7 个长耗时命令支持进度条与 Ctrl+C / Ctrl+Break 协作式取消（退出码 130），进度只写 stderr，不污染 stdout；`pakt pack --threads N` 可选启用写侧帧并行，`verify`/`extract` 等 `--threads N` 读侧除多砖并行外，在单砖多帧且声明解码预算允许时会启用帧级并行。
 - **Rust 库 API**：`pakt-engine` 提供读侧、写侧、提取、签名、修复、换钥、密钥文件、进度/取消与 push 式流写入器；写侧支持公开 `WriteOptions`/`pack_paths_with_write_options`/`PushArchiveWriter::new_with_write_options` 的有界有序帧并行，并提供 `tuning` 设备性能自适应规划 API（`DeviceProfile`/`WorkloadHint`/`ExecutionPolicy`/`plan_execution` → `ExecutionPlan`），以及可选的 `OperationContext`/`ExecutionRecorder`/`ExecutionReport` 执行记账（计划槽位/预留 vs 实际调度记账峰值，不是进程 RSS）；仅支持 64 位目标，最低 Rust `1.92`。
 - **实验与预研边界**：`Codec::PaktLzHc`（`0x02`）是实验性变体（CLI 不暴露、不推荐新归档）；PaktCM 仍是独立预研线，未纳入当前默认能力。
