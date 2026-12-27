@@ -11,6 +11,7 @@
   - 解析稳健性：coverage-guided fuzz 只有一次 91 秒结构解析冒烟，24 小时 fuzz 未运行；
   - 性能与资源：`A5-WIN-STARTUP`（Windows 启动/短命令变慢）未修复、未判 PASS；10 GiB 与多帧性能矩阵未随本版复跑；真实 HDD/网络盘硬件、Windows 冷缓存与 extract 多阶段聚合未实测；
   - 平台与发布：仅验证 Windows x64 MSVC 与 WSL Ubuntu-26.04 x86_64 GNU；Windows ARM64、Linux musl、Android、macOS/iOS 未验证；不附桌面二进制；未做发布回滚演练与漏洞报告邮箱端到端验证。
+- **发布后状态（2026-12-27 已回读）**：git 提交 `1142fd0`（`release: prepare v1.0.0 stable release`）已推送 `origin/main`，附注 tag `v1.0.0` 已推送；GitHub Release `v1.0.0` 已创建（Latest，非 pre-release，无二进制资产）；四个 crate 已按序发布并回读 `crates.io` API，`1.0.0` 均已上线：`pakt-spec`（00:04:42）→ `pakt-crypto`（00:05:01）→ `pakt-filters`（00:05:14）→ `pakt-engine`（00:06:24，UTC+8 记录；首次上传遇 schannel 握手失败，重试成功）；独立临时消费者项目仅依赖 `pakt-engine = "=1.0.0"`（crates.io）编译并运行输出 `consumer-ok`。
 - **稳定版承诺**：自 `1.0.0` 起遵守 PAKT-1 的 `1.x` 向后兼容承诺（`1.x` 读取既有归档；不兼容变更需提升主版本号）；安全修复按维护者能力在 CHANGELOG / SECURITY 披露，不构成 SLA。
 - **边界**：`v1.0.0` 由预览线直接转正，不表示上述未完成项已闭合；决定记录见 `docs/路线图与预览版退出条件-v1.md#v100-exit`，已知限制见 `docs/预览版功能与风险报告-v1.md`。
 
