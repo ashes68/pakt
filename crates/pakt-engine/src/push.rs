@@ -9,6 +9,7 @@
 //! FEC, content hashes, name policy, signing) is supported.
 
 use crate::archive::{M1PackOptions, M1_DIR_MODE, M1_FILE_MODE, M2_FAST_MAX_FRAME_RAW};
+use crate::codec_policy::FrameStrategy;
 use crate::control::engine_from_stream;
 use crate::error::EngineError;
 use crate::host;
@@ -221,6 +222,15 @@ impl<W: Write> PushArchiveWriter<W> {
             input_bytes: 0,
             signed: options.signing_key.is_some(),
         })
+    }
+
+    /// Configure opt-in frame strategy (`coalesce`, `auto_filter`,
+    /// `zstd_profile`) before the first [`Self::begin_file`] call. Invalid
+    /// combinations return `E_ARG` without writing any file data.
+    pub fn set_frame_strategy(&mut self, strategy: FrameStrategy) -> Result<(), EngineError> {
+        self.inner
+            .set_frame_strategy(strategy)
+            .map_err(engine_from_stream)
     }
 
     /// Begin streaming the regular-file entry at `entry_index`.

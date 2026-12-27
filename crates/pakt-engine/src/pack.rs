@@ -338,13 +338,37 @@ pub fn pack_paths_with_strategy(
     write_options: WriteOptions,
     control: crate::control::OperationControl<'_>,
 ) -> Result<PackSummary, EngineError> {
+    pack_paths_with_context_and_strategy(
+        out_path,
+        inputs,
+        secret,
+        options,
+        strategy,
+        write_options,
+        crate::control::OperationContext::from_control(control),
+    )
+}
+
+/// Full-context variant of [`pack_paths_with_strategy`]: combines an explicit
+/// [`PackStrategy`] with `OperationContext` (`ExecutionRecorder`, progress and
+/// cancellation). Default `PackStrategy` output is byte-identical to
+/// [`pack_paths_with_context`].
+pub fn pack_paths_with_context_and_strategy(
+    out_path: &Path,
+    inputs: &[impl AsRef<Path>],
+    secret: Secret<'_>,
+    options: &PackOptions,
+    strategy: &PackStrategy,
+    write_options: WriteOptions,
+    context: crate::control::OperationContext<'_>,
+) -> Result<PackSummary, EngineError> {
     pack_paths_impl(
         out_path,
         inputs,
         secret,
         options,
         write_options,
-        crate::control::OperationContext::from_control(control),
+        context,
         *strategy,
     )
 }
@@ -450,6 +474,11 @@ fn pack_paths_impl(
     }
     if frame_strategy.auto_filter && options.compete {
         return Err(EngineError::arg("--auto-filter conflicts with --compete"));
+    }
+    if frame_strategy.zstd_profile != ZstdProfile::Fast && options.codec != M1Codec::Zstd {
+        return Err(EngineError::arg(
+            "non-fast zstd_profile requires Codec::Zstd",
+        ));
     }
     options.codec.validate_pack_mode(options.compete)?;
     if let Some(fec) = options.fec {

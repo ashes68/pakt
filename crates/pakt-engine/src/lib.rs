@@ -216,8 +216,9 @@ pub use extract::{
 pub use fec_writer::{FecParams, FecProfile, FEC_DEFAULT_K, FEC_DEFAULT_R};
 #[cfg(feature = "async")]
 pub use future::{
-    extract_archive_async, pack_paths_async, spawn_blocking, verify_archive_file_async, AsyncError,
-    AsyncOperationControl, BlockingTask, JoinError, OwnedSecret,
+    extract_archive_async, pack_paths_async, pack_paths_with_strategy_async, spawn_blocking,
+    verify_archive_file_async, AsyncError, AsyncOperationControl, BlockingTask, JoinError,
+    OwnedSecret,
 };
 pub use keys::{
     keygen_identity, keygen_signing_key, read_identity_key, read_signing_key, IdentityKeySummary,
@@ -225,9 +226,10 @@ pub use keys::{
 };
 pub use pack::{
     pack_paths, pack_paths_with_context, pack_paths_with_context_and_fec_profile,
-    pack_paths_with_control, pack_paths_with_control_and_write_options,
-    pack_paths_with_fec_profile, pack_paths_with_strategy, pack_paths_with_write_options,
-    PackOptions, PackStrategy, PackSummary,
+    pack_paths_with_context_and_strategy, pack_paths_with_control,
+    pack_paths_with_control_and_write_options, pack_paths_with_fec_profile,
+    pack_paths_with_strategy, pack_paths_with_write_options, PackOptions, PackStrategy,
+    PackSummary,
 };
 pub use pakt_crypto::identity::Identity;
 pub use pakt_crypto::signature::SigningKeyPair;

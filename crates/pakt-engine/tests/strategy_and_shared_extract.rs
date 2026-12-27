@@ -472,3 +472,141 @@ fn coalesce_with_fec_password_and_full_extract_refuses_overwrite() {
     assert_eq!(fs::read(&victim_dest).unwrap(), b"KEEP ME");
     assert!(!failure.report.extracted.is_empty());
 }
+
+#[test]
+fn api_alignment_context_strategy_push_writer_and_zstd_validation() {
+    let dir = TestDir::new("api-align");
+    let src = dir.path().join("corpus");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    let mut payloads = Vec::new();
+    for (name, seed) in [("a.log", 11u32), ("b.log", 22u32), ("sub/c.log", 33u32)] {
+        let bytes = pseudo_bytes(180_000 + seed as usize, seed);
+        fs::write(src.join(name), &bytes).unwrap();
+        payloads.push((name.replace("sub/", ""), bytes));
+    }
+    let src_paths: Vec<PathBuf> = ["a.log", "b.log", "sub/c.log"]
+        .iter()
+        .map(|n| src.join(n))
+        .collect();
+
+    // 1. Context + strategy + ExecutionRecorder path entry.
+    let recorder = pakt_engine::ExecutionRecorder::new();
+    let ctx = pakt_engine::OperationContext::new().with_recorder(&recorder);
+    let arc = dir.path().join("ctx-strategy.pakt");
+    let strategy = PackStrategy {
+        coalesce: true,
+        ..PackStrategy::default()
+    };
+    pakt_engine::pack_paths_with_context_and_strategy(
+        &arc,
+        &src_paths,
+        Secret::Plaintext,
+        &PackOptions {
+            codec: Codec::Zstd,
+            ..PackOptions::default()
+        },
+        &strategy,
+        WriteOptions::default(),
+        ctx,
+    )
+    .unwrap();
+    let report = recorder.report().expect("execution report recorded");
+    assert!(report.planned_slots() >= 1 && report.task_reserve_kib() > 0);
+
+    // 2. PushArchiveWriter::set_frame_strategy (public push API).
+    let entries = vec![
+        pakt_engine::PackEntry::file("a.log", payloads[0].1.len() as u64, 0),
+        pakt_engine::PackEntry::file("b.log", payloads[1].1.len() as u64, 0),
+        pakt_engine::PackEntry::file("c.log", payloads[2].1.len() as u64, 0),
+    ];
+    let mut push = pakt_engine::PushArchiveWriter::new_with_write_options(
+        Vec::new(),
+        &entries,
+        Secret::Plaintext,
+        &PackOptions {
+            codec: Codec::Zstd,
+            ..PackOptions::default()
+        },
+        WriteOptions::default(),
+    )
+    .unwrap();
+    push.set_frame_strategy(pakt_engine::FrameStrategy {
+        coalesce: true,
+        zstd_profile: ZstdProfile::Balanced,
+        ..pakt_engine::FrameStrategy::default()
+    })
+    .unwrap();
+    push.begin_file(0).unwrap();
+    let late_err = push
+        .set_frame_strategy(pakt_engine::FrameStrategy::default())
+        .unwrap_err();
+    assert_eq!(late_err.code(), Some(ErrorCode::Arg));
+    push.push_chunk(&payloads[0].1).unwrap();
+    push.end_file().unwrap();
+    push.push_file(1, &mut &payloads[1].1[..]).unwrap();
+    push.push_file(2, &mut &payloads[2].1[..]).unwrap();
+    let (push_bytes, _) = push.finish().unwrap();
+    let push_arc = dir.path().join("push-strategy.pakt");
+    fs::write(&push_arc, &push_bytes).unwrap();
+
+    for path in [&arc, &push_arc] {
+        let dest = dir.path().join(format!(
+            "out-{}",
+            path.file_stem().unwrap().to_string_lossy()
+        ));
+        let report = extract_archive(
+            path,
+            &dest,
+            Secret::Plaintext,
+            &[],
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.extracted.len(), 3);
+
+        for (name, bytes) in &payloads {
+            assert_eq!(
+                fs::read(dest.join(name)).unwrap(),
+                *bytes,
+                "mismatch {name}"
+            );
+        }
+    }
+
+    // 3. Non-fast zstd_profile with non-Zstd codec rejected with E_ARG and no output.
+    let bad_arc = dir.path().join("bad-zstd.pakt");
+    let err = pakt_engine::pack_paths_with_strategy(
+        &bad_arc,
+        &src_paths[..1],
+        Secret::Plaintext,
+        &PackOptions {
+            codec: Codec::PaktLz,
+            ..PackOptions::default()
+        },
+        &PackStrategy {
+            zstd_profile: ZstdProfile::Max,
+            ..PackStrategy::default()
+        },
+        WriteOptions::default(),
+        pakt_engine::OperationControl::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Arg));
+    assert!(!bad_arc.exists());
+
+    let mut bad_push = pakt_engine::PushArchiveWriter::new_with_write_options(
+        Vec::new(),
+        &entries,
+        Secret::Plaintext,
+        &PackOptions::default(),
+        WriteOptions::default(),
+    )
+    .unwrap();
+    let push_err = bad_push
+        .set_frame_strategy(pakt_engine::FrameStrategy {
+            zstd_profile: ZstdProfile::Balanced,
+            ..pakt_engine::FrameStrategy::default()
+        })
+        .unwrap_err();
+    assert_eq!(push_err.code(), Some(ErrorCode::Arg));
+}

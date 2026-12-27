@@ -190,3 +190,53 @@ fn typed_async_wrappers_round_trip_with_controls_and_reports() {
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn async_pack_with_strategy_matches_sync() {
+    let dir = unique_dir("strategy-async");
+    let input = dir.join("input.log");
+    let payload: Vec<u8> = (0..600_000)
+        .map(|i| ((i / 7 + i % 23) % 97) as u8)
+        .collect();
+    fs::write(&input, &payload).unwrap();
+    let archive = dir.join("async-strategy.pakt");
+    let strategy = pakt_engine::PackStrategy {
+        coalesce: true,
+        zstd_profile: pakt_engine::ZstdProfile::Balanced,
+        ..pakt_engine::PackStrategy::default()
+    };
+    let options = PackOptions {
+        codec: pakt_engine::Codec::Zstd,
+        ..PackOptions::default()
+    };
+    let summary = block_on(pakt_engine::pack_paths_with_strategy_async(
+        archive.clone(),
+        vec![input.clone()],
+        OwnedSecret::plaintext(),
+        options,
+        strategy,
+        WriteOptions::default(),
+        AsyncOperationControl::new(),
+    ))
+    .expect("async strategy pack succeeds");
+    assert_eq!(summary.entry_count, 1);
+
+    let bad = block_on(pakt_engine::pack_paths_with_strategy_async(
+        dir.join("bad.pakt"),
+        vec![input],
+        OwnedSecret::plaintext(),
+        PackOptions::default(),
+        pakt_engine::PackStrategy {
+            zstd_profile: pakt_engine::ZstdProfile::Max,
+            ..pakt_engine::PackStrategy::default()
+        },
+        WriteOptions::default(),
+        AsyncOperationControl::new(),
+    ));
+    assert!(matches!(
+        bad,
+        Err(AsyncError::Operation(err)) if err.code() == Some(pakt_engine::ErrorCode::Arg)
+    ));
+    assert!(!dir.join("bad.pakt").exists());
+    let _ = fs::remove_dir_all(&dir);
+}

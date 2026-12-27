@@ -12,7 +12,7 @@ use crate::archive::{
     InspectInfo, M1PackOptions, Secret, SecretMaterial, DEFAULT_ARGON2, M1_GENERATOR,
     M1_MAX_DECODER_MEM_KIB,
 };
-use crate::codec::{effective_mem_limit, M1Codec};
+use crate::codec::{effective_mem_limit, M1Codec, ZstdProfile};
 use crate::codec_policy::{encode_data_frame, encode_frame_strategy, FrameStrategy};
 use crate::control::{OperationControl, ProgressPhase};
 use crate::fec_writer::{FecAutoConfig, FecParams, FecWriter, FecWriterError};
@@ -775,6 +775,9 @@ impl<W: Write> M1StreamingArchive<W> {
                 "auto_filter cannot be combined with compete mode",
             )
             .into());
+        }
+        if strategy.zstd_profile != ZstdProfile::Fast && self.options.codec != M1Codec::Zstd {
+            return Err(err(ErrorCode::Arg, "non-fast zstd_profile requires Zstd codec").into());
         }
         self.frame_strategy = strategy;
         Ok(())

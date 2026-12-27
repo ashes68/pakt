@@ -65,7 +65,10 @@ use crate::archive::Secret;
 use crate::control::{OperationContext, OperationControl, ProgressEvent, ProgressObserver};
 use crate::error::EngineError;
 use crate::extract::{extract_archive_with_control, ExtractFailure, ExtractOptions, ExtractReport};
-use crate::pack::{pack_paths_with_context, PackOptions, PackSummary};
+use crate::pack::{
+    pack_paths_with_context, pack_paths_with_context_and_strategy, PackOptions, PackStrategy,
+    PackSummary,
+};
 use crate::pipeline::{ReadOptions, WriteOptions};
 use crate::report::ExecutionRecorder;
 use crate::source::FileSource;
@@ -416,6 +419,40 @@ pub async fn pack_paths_async(
             &inputs,
             secret.as_secret(),
             &options,
+            write_options,
+            context,
+        )
+    })?;
+    let result = task.await?;
+    result.map_err(AsyncError::Operation)
+}
+
+/// Owned-input async equivalent of
+/// [`pack_paths_with_context_and_strategy`](crate::pack_paths_with_context_and_strategy)
+/// with an explicit opt-in [`PackStrategy`]. Progress, cancellation, and
+/// execution recording are forwarded like [`pack_paths_async`].
+///
+/// # Errors
+///
+/// Returns [`AsyncError::Operation`] for pack/argument/cancellation failures
+/// and [`AsyncError::Join`] when the task cannot start or panics.
+pub async fn pack_paths_with_strategy_async(
+    out_path: std::path::PathBuf,
+    inputs: Vec<std::path::PathBuf>,
+    secret: OwnedSecret,
+    options: PackOptions,
+    strategy: PackStrategy,
+    write_options: WriteOptions,
+    control: AsyncOperationControl,
+) -> Result<PackSummary, AsyncError<EngineError>> {
+    let task = spawn_blocking(move || {
+        let context = control.context();
+        pack_paths_with_context_and_strategy(
+            &out_path,
+            &inputs,
+            secret.as_secret(),
+            &options,
+            &strategy,
             write_options,
             context,
         )
