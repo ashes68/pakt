@@ -80,7 +80,9 @@
 //!   data frames larger than 64 KiB as `STORE` when a 64 KiB sample probe does
 //!   not shrink it or the full PaktLZ frame is not strictly smaller than
 //!   `STORE`; frames of at most 64 KiB and the pure `paktlz` encoder functions
-//!   are unchanged.
+//!   are unchanged. The PaktLZ FAST encoder (v3) uses a 5-byte hash chain with
+//!   a shallow lazy pass; the PZL1 bitstream and decoder are unchanged, while
+//!   default encoded bytes differ from v2.
 //! * Competing archive writing (`compete == true`) uses 4 MiB frames so PaktLZ
 //!   FAST is eligible for every frame alongside ZSTD, XZ and STORE. Frames
 //!   larger than 64 KiB rank candidates on a 64 KiB sample first; when no
@@ -93,7 +95,11 @@
 //!   [`Codec::Zstd`], or [`Codec::Xz`].
 //! * [`extract_archive`] with no selected members verifies the whole archive
 //!   (including the Merkle root, FEC parity MAC and per-file content hashes)
-//!   while writing same-directory temporary files inside the destination;
+//!   while writing same-directory temporary files inside the destination
+//!   (creation, writing, mtime, fsync and close run on an internal
+//!   per-entry-sharded writer pool of up to 16 I/O helper threads with a global
+//!   32 MiB queued-byte budget, independent of `ReadOptions::threads`, and
+//!   archive directories are pre-created in parallel before the scan);
 //!   final files are published by rename in manifest order only after every
 //!   check passes, and a failure or cancellation before publication removes
 //!   the temporary files and directories created by the call. Archives whose

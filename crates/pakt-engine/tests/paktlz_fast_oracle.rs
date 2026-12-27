@@ -13,10 +13,12 @@
 //! PAKT-1 freezes the decoder-visible bitstream rules, while the FAST encoder's
 //! exact parse/match choices determine compressed bytes. This oracle pins
 //! SHA-256 of the concatenated `(name_len, name, dict_len, encoded_len,
-//! encoded_bytes)` stream produced by the v2 encoder (`2026-12-24`, E-M2-11)
-//! across ~90 deterministic cases covering order-0/order-1 literal models,
-//! rep distances, lazy matching, block/window boundaries and dictionary history,
-//! and also verifies round-trip decoding and `encode_fast == encode_fast_with_dict(_, &[])`.
+//! encoded_bytes)` stream produced by the v3 encoder (`2026-12-27`, E-M2-11:
+//! 5-byte hash chains and a shallow lazy lookahead) across ~90 deterministic
+//! cases covering order-0/order-1 literal models, rep distances, lazy matching,
+//! block/window boundaries and dictionary history, and also verifies round-trip
+//! decoding and `encode_fast == encode_fast_with_dict(_, &[])`. The v2 digest
+//! (`2026-12-24`) was `3fdf1938fa22ba8f03578c34d22d2b1dc3468b9bee540de4106939d10900abd6`.
 
 use pakt_engine::paktlz::{decode, encode_fast, encode_fast_with_dict, PAKTLZ_FAST_WINDOW_LOG};
 use sha2::{Digest, Sha256};
@@ -341,4 +343,4 @@ fn paktlz_fast_encoder_output_is_byte_exact() {
 }
 
 const EXPECTED_ORACLE_SHA256: &str =
-    "3fdf1938fa22ba8f03578c34d22d2b1dc3468b9bee540de4106939d10900abd6";
+    "348165ba5fd4725793cca9ea1fe7ca40bac88bc4aed85b314b7c1e79d0e30369";

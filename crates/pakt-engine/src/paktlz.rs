@@ -1503,9 +1503,13 @@ pub fn encode_fixture_blocks(
 // single-threaded encoding while keeping compressed size in the same class as
 // the original greedy + lazy parser and leaving the decoder untouched.
 //
-// Structure (v2, 2026-12-24):
+// Structure (v3, 2026-12-27):
 // 1. Probe/parse loop: greedy with a 1-step lazy check for matches shorter
-//    than 48 bytes, rep-cache probes first, and a 5-byte minimum match.
+//    than 16 bytes, rep-cache probes first, and a 5-byte minimum match.
+//    - Hash chains are keyed on 5 bytes (the minimum match length), so a
+//      chain only links positions that can actually reach MIN_MATCH; entries
+//      that share four bytes but not the fifth no longer consume chain
+//      budget. Positions with fewer than 5 bytes left are not inserted.
 //    - Long literal runs advance by a bounded skip step
 //      `1 + (literal_run >> SKIP_SHIFT)` capped at `MAX_SKIP` (256), so
 //      incompressible data costs a small fraction of a probe per byte instead
@@ -1515,6 +1519,9 @@ pub fn encode_fixture_blocks(
 //      after 16 candidates once the best match is at least 16 bytes, avoiding
 //      deep walks on repetitive data while preserving long-match discovery in
 //      heterogeneous data.
+//    - The lazy lookahead at `pos + 1` uses a shallow 4-candidate walk: it
+//      only needs to detect a clearly better match one byte later, and a
+//      full-depth probe there dominated short-match cost.
 //    - A hash-chain candidate must exceed a rep match by one byte
 //      (`REP_BIAS`), so cheap rep distances are kept when lengths tie.
 //    - A match records its start position plus the next 24 bytes (bounded
@@ -1540,7 +1547,9 @@ const PAKTLZ_FAST_CHAIN_FAST: usize = 16;
 const PAKTLZ_FAST_CHAIN_KEEP: usize = 16;
 const PAKTLZ_FAST_NICE_LEN: usize = 128;
 /// 1-step lazy check threshold: matches shorter than this probe `pos + 1`.
-const PAKTLZ_FAST_LAZY_MAX: usize = 48;
+const PAKTLZ_FAST_LAZY_MAX: usize = 16;
+/// Shallow chain budget for the lazy lookahead at `pos + 1`.
+const PAKTLZ_FAST_LAZY_CHAIN: usize = 4;
 /// Extra hash insertions at the start of a match (prefix indexing).
 const PAKTLZ_FAST_INSERT_EXTRA: usize = 24;
 /// A hash-chain candidate must beat a rep match by this many bytes.
@@ -1571,9 +1580,29 @@ fn fast_hash4(word: u32, hash_bits: u32) -> usize {
     (word.wrapping_mul(0x9E37_79B1) >> (32 - hash_bits)) as usize
 }
 
+/// 5-byte hash used by the FAST encoder's chains. Keying on the minimum match
+/// length keeps 4-byte-only coincidences out of the chain; the fifth byte is
+/// folded into the high half of the 64-bit product input.
+#[inline]
+fn fast_hash5(raw: &[u8], pos: usize, hash_bits: u32) -> Option<usize> {
+    let bytes = raw.get(pos..pos + 5)?;
+    let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let word5 = u64::from(word) | (u64::from(bytes[4]) << 32);
+    Some((word5.wrapping_mul(0x9E37_79B1_85EB_CA87) >> (64 - hash_bits)) as usize)
+}
+
 fn fast_hash_insert(raw: &[u8], pos: usize, hash_bits: u32, head: &mut [u32], prev: &mut [u32]) {
     if let Some(&word) = raw[pos..].first_chunk::<4>() {
         let hash = fast_hash4(u32::from_le_bytes(word), hash_bits);
+        prev[pos] = head[hash];
+        head[hash] = (pos + 1) as u32;
+    }
+}
+
+/// Insert `pos` into the FAST encoder's 5-byte hash chain. Positions with
+/// fewer than 5 remaining bytes cannot start a match and are skipped.
+fn fast_hash_insert5(raw: &[u8], pos: usize, hash_bits: u32, head: &mut [u32], prev: &mut [u32]) {
+    if let Some(hash) = fast_hash5(raw, pos, hash_bits) {
         prev[pos] = head[hash];
         head[hash] = (pos + 1) as u32;
     }
@@ -1602,6 +1631,7 @@ fn fast_match_length(raw: &[u8], source: usize, pos: usize, start: usize) -> usi
     len
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fast_find_match(
     raw: &[u8],
     pos: usize,
@@ -1610,9 +1640,10 @@ fn fast_find_match(
     head: &[u32],
     prev: &[u32],
     hash_bits: u32,
+    depth_limit: usize,
 ) -> Option<FastMatch> {
     let remaining = raw.len() - pos;
-    if remaining < 3 {
+    if remaining < PAKTLZ_FAST_MIN_MATCH {
         return None;
     }
     let mut best_len = 0usize;
@@ -1644,10 +1675,9 @@ fn fast_find_match(
     }
     if let Some(&target) = raw[pos..].first_chunk::<4>() {
         let target_word = u32::from_le_bytes(target);
-        let hash = fast_hash4(target_word, hash_bits);
-        let mut candidate = head[hash];
+        let mut candidate = fast_hash5(raw, pos, hash_bits).map_or(0, |hash| head[hash]);
         let mut depth = 0usize;
-        while candidate != 0 && depth < PAKTLZ_FAST_MAX_CHAIN {
+        while candidate != 0 && depth < depth_limit {
             let source = (candidate - 1) as usize;
             if source >= pos {
                 break;
@@ -2281,7 +2311,7 @@ pub fn encode_fast_with_dict(raw: &[u8], dict: &[u8]) -> Result<Vec<u8>, PaktErr
     let mut head = vec![0u32; 1usize << hash_bits];
     let mut prev = vec![0u32; combined.len()];
     for history_pos in 0..base {
-        fast_hash_insert(combined, history_pos, hash_bits, &mut head, &mut prev);
+        fast_hash_insert5(combined, history_pos, hash_bits, &mut head, &mut prev);
     }
     let mut writer = Pzl1Writer::new(raw.len(), LiteralPolicy::Fast);
     let mut rep = [0usize; 4];
@@ -2291,11 +2321,19 @@ pub fn encode_fast_with_dict(raw: &[u8], dict: &[u8]) -> Result<Vec<u8>, PaktErr
     let mut pending_match: Option<FastMatch> = None;
 
     while pos < combined.len() {
-        let Some(matched) = pending_match
-            .take()
-            .or_else(|| fast_find_match(combined, pos, window_size, &rep, &head, &prev, hash_bits))
-        else {
-            fast_hash_insert(combined, pos, hash_bits, &mut head, &mut prev);
+        let Some(matched) = pending_match.take().or_else(|| {
+            fast_find_match(
+                combined,
+                pos,
+                window_size,
+                &rep,
+                &head,
+                &prev,
+                hash_bits,
+                PAKTLZ_FAST_MAX_CHAIN,
+            )
+        }) else {
+            fast_hash_insert5(combined, pos, hash_bits, &mut head, &mut prev);
             let literal_run = pos - lit_start;
             let step = (1 + (literal_run >> PAKTLZ_FAST_SKIP_SHIFT)).min(PAKTLZ_FAST_MAX_SKIP);
             pos = (pos + step).min(combined.len());
@@ -2310,7 +2348,7 @@ pub fn encode_fast_with_dict(raw: &[u8], dict: &[u8]) -> Result<Vec<u8>, PaktErr
         };
         let mut pos_inserted = false;
         if matched.len < PAKTLZ_FAST_LAZY_MAX && pos + 1 < combined.len() {
-            fast_hash_insert(combined, pos, hash_bits, &mut head, &mut prev);
+            fast_hash_insert5(combined, pos, hash_bits, &mut head, &mut prev);
             pos_inserted = true;
             if let Some(next) = fast_find_match(
                 combined,
@@ -2320,6 +2358,7 @@ pub fn encode_fast_with_dict(raw: &[u8], dict: &[u8]) -> Result<Vec<u8>, PaktErr
                 &head,
                 &prev,
                 hash_bits,
+                PAKTLZ_FAST_LAZY_CHAIN,
             ) {
                 if next.len >= matched.len + PAKTLZ_FAST_LAZY_GAIN {
                     // Advancing one literal changes neither tables nor rep
@@ -2335,11 +2374,11 @@ pub fn encode_fast_with_dict(raw: &[u8], dict: &[u8]) -> Result<Vec<u8>, PaktErr
         block_raw_len += pos - lit_start + match_len;
 
         if !pos_inserted {
-            fast_hash_insert(combined, pos, hash_bits, &mut head, &mut prev);
+            fast_hash_insert5(combined, pos, hash_bits, &mut head, &mut prev);
         }
         let mut off = 1usize;
         while off <= PAKTLZ_FAST_INSERT_EXTRA && off < match_len {
-            fast_hash_insert(combined, pos + off, hash_bits, &mut head, &mut prev);
+            fast_hash_insert5(combined, pos + off, hash_bits, &mut head, &mut prev);
             off += 1;
         }
         pos += match_len;

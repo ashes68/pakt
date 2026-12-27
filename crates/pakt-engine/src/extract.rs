@@ -20,6 +20,10 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 /// Runtime options for [`extract_archive`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +200,7 @@ pub fn extract_archive_with_control(
 struct CreatedDirs {
     dirs: Vec<PathBuf>,
     protected: HashSet<PathBuf>,
+    created: HashSet<PathBuf>,
 }
 
 impl CreatedDirs {
@@ -203,6 +208,7 @@ impl CreatedDirs {
         Self {
             dirs: Vec::new(),
             protected: HashSet::new(),
+            created: HashSet::new(),
         }
     }
 
@@ -234,7 +240,7 @@ impl CreatedDirs {
         }
         for path in missing.iter().rev() {
             match fs::create_dir(path) {
-                Ok(()) => self.dirs.push(path.clone()),
+                Ok(()) => self.record_created(path.clone()),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {}
                 Err(err) => return Err(EngineError::io(context, err)),
             }
@@ -259,9 +265,22 @@ impl CreatedDirs {
         }
     }
 
+    /// Record a directory created outside [`Self::create_all`] (parallel
+    /// pre-creation) so rollback removes it too.
+    fn record_created(&mut self, dir: PathBuf) {
+        self.created.insert(dir.clone());
+        self.dirs.push(dir);
+    }
+
+    /// True when `dir` was created by this call (not pre-existing).
+    fn was_created(&self, dir: &Path) -> bool {
+        self.created.contains(dir)
+    }
+
     fn disarm(&mut self) {
         self.dirs.clear();
         self.protected.clear();
+        self.created.clear();
     }
 }
 
@@ -269,23 +288,421 @@ impl CreatedDirs {
 /// whole-archive verification completes.
 struct SealedTemp {
     atomic: host::AtomicFile,
-    warnings: Vec<ExtractWarning>,
+    /// Best-effort mtime restoration error captured when the file was sealed;
+    /// formatted into an [`ExtractWarning`] during publication once the entry
+    /// path is known.
+    mtime_error: Option<String>,
+}
+
+/// Upper bound on file-writer worker threads for fused full extraction.
+///
+/// Workers only perform filesystem operations on temporary files (create,
+/// write, mtime, fsync, close). Verification, occupancy checks and ordered
+/// publication stay on the coordinating thread. Workers mostly block on
+/// filesystem calls rather than burn CPU, so the pool oversubscribes logical
+/// CPUs a little to hide per-file latency.
+const WRITER_MAX_WORKERS: usize = 16;
+/// Lower clamp for the writer worker count when files exist.
+const WRITER_MIN_WORKERS: usize = 2;
+/// Per-worker job queue depth (queued byte volume is bounded separately by
+/// [`WRITER_BYTE_BUDGET`]).
+const WRITER_QUEUE_DEPTH: usize = 8;
+/// Global cap on decompressed bytes queued to or being written by writer
+/// workers. Backpressure keeps queued writer memory bounded regardless of
+/// worker count.
+const WRITER_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+
+/// Default writer worker count for `regular_files` members.
+fn writer_worker_count(regular_files: usize) -> usize {
+    if regular_files == 0 {
+        return 0;
+    }
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    logical
+        .saturating_mul(2)
+        .clamp(WRITER_MIN_WORKERS, WRITER_MAX_WORKERS)
+        .min(regular_files)
+        .max(1)
+}
+
+/// Global in-flight byte budget for queued writer chunks.
+struct ByteBudget {
+    state: Mutex<usize>,
+    available: Condvar,
+    limit: usize,
+    aborted: AtomicBool,
+}
+
+impl ByteBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            state: Mutex::new(0),
+            available: Condvar::new(),
+            limit,
+            aborted: AtomicBool::new(false),
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    /// Mark the pool aborted (worker failure or shutdown) and wake a producer
+    /// blocked waiting for budget so it can fail instead of sleeping forever.
+    fn request_abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        let _guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.available.notify_all();
+    }
+}
+
+/// RAII reservation of `bytes` from a [`ByteBudget`]; dropping it (after the
+/// chunk was written or discarded) releases the budget and wakes a producer.
+struct BytePermit {
+    budget: Arc<ByteBudget>,
+    bytes: usize,
+}
+
+impl BytePermit {
+    fn acquire(budget: &Arc<ByteBudget>, bytes: usize) -> Result<Self, EngineError> {
+        let mut in_flight = budget
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        loop {
+            if budget.is_aborted() {
+                return Err(EngineError::io(
+                    "extract writer aborted",
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer aborted"),
+                ));
+            }
+            // Admit a chunk when nothing else is queued even if it alone
+            // exceeds the budget, so one oversized slice cannot deadlock.
+            if *in_flight == 0 || in_flight.saturating_add(bytes) <= budget.limit {
+                break;
+            }
+            in_flight = budget
+                .available
+                .wait(in_flight)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+        *in_flight = in_flight.saturating_add(bytes);
+        Ok(Self {
+            budget: Arc::clone(budget),
+            bytes,
+        })
+    }
+}
+
+impl Drop for BytePermit {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *in_flight = in_flight.saturating_sub(self.bytes);
+        self.budget.available.notify_all();
+    }
+}
+
+/// Run `work` over `items` with up to `workers` scoped threads and return the
+/// results in input order. Used for independent per-entry filesystem work
+/// whose first error must still follow manifest order.
+fn parallel_map<T, R>(
+    items: &[T],
+    workers: usize,
+    work: impl Fn(&T) -> R + Sync,
+) -> Result<Vec<R>, EngineError>
+where
+    T: Sync,
+    R: Send,
+{
+    if workers <= 1 || items.len() <= 1 {
+        return Ok(items.iter().map(work).collect());
+    }
+    let per_thread = items.len().div_ceil(workers.min(items.len()));
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in items.chunks(per_thread) {
+            let work = &work;
+            handles.push(scope.spawn(move || chunk.iter().map(work).collect::<Vec<R>>()));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for handle in handles {
+            match handle.join() {
+                Ok(chunk_out) => out.extend(chunk_out),
+                Err(_) => {
+                    return Err(EngineError::Pakt(PaktError::new(
+                        ErrorCode::Format,
+                        "extract helper worker panicked",
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Filesystem jobs sent to one writer worker. Jobs for the same entry always
+/// map to the same worker and channel, so per-file order is preserved.
+enum WriterJob {
+    Open {
+        entry_index: usize,
+        dest: PathBuf,
+    },
+    Write {
+        entry_index: usize,
+        data: Vec<u8>,
+        /// Released after the chunk was written or discarded; bounds queued
+        /// writer bytes globally.
+        permit: BytePermit,
+    },
+    Finish {
+        entry_index: usize,
+        mtime_ns: i64,
+    },
+}
+
+/// Successful seal notification sent from a writer worker back to the
+/// coordinating thread. The sealed temporary file (and its cleanup guard) is
+/// moved back so publication keeps full ownership of the rename.
+enum WriterReply {
+    Sealed {
+        entry_index: usize,
+        temp: SealedTemp,
+    },
+}
+
+/// Sharded writer pool for fused full extraction.
+struct WriterPool {
+    senders: Vec<SyncSender<WriterJob>>,
+    handles: Vec<JoinHandle<()>>,
+    replies: Receiver<WriterReply>,
+    error: Arc<Mutex<Option<EngineError>>>,
+    budget: Arc<ByteBudget>,
+}
+
+fn writer_record_failure(
+    error: &Mutex<Option<EngineError>>,
+    budget: &ByteBudget,
+    err: EngineError,
+) {
+    let mut slot = error.lock().unwrap_or_else(|poison| poison.into_inner());
+    if slot.is_none() {
+        *slot = Some(err);
+    }
+    budget.request_abort();
+}
+
+fn writer_worker(
+    jobs: Receiver<WriterJob>,
+    replies: Sender<WriterReply>,
+    error: Arc<Mutex<Option<EngineError>>>,
+    budget: Arc<ByteBudget>,
+) {
+    let mut open: HashMap<usize, host::AtomicFile> = HashMap::new();
+    while !budget.is_aborted() {
+        let Ok(job) = jobs.recv() else {
+            break;
+        };
+        if budget.is_aborted() {
+            break;
+        }
+        match job {
+            WriterJob::Open { entry_index, dest } => {
+                match host::AtomicFile::create_pending(&dest) {
+                    Ok(atomic) => {
+                        if open.insert(entry_index, atomic).is_some() {
+                            writer_record_failure(
+                                &error,
+                                &budget,
+                                EngineError::Pakt(PaktError::new(
+                                    ErrorCode::Format,
+                                    "shared extract Start arrived twice",
+                                )),
+                            );
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        writer_record_failure(&error, &budget, err);
+                        break;
+                    }
+                }
+            }
+            WriterJob::Write {
+                entry_index,
+                data,
+                permit,
+            } => {
+                let Some(atomic) = open.get_mut(&entry_index) else {
+                    writer_record_failure(
+                        &error,
+                        &budget,
+                        EngineError::Pakt(PaktError::new(
+                            ErrorCode::Format,
+                            "shared extract bytes arrived before Start",
+                        )),
+                    );
+                    break;
+                };
+                let write_result = atomic
+                    .file_mut()
+                    .write_all(&data)
+                    .map_err(|err| EngineError::io("write extracted file", err));
+                // Release the queued-byte reservation once the chunk is on its
+                // way to the file system (or failed).
+                drop(permit);
+                if let Err(err) = write_result {
+                    writer_record_failure(&error, &budget, err);
+                    break;
+                }
+            }
+            WriterJob::Finish {
+                entry_index,
+                mtime_ns,
+            } => {
+                let Some(mut atomic) = open.remove(&entry_index) else {
+                    writer_record_failure(
+                        &error,
+                        &budget,
+                        EngineError::Pakt(PaktError::new(
+                            ErrorCode::Format,
+                            "shared extract Finish arrived without Start",
+                        )),
+                    );
+                    break;
+                };
+                match atomic.seal(Some(mtime_ns)) {
+                    Ok(mtime_error) => {
+                        let temp = SealedTemp {
+                            atomic,
+                            mtime_error: mtime_error.map(|err| err.to_string()),
+                        };
+                        if replies
+                            .send(WriterReply::Sealed { entry_index, temp })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        writer_record_failure(&error, &budget, err);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // Drop any unsealed temporary files still owned by this worker (abort or
+    // error path); sealed files were moved into replies and are cleaned up by
+    // the coordinating thread.
+    open.clear();
+}
+
+impl WriterPool {
+    fn spawn(workers: usize) -> Result<Self, EngineError> {
+        let (reply_tx, replies) = mpsc::channel();
+        let error = Arc::new(Mutex::new(None));
+        let budget = Arc::new(ByteBudget::new(WRITER_BYTE_BUDGET));
+        let mut senders = Vec::with_capacity(workers);
+        let mut handles = Vec::with_capacity(workers);
+        for index in 0..workers {
+            let (job_tx, job_rx) = mpsc::sync_channel(WRITER_QUEUE_DEPTH);
+            let reply = reply_tx.clone();
+            let error = Arc::clone(&error);
+            let budget = Arc::clone(&budget);
+            match std::thread::Builder::new()
+                .name(format!("pakt-extract-writer-{index}"))
+                .spawn(move || writer_worker(job_rx, reply, error, budget))
+            {
+                Ok(handle) => {
+                    senders.push(job_tx);
+                    handles.push(handle);
+                }
+                Err(err) => {
+                    // Close already-started workers before returning.
+                    drop(job_tx);
+                    drop(senders);
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                    return Err(EngineError::io("spawn extract writer", err));
+                }
+            }
+        }
+        Ok(Self {
+            senders,
+            handles,
+            replies,
+            error,
+            budget,
+        })
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<BytePermit, EngineError> {
+        match BytePermit::acquire(&self.budget, bytes) {
+            Ok(permit) => Ok(permit),
+            Err(err) => Err(self.poll_error().unwrap_or(err)),
+        }
+    }
+
+    fn poll_error(&self) -> Option<EngineError> {
+        let mut slot = self
+            .error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let err = slot.take();
+        if err.is_some() {
+            self.budget.request_abort();
+        }
+        err
+    }
+
+    fn send(&self, entry_index: usize, job: WriterJob) -> Result<(), EngineError> {
+        if let Some(err) = self.poll_error() {
+            return Err(err);
+        }
+        if self.budget.is_aborted() {
+            return Err(EngineError::io(
+                "extract writer aborted",
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer aborted"),
+            ));
+        }
+        let shard = entry_index % self.senders.len();
+        match self.senders[shard].send(job) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(self.poll_error().unwrap_or_else(|| {
+                EngineError::io(
+                    "extract writer worker stopped",
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer stopped"),
+                )
+            })),
+        }
+    }
 }
 
 /// Fused full-extraction sink: validates and prepares destination paths,
-/// writes decoded bytes into same-directory temporary files and seals each
-/// file when its extents are complete, then publishes them in manifest order
-/// only after verification passed.
+/// writes decoded bytes into same-directory temporary files (worker pool) and
+/// seals each file when its extents are complete, then publishes them in
+/// manifest order only after verification passed.
 struct FusedFullSink {
     dest_dir: PathBuf,
     created_dirs: CreatedDirs,
-    known_parents: HashSet<PathBuf>,
     entry_dests: Vec<PathBuf>,
     files: Vec<ManifestFileMeta>,
     dir_entries: Vec<DirMetadata>,
     total_bytes: u64,
+    workers: usize,
     writers: HashMap<usize, host::AtomicFile>,
     sealed: HashMap<usize, SealedTemp>,
+    pool: Option<WriterPool>,
 }
 
 impl FusedFullSink {
@@ -293,14 +710,55 @@ impl FusedFullSink {
         Self {
             dest_dir: dest_dir.to_path_buf(),
             created_dirs: CreatedDirs::new(),
-            known_parents: HashSet::new(),
             entry_dests: Vec::new(),
             files: Vec::new(),
             dir_entries: Vec::new(),
             total_bytes: 0,
+            workers: 1,
             writers: HashMap::new(),
             sealed: HashMap::new(),
+            pool: None,
         }
+    }
+
+    /// Close the writer pool, join its workers and collect every sealed
+    /// temporary file before publication starts.
+    fn finish_writers(&mut self) -> Result<(), EngineError> {
+        let Some(mut pool) = self.pool.take() else {
+            return Ok(());
+        };
+        // Dropping the senders makes each worker finish queued jobs and exit.
+        pool.senders.clear();
+        let mut panicked = false;
+        for handle in pool.handles.drain(..) {
+            if handle.join().is_err() {
+                panicked = true;
+            }
+        }
+        for reply in pool.replies.try_iter() {
+            let WriterReply::Sealed { entry_index, temp } = reply;
+            if self.sealed.insert(entry_index, temp).is_some() {
+                return Err(EngineError::Pakt(PaktError::new(
+                    ErrorCode::Format,
+                    "shared extract Finish arrived twice",
+                )));
+            }
+        }
+        if let Some(err) = pool
+            .error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+        {
+            return Err(err);
+        }
+        if panicked {
+            return Err(EngineError::Pakt(PaktError::new(
+                ErrorCode::Format,
+                "extract writer worker panicked",
+            )));
+        }
+        Ok(())
     }
 
     /// Publish sealed temporary files and directory entries in manifest order,
@@ -310,6 +768,7 @@ impl FusedFullSink {
         control: OperationControl<'_>,
         report: &mut ExtractReport,
     ) -> Result<(), EngineError> {
+        self.finish_writers()?;
         let mut processed_bytes = 0u64;
         let total_bytes = self.total_bytes;
         for entry_index in 0..self.files.len() {
@@ -318,21 +777,23 @@ impl FusedFullSink {
             match kind {
                 2 => {
                     let dest = self.entry_dests[entry_index].clone();
-                    match fs::symlink_metadata(&dest) {
-                        Ok(meta) if meta.is_dir() => {}
+                    let exists_as_dir = match fs::symlink_metadata(&dest) {
+                        Ok(meta) if meta.is_dir() => true,
                         Ok(_) => {
                             return Err(EngineError::Pakt(PaktError::new(
                                 ErrorCode::Path,
                                 "destination directory path is occupied by a non-directory",
                             )));
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
                         Err(err) => {
                             return Err(EngineError::io("stat destination directory", err));
                         }
+                    };
+                    if !exists_as_dir {
+                        self.created_dirs
+                            .create_all(&dest, "create extracted directory")?;
                     }
-                    self.created_dirs
-                        .create_all(&dest, "create extracted directory")?;
                     self.created_dirs.protect(&dest);
                     let entry = &self.files[entry_index];
                     report.extracted.push(ExtractedEntry {
@@ -345,7 +806,13 @@ impl FusedFullSink {
                     let dest = self.entry_dests[entry_index].clone();
                     let mut warnings = Vec::new();
                     if let Some(sealed) = self.sealed.remove(&entry_index) {
-                        warnings.extend(sealed.warnings);
+                        if let Some(detail) = sealed.mtime_error {
+                            warnings.push(ExtractWarning {
+                                path: self.files[entry_index].path.clone(),
+                                kind: ExtractWarningKind::FileMtime,
+                                detail,
+                            });
+                        }
                         sealed.atomic.publish(&dest)?;
                     } else if self.files[entry_index].size == 0 {
                         // Zero-extent file: create, seal and publish directly.
@@ -399,27 +866,170 @@ impl FusedFullSink {
 
         // Post-order metadata restoration: children first, parents last. Mtime
         // is applied before mode so a restrictive directory mode cannot block
-        // it.
+        // it. One depth level is processed at a time so a parent never runs
+        // concurrently with (or before) one of its children; directories on
+        // the same level are independent and run in parallel, and warnings
+        // keep the post-order sequence.
         let mut dirs = std::mem::take(&mut self.dir_entries);
         dirs.sort_by_key(|entry| std::cmp::Reverse(entry.depth));
-        for dir in dirs {
-            if let Err(err) = set_directory_mtime(&dir.dest, dir.mtime_ns) {
-                report.warnings.push(ExtractWarning {
-                    path: dir.archive_path.clone(),
-                    kind: ExtractWarningKind::DirectoryMtime,
-                    detail: err.to_string(),
-                });
+        let created_dirs = &self.created_dirs;
+        let workers = self.workers;
+        let mut start = 0usize;
+        while start < dirs.len() {
+            let depth = dirs[start].depth;
+            let mut end = start;
+            while end < dirs.len() && dirs[end].depth == depth {
+                end += 1;
             }
-            if let Err(err) = host::apply_archive_mode(&dir.dest, dir.mode) {
-                report.warnings.push(ExtractWarning {
-                    path: dir.archive_path,
-                    kind: ExtractWarningKind::DirectoryMode,
-                    detail: err.to_string(),
-                });
+            let level = &dirs[start..end];
+            let warnings = parallel_map(level, workers, |dir| {
+                let mut warnings = Vec::new();
+                if let Err(err) = set_directory_mtime(&dir.dest, dir.mtime_ns) {
+                    warnings.push(ExtractWarning {
+                        path: dir.archive_path.clone(),
+                        kind: ExtractWarningKind::DirectoryMtime,
+                        detail: err.to_string(),
+                    });
+                }
+                // A directory created by this call is writable by construction
+                // on Windows, so only the read-only mapping needs a metadata
+                // round-trip (same fast path as freshly published files).
+                let mode_result = if created_dirs.was_created(&dir.dest) {
+                    host::apply_new_file_archive_mode(&dir.dest, dir.mode)
+                } else {
+                    host::apply_archive_mode(&dir.dest, dir.mode)
+                };
+                if let Err(err) = mode_result {
+                    warnings.push(ExtractWarning {
+                        path: dir.archive_path.clone(),
+                        kind: ExtractWarningKind::DirectoryMode,
+                        detail: err.to_string(),
+                    });
+                }
+                warnings
+            })?;
+            for dir_warnings in warnings {
+                report.warnings.extend(dir_warnings);
             }
+            start = end;
         }
         self.created_dirs.disarm();
         Ok(())
+    }
+
+    /// Pre-create every directory needed by `files`: manifest directory
+    /// entries plus every file parent path. One depth level is processed at a
+    /// time (parents before children) with up to `workers` threads per level.
+    /// Directories this call creates are recorded in `created_dirs`;
+    /// pre-existing directories are accepted as-is.
+    fn create_archive_dirs(
+        &mut self,
+        root: &Path,
+        files: &[ManifestFileMeta],
+        workers: usize,
+    ) -> Result<(), EngineError> {
+        let mut dirs: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for entry in files {
+            let path = entry.path.as_str();
+            let mut search_from = 0usize;
+            while let Some(offset) = path[search_from..].find('/') {
+                let end = search_from + offset;
+                let dir = &path[..end];
+                if seen.insert(dir) {
+                    dirs.push(dir);
+                }
+                search_from = end + 1;
+            }
+            if entry.kind == 2 && seen.insert(path) {
+                dirs.push(path);
+            }
+        }
+        if dirs.is_empty() {
+            return Ok(());
+        }
+        dirs.sort_by_key(|dir| (dir.matches('/').count(), *dir));
+        let mut created: Vec<PathBuf> = Vec::new();
+        let mut first_error: Option<EngineError> = None;
+        let mut start = 0usize;
+        while start < dirs.len() {
+            let depth = dirs[start].matches('/').count();
+            let mut end = start;
+            while end < dirs.len() && dirs[end].matches('/').count() == depth {
+                end += 1;
+            }
+            let level = &dirs[start..end];
+            let outcomes = parallel_map(
+                level,
+                workers,
+                |dir| -> Result<Option<PathBuf>, EngineError> {
+                    let dest = join_archive_path(root, dir)?;
+                    Ok(if create_new_dir(&dest)? {
+                        Some(dest)
+                    } else {
+                        None
+                    })
+                },
+            )?;
+            for outcome in outcomes {
+                match outcome {
+                    Ok(Some(dest)) => created.push(dest),
+                    Ok(None) => {}
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+            }
+            start = end;
+        }
+        for dir in created {
+            self.created_dirs.record_created(dir);
+        }
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// Validate destination occupancy for one manifest entry and return its
+/// destination path.
+fn check_destination(root: &Path, entry: &ManifestFileMeta) -> Result<PathBuf, EngineError> {
+    let dest = join_archive_path(root, &entry.path)?;
+    match entry.kind {
+        2 => {
+            match fs::symlink_metadata(&dest) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(EngineError::Pakt(PaktError::new(
+                        ErrorCode::Path,
+                        "destination directory path is occupied by a non-directory",
+                    )));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(EngineError::io("stat destination directory", err)),
+            }
+            Ok(dest)
+        }
+        1 => {
+            match fs::symlink_metadata(&dest) {
+                Ok(_) => {
+                    return Err(EngineError::Pakt(PaktError::new(
+                        ErrorCode::Path,
+                        "destination already exists",
+                    )));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(EngineError::io("stat destination", err)),
+            }
+            Ok(dest)
+        }
+        _ => Err(EngineError::Pakt(PaktError::new(
+            ErrorCode::Format,
+            "unexpected entry kind in archive",
+        ))),
     }
 }
 
@@ -438,26 +1048,26 @@ impl FusedExtractSink for FusedFullSink {
         }
         let root = fs::canonicalize(&self.dest_dir)
             .map_err(|err| EngineError::io("resolve output directory", err))?;
+        let regular_files = manifest
+            .files
+            .iter()
+            .filter(|entry| entry.kind == 1)
+            .count();
+        let workers = writer_worker_count(regular_files);
+        self.workers = workers;
+        // Occupancy checks are independent per entry; run them in parallel
+        // and fold the results in manifest order so the reported error stays
+        // deterministic.
+        let checked = parallel_map(&manifest.files, workers, |entry| {
+            check_destination(&root, entry)
+        })?;
         let mut entry_dests = Vec::with_capacity(manifest.files.len());
         let mut dir_entries = Vec::new();
         let mut total_bytes = 0u64;
-        for entry in &manifest.files {
-            let dest = join_archive_path(&root, &entry.path)?;
+        for (entry, result) in manifest.files.iter().zip(checked) {
+            let dest = result?;
             match entry.kind {
                 2 => {
-                    match fs::symlink_metadata(&dest) {
-                        Ok(meta) if meta.is_dir() => {}
-                        Ok(_) => {
-                            return Err(EngineError::Pakt(PaktError::new(
-                                ErrorCode::Path,
-                                "destination directory path is occupied by a non-directory",
-                            )));
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(err) => {
-                            return Err(EngineError::io("stat destination directory", err));
-                        }
-                    }
                     dir_entries.push(DirMetadata {
                         dest: dest.clone(),
                         archive_path: entry.path.clone(),
@@ -467,26 +1077,9 @@ impl FusedExtractSink for FusedFullSink {
                     });
                 }
                 1 => {
-                    match fs::symlink_metadata(&dest) {
-                        Ok(_) => {
-                            return Err(EngineError::Pakt(PaktError::new(
-                                ErrorCode::Path,
-                                "destination already exists",
-                            )));
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(err) => {
-                            return Err(EngineError::io("stat destination", err));
-                        }
-                    }
                     total_bytes = total_bytes.saturating_add(entry.size);
                 }
-                _ => {
-                    return Err(EngineError::Pakt(PaktError::new(
-                        ErrorCode::Format,
-                        "unexpected entry kind in archive",
-                    )));
-                }
+                _ => unreachable!("check_destination rejects unknown kinds"),
             }
             entry_dests.push(dest);
         }
@@ -494,6 +1087,15 @@ impl FusedExtractSink for FusedFullSink {
         self.files = manifest.files.clone();
         self.dir_entries = dir_entries;
         self.total_bytes = total_bytes;
+        // Pre-create every directory the archive needs (manifest directory
+        // entries and file parent paths), shallowest first. Doing this in
+        // parallel keeps per-directory syscall latency out of the serial
+        // verification + publication path; created directories are recorded
+        // for rollback and pre-existing ones are left untouched.
+        self.create_archive_dirs(&root, &manifest.files, workers)?;
+        if regular_files > 0 {
+            self.pool = Some(WriterPool::spawn(workers)?);
+        }
         Ok(())
     }
 
@@ -506,64 +1108,86 @@ impl FusedExtractSink for FusedFullSink {
                         "shared extract referenced an unselected file",
                     ))
                 })?;
-                if self.writers.contains_key(&entry_index) {
-                    return Err(EngineError::Pakt(PaktError::new(
-                        ErrorCode::Format,
-                        "shared extract Start arrived twice",
-                    )));
-                }
-                if let Some(parent) = dest.parent() {
-                    if !self.known_parents.contains(parent) {
-                        self.created_dirs
-                            .create_all(parent, "create extracted parent directory")?;
-                        self.known_parents.insert(parent.to_path_buf());
+                if let Some(pool) = &self.pool {
+                    pool.send(entry_index, WriterJob::Open { entry_index, dest })?;
+                } else {
+                    if self.writers.contains_key(&entry_index) {
+                        return Err(EngineError::Pakt(PaktError::new(
+                            ErrorCode::Format,
+                            "shared extract Start arrived twice",
+                        )));
                     }
+                    let atomic = host::AtomicFile::create_pending(&dest)?;
+                    self.writers.insert(entry_index, atomic);
                 }
-                let atomic = host::AtomicFile::create_pending(&dest)?;
-                self.writers.insert(entry_index, atomic);
             }
             SharedExtractEvent::Bytes(entry_index, bytes) => {
-                let atomic = self.writers.get_mut(&entry_index).ok_or_else(|| {
-                    EngineError::Pakt(PaktError::new(
-                        ErrorCode::Format,
-                        "shared extract bytes arrived before Start",
-                    ))
-                })?;
-                atomic
-                    .file_mut()
-                    .write_all(bytes)
-                    .map_err(|err| EngineError::io("write extracted file", err))?;
+                if let Some(pool) = &self.pool {
+                    let permit = pool.reserve(bytes.len())?;
+                    pool.send(
+                        entry_index,
+                        WriterJob::Write {
+                            entry_index,
+                            data: bytes.to_vec(),
+                            permit,
+                        },
+                    )?;
+                } else {
+                    let atomic = self.writers.get_mut(&entry_index).ok_or_else(|| {
+                        EngineError::Pakt(PaktError::new(
+                            ErrorCode::Format,
+                            "shared extract bytes arrived before Start",
+                        ))
+                    })?;
+                    atomic
+                        .file_mut()
+                        .write_all(bytes)
+                        .map_err(|err| EngineError::io("write extracted file", err))?;
+                }
             }
             SharedExtractEvent::Finish(entry_index) => {
-                let mut atomic = self.writers.remove(&entry_index).ok_or_else(|| {
-                    EngineError::Pakt(PaktError::new(
-                        ErrorCode::Format,
-                        "shared extract Finish arrived without Start",
-                    ))
-                })?;
-                let entry = self.files.get(entry_index).ok_or_else(|| {
-                    EngineError::Pakt(PaktError::new(
-                        ErrorCode::Format,
-                        "shared extract Finish for unknown entry",
-                    ))
-                })?;
-                let mut warnings = Vec::new();
-                if let Some(err) = atomic.seal(Some(entry.mtime_ns))? {
-                    warnings.push(ExtractWarning {
-                        path: entry.path.clone(),
-                        kind: ExtractWarningKind::FileMtime,
-                        detail: err.to_string(),
-                    });
-                }
-                if self
-                    .sealed
-                    .insert(entry_index, SealedTemp { atomic, warnings })
-                    .is_some()
-                {
-                    return Err(EngineError::Pakt(PaktError::new(
-                        ErrorCode::Format,
-                        "shared extract Finish arrived twice",
-                    )));
+                let mtime_ns = self
+                    .files
+                    .get(entry_index)
+                    .map(|entry| entry.mtime_ns)
+                    .ok_or_else(|| {
+                        EngineError::Pakt(PaktError::new(
+                            ErrorCode::Format,
+                            "shared extract Finish for unknown entry",
+                        ))
+                    })?;
+                if let Some(pool) = &self.pool {
+                    pool.send(
+                        entry_index,
+                        WriterJob::Finish {
+                            entry_index,
+                            mtime_ns,
+                        },
+                    )?;
+                } else {
+                    let mut atomic = self.writers.remove(&entry_index).ok_or_else(|| {
+                        EngineError::Pakt(PaktError::new(
+                            ErrorCode::Format,
+                            "shared extract Finish arrived without Start",
+                        ))
+                    })?;
+                    let mtime_error = atomic.seal(Some(mtime_ns))?.map(|err| err.to_string());
+                    if self
+                        .sealed
+                        .insert(
+                            entry_index,
+                            SealedTemp {
+                                atomic,
+                                mtime_error,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(EngineError::Pakt(PaktError::new(
+                            ErrorCode::Format,
+                            "shared extract Finish arrived twice",
+                        )));
+                    }
                 }
             }
         }
@@ -577,6 +1201,19 @@ impl Drop for FusedFullSink {
         // directories that only held temporary files become empty.
         self.writers.clear();
         self.sealed.clear();
+        if let Some(mut pool) = self.pool.take() {
+            // Stop workers promptly (cancellation/error path) before joining
+            // them and discarding any sealed temporary files they returned.
+            pool.budget.request_abort();
+            pool.senders.clear();
+            for handle in pool.handles.drain(..) {
+                let _ = handle.join();
+            }
+            for reply in pool.replies.try_iter() {
+                let WriterReply::Sealed { temp, .. } = reply;
+                drop(temp);
+            }
+        }
         self.created_dirs.rollback();
     }
 }
@@ -882,6 +1519,16 @@ fn validate_archive_path(archive_path: &str) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// Create one extracted directory; returns `Ok(true)` when this call created
+/// it and `Ok(false)` when a directory already exists at `dest`.
+fn create_new_dir(dest: &Path) -> Result<bool, EngineError> {
+    match fs::create_dir(dest) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && dest.is_dir() => Ok(false),
+        Err(err) => Err(EngineError::io("create extracted directory", err)),
+    }
+}
+
 fn join_archive_path(root: &Path, archive_path: &str) -> Result<PathBuf, EngineError> {
     validate_archive_path(archive_path)?;
     let mut dest = root.to_path_buf();
@@ -937,5 +1584,55 @@ mod tests {
 
         let directory_ancestor = [entry(2, "Foo"), entry(1, "foo/bar.txt")];
         check_windows_loose_collisions(directory_ancestor.iter()).unwrap();
+    }
+
+    #[test]
+    fn writer_worker_count_is_bounded_by_files_and_cap() {
+        assert_eq!(writer_worker_count(0), 0);
+        assert_eq!(writer_worker_count(1), 1);
+        let cap = writer_worker_count(1000);
+        assert!((WRITER_MIN_WORKERS..=WRITER_MAX_WORKERS).contains(&cap));
+        for files in [2usize, 3, 7, 16, 31, 64, 1000] {
+            let n = writer_worker_count(files);
+            assert!((1..=WRITER_MAX_WORKERS).contains(&n), "files={files} n={n}");
+            assert!(n <= files, "files={files} n={n}");
+            assert_eq!(n, cap.min(files));
+        }
+    }
+
+    #[test]
+    fn byte_budget_admits_oversized_first_chunk_and_releases_on_drop() {
+        let budget = Arc::new(ByteBudget::new(8));
+        let oversized = BytePermit::acquire(&budget, 32).unwrap();
+        assert_eq!(*budget.state.lock().unwrap(), 32);
+        drop(oversized);
+        assert_eq!(*budget.state.lock().unwrap(), 0);
+        let first = BytePermit::acquire(&budget, 4).unwrap();
+        let second = BytePermit::acquire(&budget, 4).unwrap();
+        assert_eq!(*budget.state.lock().unwrap(), 8);
+        drop(first);
+        drop(second);
+        assert_eq!(*budget.state.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn byte_budget_blocked_reservation_wakes_on_abort() {
+        let budget = Arc::new(ByteBudget::new(8));
+        let held = BytePermit::acquire(&budget, 8).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter_budget = Arc::clone(&budget);
+        let handle = std::thread::spawn(move || {
+            let result = BytePermit::acquire(&waiter_budget, 4);
+            let _ = tx.send(result.is_err());
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        budget.request_abort();
+        let woke = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("blocked reservation must wake on abort");
+        assert!(woke, "aborted reservation must return an error");
+        handle.join().unwrap();
+        drop(held);
+        assert!(BytePermit::acquire(&budget, 1).is_err());
     }
 }

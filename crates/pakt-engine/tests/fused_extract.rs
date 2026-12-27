@@ -1,12 +1,12 @@
 use pakt_engine::{
-    extract_archive, extract_archive_with_control, inspect_archive_source, CancelToken, ErrorCode,
-    ExtractOptions, ExtractedKind, MemorySource, OperationControl, PackEntry, PackOptions,
-    ProgressEvent, ProgressObserver, ProgressPhase, PushArchiveWriter, Secret,
+    extract_archive, extract_archive_with_control, inspect_archive_source, CancelToken, Codec,
+    ErrorCode, ExtractOptions, ExtractedKind, MemorySource, OperationControl, PackEntry,
+    PackOptions, ProgressEvent, ProgressObserver, ProgressPhase, PushArchiveWriter, Secret,
 };
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -450,5 +450,152 @@ fn fused_publish_refuses_destination_created_during_verification() {
     assert_eq!(fs::read(dest.join("a.bin")).unwrap(), b"intruder");
     assert!(failure.report.extracted.is_empty());
     assert_eq!(dir_names(&dest), vec!["a.bin".to_string()]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fused_parallel_writers_keep_order_and_content_for_many_files_across_bricks() {
+    let dir = temp_dir("parallel-many");
+    // 24 nested small files plus one 5 MiB member (8.9 MiB logical in total).
+    // Bricks hold roughly 4 MiB of raw input, so the large member spans two
+    // bricks and the archive has at least three data bricks plus the manifest;
+    // the writer pool therefore sees many files across ordered bricks.
+    let small_len = 150_000usize;
+    let big_len = 5 * 1024 * 1024usize;
+    let mut entries = vec![PackEntry::file("big.bin", big_len as u64, TS)];
+    let mut payloads = vec![data_with(3, big_len)];
+    for d in 0..6u8 {
+        for f in 0..4u8 {
+            entries.push(PackEntry::file(
+                format!("d{d:02}/f{f}.bin"),
+                small_len as u64,
+                TS,
+            ));
+            payloads.push(data_with(
+                d.wrapping_mul(31).wrapping_add(f).wrapping_add(17),
+                small_len,
+            ));
+        }
+    }
+    let options = PackOptions {
+        codec: Codec::PaktLz,
+        ..PackOptions::default()
+    };
+    let bytes = push_archive(&entries, &payloads, &options);
+    let info = inspect_archive_source(&MemorySource::new(&bytes), bytes.len() as u64).unwrap();
+    assert!(
+        info.superblock.total_bricks >= 4,
+        "fixture must span at least three data bricks plus the manifest, got {}",
+        info.superblock.total_bricks
+    );
+    let archive = dir.join("many.pakt");
+    fs::write(&archive, &bytes).unwrap();
+    let dest = dir.join("out");
+
+    let report = extract_archive(
+        &archive,
+        &dest,
+        Secret::Plaintext,
+        &[],
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    let expected_paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+    let actual_paths: Vec<&str> = report
+        .extracted
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(actual_paths, expected_paths);
+    assert!(report.warnings.is_empty());
+    for (entry, payload) in entries.iter().zip(payloads.iter()) {
+        assert_eq!(
+            fs::read(dest.join(&entry.path)).unwrap(),
+            *payload,
+            "content mismatch for {}",
+            entry.path
+        );
+    }
+    let mut extracted_files = walk_temp_files(&dest);
+    extracted_files.sort();
+    let mut expected_files: Vec<String> = entries.iter().map(|entry| entry.path.clone()).collect();
+    expected_files.sort();
+    assert_eq!(extracted_files, expected_files);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fused_parallel_writers_cancel_during_publish_keeps_manifest_prefix() {
+    let dir = temp_dir("parallel-cancel");
+    let count = 24usize;
+    let len = 200_000usize;
+    let entries: Vec<PackEntry> = (0..count)
+        .map(|index| PackEntry::file(format!("f{index:02}.bin"), len as u64, TS))
+        .collect();
+    let payloads: Vec<Vec<u8>> = (0..count)
+        .map(|index| data_with((index as u8).wrapping_mul(7).wrapping_add(13), len))
+        .collect();
+    let bytes = push_archive(&entries, &payloads, &PackOptions::default());
+    let archive = dir.join("cancel.pakt");
+    fs::write(&archive, &bytes).unwrap();
+    let dest = dir.join("out");
+
+    struct CancelOnNthExtract {
+        cancel: CancelToken,
+        seen: AtomicUsize,
+        target: usize,
+    }
+    impl ProgressObserver for CancelOnNthExtract {
+        fn on_progress(&self, event: ProgressEvent) {
+            if event.phase == ProgressPhase::Extract {
+                let n = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == self.target {
+                    self.cancel.cancel();
+                }
+            }
+        }
+    }
+    let cancel = CancelToken::new();
+    let observer = CancelOnNthExtract {
+        cancel: cancel.clone(),
+        seen: AtomicUsize::new(0),
+        target: 5,
+    };
+    let failure = extract_archive_with_control(
+        &archive,
+        &dest,
+        Secret::Plaintext,
+        &[],
+        &ExtractOptions::default(),
+        OperationControl {
+            progress: Some(&observer),
+            cancel: Some(&cancel),
+        },
+    )
+    .unwrap_err();
+    assert!(failure.error.is_cancelled(), "error: {}", failure.error);
+    let published: Vec<&str> = failure
+        .report
+        .extracted
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(
+        published,
+        vec!["f00.bin", "f01.bin", "f02.bin", "f03.bin", "f04.bin"]
+    );
+    assert_eq!(fs::read(dest.join("f04.bin")).unwrap(), payloads[4]);
+    assert!(!dest.join("f05.bin").exists());
+    assert_eq!(
+        dir_names(&dest),
+        vec![
+            "f00.bin".to_string(),
+            "f01.bin".to_string(),
+            "f02.bin".to_string(),
+            "f03.bin".to_string(),
+            "f04.bin".to_string()
+        ]
+    );
+    assert_eq!(failure.report.warnings.len(), 0);
     let _ = fs::remove_dir_all(&dir);
 }

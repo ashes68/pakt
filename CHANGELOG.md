@@ -2,6 +2,23 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 未发布（v1.0.0 之后）：全量提取并行写入与 PaktLZ FAST v3 编码器（不改 PAKT-1 字节格式）
+
+- **范围与兼容性**：本轮只改提取写侧 I/O 调度与 PaktLZ FAST 编码器匹配查找。PAKT-1 字节格式、冻结黄金向量（`vectors/v0..v9`）、22 个错误码、公开 API 签名、默认 `threads=1`、默认 CLI `paktlz` 与默认库 `Store` 均不变；全量提取“校验通过前只写临时文件、通过后按清单顺序发布；失败/取消清理临时文件与本次新建目录”的安全契约不变。PAKT-1 冻结向量与解码器未动，但 PaktLZ FAST 默认输出字节因匹配策略变化而改变（PZL1 位流语法与解码器不变，属 E-M2-11 允许范围），oracle 摘要更新为 `348165ba5fd4725793cca9ea1fe7ca40bac88bc4aed85b314b7c1e79d0e30369`（旧 `3fdf1938…00abd6`）。
+- **全量提取第四批：并行临时文件写入线程池（`crates/pakt-engine/src/extract.rs`）**：
+  - 融合扫描把每个成员的 `Start/Bytes/Finish` 事件交给新增内部 `WriterPool`：`FusedFullSink` 按常规文件数启动 `logical*2`（`available_parallelism` 缺省 4）并 clamp 到 2..=16、且不超过文件数的写线程（纯目录/空归档不建池），每线程独立有界队列深度 `WRITER_QUEUE_DEPTH=8`，按 `entry_index % workers` 分片保序执行同目录 `.pakt-tmp-*` 临时文件 create → write → mtime → fsync → close（`AtomicFile::seal`），不 rename、不校验、不写报告；发布 rename、目标占用复查、mode/报告、`Extract` 进度事件与 `control.check()` 仍全部由协调线程严格按清单顺序执行（S4 第 k 个 `Extract` 取消前缀语义不变）。
+  - 背压：新增全局 32 MiB 队列字节预算 `ByteBudget`/`BytePermit`（RAII，写线程写完或丢弃后释放并唤醒生产者；单块超过预算且当前无在途字节时仍放行，避免死锁）。写线程报错/中止时置 abort 并经字节预算唤醒阻塞等待的生产者（`reserve` 返回错误），丢弃未封存临时文件；`Drop` 清理与 `CreatedDirs` 回滚保持原语义。提取峰值内存仍受一份解码窗口 + 有界队列约束。
+  - 并行目录准备：`prepare()` 先并行做全部目标占用预检（结果按清单顺序折叠，错误确定性保持），再按 `(深度, 路径)` 排序逐层并行 `create_dir` 并记录本次新建目录；目录元数据回填按深度层逐层并行（同层并行且父子跨层严格子先父后）并保持告警保序；Windows 新建非只读文件仍跳过恒为 no-op 的权限写。写线程池是 I/O 辅助线程，独立于 `ReadOptions.threads`，默认单线程 CLI 提取同样受益，输出确定性不变。
+  - 回归测试：`tests/fused_extract.rs` 新增 2 项（多文件跨多砖并行写入的顺序/内容/无残留；发布阶段取消只保留清单前缀），该文件共 7 项通过；`extract.rs` 单元测试新增 3 项（写线程数界限、字节预算超限首块放行与释放、阻塞预算等待可被 abort 唤醒）。
+- **PaktLZ FAST v3：5 字节哈希链 + 浅链 lazy（`crates/pakt-engine/src/paktlz.rs`）**：
+  - FAST 主查找从 4 字节哈希改为 5 字节哈希（`fast_hash5`/`fast_hash_insert5`：低位 u32 与第 5 字节拼成 40 位后乘黄金比例常数取高位；剩余不足 5 字节的位置不插入），lazy lookahead 查找链深降为 `PAKTLZ_FAST_LAZY_CHAIN=4`、lazy 阈值 48→16，主查找链上限保持 `PAKTLZ_FAST_MAX_CHAIN=64`；HC 编码器继续用 4 字节哈希不变。PZL1 位流、共享解码器与 HC 输出均未改。
+  - 编解码微基准（`pakt bench codec --codec paktlz`，Windows x64 release 热缓存）：wmp.dll 11,456,000 B **1,632.9→942.6 ms（-42.3%）**、ratio 0.4260→0.4250（-0.3%）；text4m.bin 4,194,304 B **204.8→134.5 ms（-34.3%）**、ratio 0.1564→0.1561；nt_msg.db 90.6→88.0 ms（ratio 0.8602 持平）；qq-log 171→177 ms（噪声）。参数扫描还覆盖 hash4/hash5、chain 16–48、lazy 8–48、lazy_chain 2–24 与 skip_shift 5/6；skip_shift 5/6 使不可压数据体积 +1.5%，放弃。
+  - 真实打包 A/B（基线 `34eb797` release，热缓存）：10 个系统 DLL/EXE 共 315,510,664 B `--codec paktlz --threads 4` **12,586→7,655.5 ms（-39.2%）**、`--threads 1` **30,890→20,086 ms（-35.0%）**，归档 106,050,415→105,927,535 B（-0.12%）；1,200 个文本文件（源 39,937,219 B，均值约 32.5 KiB）`--coalesce --codec paktlz --threads 4` **870.1→694.2 ms（-20.2%）**，归档 6,399,567→6,362,703 B（-0.58%）；QQ 目录 2,197 文件 `--codec paktlz --threads 4` **2,871.5→2,633.7 ms（-8.3%）**，归档 237,122,607→237,196,335 B（**+0.03%，如实记录，语料相关**）。t1/t4 输出逐字节一致，双方 `verify` 退出码 0。
+- **全量提取并行写入 A/B（Windows x64 release，本机热页缓存，`--plaintext --no-progress`，基线二进制 `34eb797`，最终二进制复测 5 轮中位，同轮先基线后新版）**：
+  - QQ 归档（`qq-paktlz-nofec.pakt`，237,098,031 B，2,197 文件）`--threads 4` 提取 **6,446.9→3,352.3 ms（-48.0%，1.92×）**；默认线程 **7,415.4→3,336.3 ms（-55.0%，2.22×）**；微信归档（74,878,723 B，437 文件）`--threads 4` **1,315.1→604.1 ms（-54.1%，2.18×）**；1,200 个文本文件（源 39,937,219 B）`--coalesce` 归档 `--threads 4` **2,548.7→1,280.2 ms（-49.8%，1.99×）**。新二进制单轮波动明显（QQ t4 3,014–3,834 ms、小文件 1,128.9–2,313.2 ms，前一轮复测 QQ t4 中位 3,567.4 ms），基线单轮相对稳定（QQ 6,324–6,598 ms、默认线程 7,370.6–7,742.7 ms）；`verify` 路径未改（QQ t4 482.9→514.1 ms 为噪声）。输出树逐文件内容 SHA-256/size/mtime/只读属性与基线及源一致，CLI stdout 1,231 行与基线逐行一致。
+  - 说明：严格按清单顺序的发布 rename 仍是主要串行成本（本机 Windows 约 0.52 ms/文件）；并行写入与并行目录准备消除了其余大部分墙钟；并行 I/O 在本机对系统负载敏感，因此以同轮 A/B 为准并如实记录波动。默认单线程 CLI 提取也启用内部 I/O 写线程（不改变 `threads=1` 的 pack 逐字节一致与读解码 worker 语义）。
+- **门禁与边界**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo test --workspace --offline`、`python tools/check_architecture_guards.py`、`cargo build --release -p pakt-cli --offline` 均通过。未测 WSL、Windows 冷缓存、真实 HDD/网络盘/移动盘、带口令 KDF 的提取与跨进程并发写入；Opakt 仓库未改动（`pakt-engine = "=1.0.0"` pin 未变），未 bump 版本、未 push。
+
 ## 未发布（v1.0.0 之后）：压缩率 opt-in 开关与全量提取按砖共享解码（不改 PAKT-1 字节格式）
 
 - **范围与兼容性**：正式化压缩率探索方案中可无损落地的三项 opt-in 写侧开关与全量提取共享解码。PAKT-1 字节格式、冻结黄金向量（`vectors/v0..v9`）、22 个错误码、`PackOptions` 字段、默认 `PackStrategy`（默认打包字节与未改动基线完全一致，固定 meta/DEK/salt 单测证明）、默认 `threads=1` 与默认 `paktlz` 均不变。所有新开关输出的都是标准 PAKT-1 帧、普通 EXTENTS 与标准 `0x11` XZ/Zstd/PaktLZ 码流，官方旧 1.0 二进制可直接 `verify` 与 `extract`。
