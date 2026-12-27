@@ -13,7 +13,7 @@ use crate::archive::{
     M1_MAX_DECODER_MEM_KIB,
 };
 use crate::codec::{effective_mem_limit, M1Codec};
-use crate::codec_policy::encode_data_frame;
+use crate::codec_policy::{encode_data_frame, encode_frame_strategy, FrameStrategy};
 use crate::control::{OperationControl, ProgressPhase};
 use crate::fec_writer::{FecAutoConfig, FecParams, FecWriter, FecWriterError};
 use crate::frame_window::{FrameEncoder, FrameWindow};
@@ -65,6 +65,7 @@ mod verify;
 
 use manifest::{load_dictionary_table, parse_owned_manifest, validate_manifest_fec_cross_fields};
 pub use manifest::{validate_manifest_against_superblock, ManifestFileMeta, OwnedManifest};
+pub(crate) use read::SharedExtractEvent;
 pub use read::{inspect_archive_source, open_archive_path, ArchiveReader};
 pub(crate) use unlock::unlock_for_repair;
 use unlock::unlock_source;
@@ -248,21 +249,43 @@ pub fn train_shared_dictionary(corpus: &[u8]) -> Result<Vec<u8>, PaktError> {
     Ok(dict)
 }
 
+/// Sentinel `entry_index` tag inside the frame window for coalesced frames.
+/// Coalesced frames never carry one file's extents from byte 0; their per-member
+/// spans are queued in `coalesce_span_queue` in submission order.
+const COALESCE_ENTRY_TAG: usize = usize::MAX;
+
+fn push_coalesce_member(
+    members: &mut Vec<(usize, u64, u64)>,
+    entry_index: usize,
+    offset: u64,
+    length: u64,
+) {
+    if let Some(last) = members.last_mut() {
+        if last.0 == entry_index && last.1 + last.2 == offset {
+            last.2 += length;
+            return;
+        }
+    }
+    members.push((entry_index, offset, length));
+}
+
 struct PackFrameEncoder {
     options: M1PackOptions,
     dict: Option<Arc<[u8]>>,
     dict_ref: u64,
     max_brick_plain: usize,
+    strategy: FrameStrategy,
 }
 
 impl FrameEncoder for PackFrameEncoder {
     fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, PaktError> {
-        encode_data_frame(
+        encode_frame_strategy(
             &self.options,
             raw,
             self.dict.as_deref(),
             self.dict_ref,
             self.max_brick_plain,
+            self.strategy,
         )
     }
 }
@@ -315,6 +338,10 @@ pub struct M1StreamingArchive<W: Write> {
     non_solid_started: bool,
     fec_writer: Option<FecWriter>,
     execution_recorder: Option<ExecutionRecorder>,
+    frame_strategy: FrameStrategy,
+    coalesce_buf: Vec<u8>,
+    coalesce_members: Vec<(usize, u64, u64)>,
+    coalesce_span_queue: std::collections::VecDeque<Vec<(usize, u64, u64)>>,
 }
 
 impl<W: Write> M1StreamingArchive<W> {
@@ -550,6 +577,10 @@ impl<W: Write> M1StreamingArchive<W> {
             non_solid_started: false,
             fec_writer,
             execution_recorder: recorder.cloned(),
+            frame_strategy: FrameStrategy::default(),
+            coalesce_buf: Vec::new(),
+            coalesce_members: Vec::new(),
+            coalesce_span_queue: std::collections::VecDeque::new(),
         };
         if let Some(recorder) = recorder {
             recorder.begin_write(write_schedule, write_options);
@@ -596,6 +627,7 @@ impl<W: Write> M1StreamingArchive<W> {
                 .map(|bytes| Arc::<[u8]>::from(bytes.as_slice())),
             dict_ref: self.dict_ref,
             max_brick_plain: self.max_brick_plain,
+            strategy: self.frame_strategy,
         });
         self.frame_window = Some(FrameWindow::new(slots, encoder)?);
         Ok(())
@@ -696,6 +728,72 @@ impl<W: Write> M1StreamingArchive<W> {
         self.solid_members.binary_search(&entry_index).is_ok()
     }
 
+    /// Opt into frame-level ratio strategies before any file data is streamed.
+    ///
+    /// Coalescing appends non-solid file bytes continuously to shared frames
+    /// (cut at `max_frame_raw`, including across file boundaries) and records
+    /// each member slice with ordinary EXTENTS. It conflicts with `--compete`,
+    /// shared dictionaries (`dict_auto`) and solid groups. `auto_filter` and
+    /// `zstd_profile` may also be used without `coalesce`.
+    pub fn set_frame_strategy(&mut self, strategy: FrameStrategy) -> Result<(), StreamError> {
+        if self.active.is_some()
+            || self.non_solid_started
+            || self.solid_finished != 0
+            || !self.current_frames.is_empty()
+            || self.frame_window.is_some()
+        {
+            return Err(err(
+                ErrorCode::Arg,
+                "frame strategy must be set before streaming file data",
+            )
+            .into());
+        }
+        if strategy.coalesce && self.options.compete {
+            return Err(err(
+                ErrorCode::Arg,
+                "coalesce cannot be combined with compete mode",
+            )
+            .into());
+        }
+        if strategy.coalesce && (self.dict_bytes.is_some() || !self.solid_members.is_empty()) {
+            return Err(err(
+                ErrorCode::Arg,
+                "coalesce cannot be combined with a shared dictionary or solid groups",
+            )
+            .into());
+        }
+        if strategy.auto_filter && !self.options.filters.is_empty() {
+            return Err(err(
+                ErrorCode::Arg,
+                "auto_filter cannot be combined with explicit filter chains",
+            )
+            .into());
+        }
+        if strategy.auto_filter && self.options.compete {
+            return Err(err(
+                ErrorCode::Arg,
+                "auto_filter cannot be combined with compete mode",
+            )
+            .into());
+        }
+        self.frame_strategy = strategy;
+        Ok(())
+    }
+
+    fn submit_coalesce_buffer(&mut self) -> Result<(), StreamError> {
+        if self.coalesce_buf.is_empty() {
+            self.coalesce_members.clear();
+            return Ok(());
+        }
+        if self.solid_members.len() != self.solid_finished {
+            return Err(format_err("coalesced frames must follow solid groups").into());
+        }
+        let raw = std::mem::take(&mut self.coalesce_buf);
+        let members = std::mem::take(&mut self.coalesce_members);
+        self.coalesce_span_queue.push_back(members);
+        self.submit_or_finalize_frame(COALESCE_ENTRY_TAG, raw)
+    }
+
     /// Number of data bricks emitted so far (excluding the final manifest
     /// bricks, which are written by [`Self::finish`]). Includes sealed bricks
     /// still queued in the STORE seal window.
@@ -791,6 +889,19 @@ impl<W: Write> M1StreamingArchive<W> {
                 .2
                 .checked_add(chunk.len() as u64)
                 .ok_or_else(|| format_err("solid member length overflow"))?;
+        } else if self.frame_strategy.coalesce {
+            let mut rest = chunk;
+            while !rest.is_empty() {
+                let space = self.max_raw - self.coalesce_buf.len();
+                let take = space.min(rest.len());
+                let off = self.coalesce_buf.len() as u64;
+                self.coalesce_buf.extend_from_slice(&rest[..take]);
+                push_coalesce_member(&mut self.coalesce_members, entry_index, off, take as u64);
+                rest = &rest[take..];
+                if self.coalesce_buf.len() == self.max_raw {
+                    self.submit_coalesce_buffer()?;
+                }
+            }
         } else {
             let mut rest = chunk;
             while !rest.is_empty() {
@@ -851,7 +962,7 @@ impl<W: Write> M1StreamingArchive<W> {
                 self.fec_end_segment()?;
             }
         } else {
-            if !self.pending.is_empty() {
+            if !self.frame_strategy.coalesce && !self.pending.is_empty() {
                 let frame_raw = std::mem::take(&mut self.pending);
                 self.submit_or_finalize_frame(entry_index, frame_raw)?;
             }
@@ -939,12 +1050,13 @@ impl<W: Write> M1StreamingArchive<W> {
         if count_task {
             self.note_in_flight(1);
         }
-        let encoded_frame = encode_data_frame(
+        let encoded_frame = encode_frame_strategy(
             &self.options,
             raw,
             self.dict_bytes.as_deref(),
             self.dict_ref,
             self.max_brick_plain,
+            self.frame_strategy,
         )?;
         let result = self.accept_encoded_frame(entry_index, chunk_len, encoded_frame);
         if result.is_ok() && count_task {
@@ -1019,14 +1131,46 @@ impl<W: Write> M1StreamingArchive<W> {
             .into());
         }
         let brick_index = self.next_data_brick_index()?;
-        let entry_index_u64 =
-            u64::try_from(entry_index).map_err(|_| format_err("entry index overflow"))?;
-        self.extents.push(Extent {
-            entry_index: entry_index_u64,
-            brick_index,
-            raw_offset: self.current_raw,
-            length: chunk_len,
-        });
+        if entry_index == COALESCE_ENTRY_TAG {
+            let members = self
+                .coalesce_span_queue
+                .pop_front()
+                .ok_or_else(|| format_err("coalesce span queue underflow"))?;
+            let mut total_member_len = 0u64;
+            for (member_entry, off, len) in members {
+                if len == 0 {
+                    continue;
+                }
+                total_member_len = total_member_len
+                    .checked_add(len)
+                    .ok_or_else(|| format_err("coalesce extent length overflow"))?;
+                let raw_offset = self
+                    .current_raw
+                    .checked_add(off)
+                    .ok_or_else(|| format_err("coalesce extent offset overflow"))?;
+                self.extents.push(Extent {
+                    entry_index: u64::try_from(member_entry)
+                        .map_err(|_| format_err("entry index overflow"))?,
+                    brick_index,
+                    raw_offset,
+                    length: len,
+                });
+            }
+            if total_member_len != chunk_len {
+                return Err(
+                    format_err("coalesce extent total differs from frame raw length").into(),
+                );
+            }
+        } else {
+            let entry_index_u64 =
+                u64::try_from(entry_index).map_err(|_| format_err("entry index overflow"))?;
+            self.extents.push(Extent {
+                entry_index: entry_index_u64,
+                brick_index,
+                raw_offset: self.current_raw,
+                length: chunk_len,
+            });
+        }
         self.current_frames.push(encoded_frame);
         self.current_raw = candidate_raw;
         self.current_plain = candidate_plain;
@@ -1188,7 +1332,13 @@ impl<W: Write> M1StreamingArchive<W> {
         if self.solid_members.len() != self.solid_finished {
             return Err(format_err("not all planned solid members were streamed").into());
         }
+        if self.frame_strategy.coalesce {
+            self.submit_coalesce_buffer()?;
+        }
         self.drain_all_frames()?;
+        if !self.coalesce_span_queue.is_empty() {
+            return Err(format_err("unconsumed coalesce span records at finish").into());
+        }
         self.ensure_dictionary_emitted()?;
         self.flush_brick()?;
         self.drain_all_sealed()?;
@@ -3685,5 +3835,146 @@ mod tests {
         let fec_source = MemorySource::new(&fec_parallel);
         let fec_len = fec_parallel.len() as u64;
         verify_archive_source_full(&fec_source, fec_len, Secret::Plaintext, None).unwrap();
+    }
+
+    #[test]
+    fn frame_strategy_coalesce_and_auto_filter_deterministic_and_exact_extents() {
+        use crate::codec::ZstdProfile;
+        let mut entries = Vec::new();
+        let mut payloads = Vec::new();
+        // Empty, tiny, exact-frame and multi-frame files.
+        let sizes = [
+            0usize,
+            17,
+            128 * 1024,
+            512 * 1024 + 3,
+            1_500_000,
+            4_500_000,
+            37,
+            999_999,
+        ];
+        for (i, &size) in sizes.iter().enumerate() {
+            entries.push(M1StreamEntry {
+                path: format!("f{i:02}.bin"),
+                kind: 1,
+                size: size as u64,
+                mtime_ns: TS,
+                mode: 0o644,
+            });
+            let data: Vec<u8> = (0..size)
+                .map(|j| {
+                    if i % 2 == 0 {
+                        b"repeat-pattern-xyz"[j % 18]
+                    } else {
+                        ((j * 131 + i * 17) >> 5) as u8
+                    }
+                })
+                .collect();
+            payloads.push(data);
+        }
+        let build = |options: &M1PackOptions,
+                     strategy: FrameStrategy,
+                     call_setter: bool,
+                     write_options: WriteOptions|
+         -> Vec<u8> {
+            let mut archive = M1StreamingArchive::new_with_plan_and_write_options(
+                Vec::new(),
+                &entries,
+                options,
+                M1StreamMeta {
+                    created_ns: TS,
+                    uuid: UUID,
+                    salt: SALT,
+                    dek: &DEK,
+                    secret: Secret::Plaintext,
+                    signing_key: None,
+                },
+                M1ArchivePlan::default(),
+                write_options,
+            )
+            .unwrap();
+            if call_setter {
+                archive.set_frame_strategy(strategy).unwrap();
+            }
+            for (idx, data) in payloads.iter().enumerate() {
+                archive.begin_file(idx).unwrap();
+                // Uneven input chunk boundaries, including sub-frames.
+                let first = (data.len() / 3).min(data.len());
+                archive.push_file_chunk(&data[..first]).unwrap();
+                archive.push_file_chunk(&data[first..]).unwrap();
+                archive.end_file().unwrap();
+            }
+            archive.finish().unwrap().0
+        };
+
+        let base_options = M1PackOptions {
+            max_frame_raw: 128 * 1024,
+            ..M1PackOptions::default()
+        };
+        let default_implicit = build(
+            &base_options,
+            FrameStrategy::default(),
+            false,
+            WriteOptions::sequential(),
+        );
+        let default_explicit = build(
+            &base_options,
+            FrameStrategy::default(),
+            true,
+            WriteOptions::sequential(),
+        );
+        assert_eq!(
+            default_implicit, default_explicit,
+            "explicit default FrameStrategy must not alter default bytes"
+        );
+
+        for codec in [M1Codec::PaktLz, M1Codec::Zstd] {
+            let options = M1PackOptions {
+                codec,
+                max_frame_raw: 128 * 1024,
+                ..M1PackOptions::default()
+            };
+            for auto_filter in [false, true] {
+                let strategy = FrameStrategy {
+                    coalesce: true,
+                    auto_filter,
+                    zstd_profile: ZstdProfile::Fast,
+                };
+                let seq = build(&options, strategy, true, WriteOptions::sequential());
+                let par = build(&options, strategy, true, WriteOptions::with_threads(4));
+                assert_eq!(par, seq, "coalesce bytes must be thread-count independent");
+
+                let source = MemorySource::new(&seq);
+                let len = seq.len() as u64;
+                verify_archive_source_full(&source, len, Secret::Plaintext, None).unwrap();
+                let reader = ArchiveReader::open(source, len, Secret::Plaintext).unwrap();
+                for (idx, expected) in payloads.iter().enumerate() {
+                    let mut out = Vec::new();
+                    reader.stream_file(idx, &mut out).unwrap();
+                    assert_eq!(&out, expected, "coalesce extent assembly mismatch {idx}");
+                }
+            }
+
+            // auto_filter without coalesce (per-frame independent filter choice).
+            let af_strategy = FrameStrategy {
+                coalesce: false,
+                auto_filter: true,
+                zstd_profile: ZstdProfile::Fast,
+            };
+            let seq = build(&options, af_strategy, true, WriteOptions::sequential());
+            let par = build(&options, af_strategy, true, WriteOptions::with_threads(4));
+            assert_eq!(
+                par, seq,
+                "auto_filter parallel encode must be deterministic"
+            );
+            let source = MemorySource::new(&seq);
+            let len = seq.len() as u64;
+            let reader = ArchiveReader::open(source, len, Secret::Plaintext).unwrap();
+            for (idx, expected) in payloads.iter().enumerate() {
+                let mut out = Vec::new();
+                reader.stream_file(idx, &mut out).unwrap();
+                assert_eq!(&out, expected);
+            }
+        }
     }
 }

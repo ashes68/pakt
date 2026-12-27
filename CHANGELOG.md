@@ -2,6 +2,68 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
+## 未发布（v1.0.0 之后）：压缩率 opt-in 开关与全量提取按砖共享解码（不改 PAKT-1 字节格式）
+
+- **范围与兼容性**：正式化压缩率探索方案中可无损落地的三项 opt-in 写侧开关与全量提取共享解码。PAKT-1 字节格式、冻结黄金向量（`vectors/v0..v9`）、22 个错误码、`PackOptions` 字段、默认 `PackStrategy`（默认打包字节与未改动基线完全一致，固定 meta/DEK/salt 单测证明）、默认 `threads=1` 与默认 `paktlz` 均不变。所有新开关输出的都是标准 PAKT-1 帧、普通 EXTENTS 与标准 `0x11` XZ/Zstd/PaktLZ 码流，官方旧 1.0 二进制可直接 `verify` 与 `extract`。
+- **引擎 API 与 CLI**：
+  - `ZstdProfile`（`Fast`/`Balanced`/`Max` 对应 Zstd L3/L7/L13，`Default` 为 `Fast`，`Fast` 编码级别与历史一致）；CLI 新增 `--zstd-profile <fast|balanced|max>`（仅 `--codec zstd` 可用）。
+  - `--coalesce`：非固实文件按输入/路径字典序连续写入共享缓冲（上限 `max_raw`），满帧或 `finish` 前封尾帧；成员通过普通 `EXTENTS` 切片记录帧内区间，不写 SOLID/DICT 表、不写 `dict_ref`。共帧编码在带滤器全帧编码与整帧 STORE 之间取严格更小者（PaktLZ/XZ 沿用各自 STORE 偏好阈值），不做 64 KiB 前缀否决。共帧帧走哨兵 tag + 成员切片队列接入原有序帧窗口，支持 `--threads N` 且同固定元数据下 `threads=1` 与 `threads>1` 输出逐字节一致。与 `--compete`、`--dict auto` 互斥；搭配自适应 FEC（`FecProfile`）时共帧非固实数据砖数按字节 `div_ceil(max_raw)` 精确估算。代价：随机单文件读取需解码所在整帧。
+  - `--auto-filter`：每帧取 128 KiB 四点分层样本（4×32 KiB），用 PaktLZ FAST 对 5 候选池（`none`、`bcj-x86`、`delta`(`param=2`)+`shuffle`(`param=2`)、`delta`(`param=2`)、`shuffle`(`param=2`)，其中 `param=2` 对应步长 4）打分，最优候选比 `none` 节省 ≥2% 才选用（整数判定）；进入正常编码流程后若带滤器结果未胜过 STORE 或超出预算，回退无滤器编码再回退 STORE。与显式 `--filter`、`--compete` 互斥。
+  - 公开库入口：`pack_paths_with_strategy`、`PackStrategy`（含 `coalesce`、`auto_filter`、`zstd_profile`、`fec_profile`）与 `M1StreamingArchive::set_frame_strategy`（`FrameStrategy` 在 crate 根重导出）；原有 `pack_paths*` 入口签名与行为不变。
+- **全量提取按砖一次解码分发**：不传成员名的全量解包在先做全包 Merkle 认证后，预扫描所选文件的 `extents` 砖号是否单调（任一文件非单调则直接返回 `false` 且不发出任何事件，调用方回退原逐成员路径）；将 extents 按 `(brick_index, 成员位置, extent 位置)` 排序聚合后用 `for_each_ordered` 并行解码每砖一次，经 `SharedExtractEvent::{Start,Bytes,Finish}` 写入各文件 `AtomicFile` 临时文件并流式更新 `content_hash`。写齐并校验 `size`/`content_hash` 后标记 ready，由提交循环**严格按所选成员顺序**依次原子 rename 提交，每提交一个立即发出一次 `ProgressPhase::Extract` 并在前后执行 `control.check()?`：保持既有 S4 契约，在第 k 个 `Extract` 事件取消时仅前 k 个文件落盘、`failure.error == EngineError::Cancelled`，部分报告按 `selected` 顺序且截断到首个未提交文件位置。按成员选择提取与 `stream_file` 随机读取保持原路径。
+- **门禁**：`cargo test --workspace --offline` 全工作区通过（`test_exit=0`；含 `pakt-engine` lib 187 项、`pakt-conformance` 29 项冻结向量、`s4_public_api` 8 项取消/进度契约、新增引擎集成测试 5 项 `strategy_and_shared_extract.rs` 与 CLI 集成测试 1 项 `strategy_pack.rs`）；`cargo clippy --workspace --all-targets --offline -- -D warnings` 0 警告、`cargo fmt --all --check`、`python tools/check_architecture_guards.py`、`cargo build --release -p pakt-cli --offline` 全部通过。
+- **交叉验证（官方旧二进制直接可读）**：下表全部新归档均通过新二进制 `verify` 与 `fab595d` 基线二进制 `verify`；基线二进制对基线归档与 `--coalesce` 归档的实际全量 `extract` 均逐文件通过全部文件数核对与 SHA-256 内容比对（源目录文件数完全一致、无多余文件）；新版共享提取的全量解包树哈希同样全部一致。
+- **真实语料 A/B（Windows x64 release，本机页缓存热数据，`--plaintext` 免 KDF）**：除标注外打包（`--threads 4`）与提取（`--threads 4`）取 5 次中位；`extract_new` 为新二进制全量解包，随机单文件为 `pakt extract <arc> -C <dir> <member>` 中位数。基线二进制全量解包（逐成员重解码砖）因单轮 7–38s，取 3 次中位单独标注。语料匿名描述：
+  - QQ 目录：2,197 文件，源 311,592,547 B（297.14 MiB）；随机读样本为 124,622 B PNG。
+
+    | 配置 | 归档字节（MiB） | 相对对照体积 | 相对源 | pack 中位 | extract_new 中位 |
+    | --- | --- | --- | --- | --- | --- |
+    | 基线 PaktLZ（基线二进制，`--codec paktlz`） | 237,098,031（226.11 MiB） | 对照 | -23.91% | 3,637.8 ms | 10,823.6 ms（基线二进制解同一包：35,596.4 ms，3 次中位） |
+    | `--coalesce --codec paktlz` | 221,770,367（211.50 MiB） | -6.46%（-15.33 MB） | -28.83% | 3,402.0 ms（-6.5%） | 10,792.4 ms（基线二进制解：37,934.6 ms，3 次） |
+    | `--auto-filter --codec paktlz`（非共帧） | 237,085,743（226.10 MiB） | -0.01%（几乎不变） | -23.91% | 6,668.0 ms（+83.3%） | 17,505.4 ms（+61.7%） |
+    | `--coalesce --auto-filter --codec paktlz` | 221,926,015（211.65 MiB） | -6.40% | -28.78% | 3,858.8 ms | 17,773.0 ms |
+
+    Zstd（同语料，相对默认 Zstd L3 基线 227,988,527 B / pack 2,839.5 ms）：
+
+    | 配置 | 归档字节（MiB） | 相对默认 Zstd L3 | pack 中位 | extract_new 中位 | 随机单文件（新版/基线） |
+    | --- | --- | --- | --- | --- | --- |
+    | 基线 Zstd L3（基线二进制） | 227,988,527（217.43 MiB） | 对照 | 2,839.5 ms | 17,674.2 ms（基线二进制解：35,640.4 ms，3 次） | 166.9 / 165.9 ms |
+    | `--coalesce --codec zstd`（L3） | 222,089,855（211.80 MiB） | -2.59% | 3,118.2 ms | 17,809.2 ms | 170.8 / 169.4 ms |
+    | `--codec zstd --zstd-profile balanced`（L7 非共帧） | 226,743,343（216.24 MiB） | -0.55% | 3,453.9 ms | 18,128.1 ms | 167.9 / 174.5 ms |
+    | `--coalesce --codec zstd --zstd-profile balanced`（共帧 L7） | 220,545,663（210.33 MiB） | -3.26% | 3,177.2 ms（较基线 L3 +11.9%） | 17,899.0 ms | 162.9 / 162.2 ms |
+    | `--coalesce --codec zstd --zstd-profile max`（共帧 L13，3 次中位） | 221,319,807（211.07 MiB） | -2.93% | 4,906.8 ms（3 次） | 18,163.1 ms（3 次） | 162.7 / 161.2 ms |
+
+  - 微信目录：437 文件，源 73,889,326 B（70.46 MiB）；随机读样本为 262,144 B 文件。
+
+    | 配置 | 归档字节（MiB） | 相对各自对照 | pack 中位 | extract_new 中位 | 随机单文件（新版/基线） |
+    | --- | --- | --- | --- | --- | --- |
+    | 基线 PaktLZ（默认 `threads=4`） | 73,672,799（70.26 MiB） | 对照 | 792.7 ms | 3,622.1 ms（基线二进制解：7,369.9 ms，3 次） | 78.0 / 75.6 ms |
+    | 共帧 PaktLZ（`--threads 4`） | 71,641,039（68.32 MiB） | -2.76% | 960.5 ms | 3,649.2 ms（基线二进制解：9,192.2 ms，3 次） | 79.5 / 82.6 ms |
+    | 默认 PaktLZ（`threads=1`） | 73,672,799 | 对照 | 730.4 ms | 未测 | — |
+    | 共帧 PaktLZ（`threads=1`） | 71,641,039（与 t4 逐字节同大小） | -2.76% | 873.4 ms（+19.6%） | 未测 | — |
+    | `--auto-filter` PaktLZ | 73,672,799（未选出任何滤器） | 0.00% | 1,288.1 ms（+62.5%） | 3,605.4 ms | 76.6 / 78.0 ms |
+    | 基线 Zstd L3 | 73,013,343（69.63 MiB） | 对照（vs PaktLZ -0.89%） | 800.9 ms | 3,588.4 ms | 78.5 / 78.1 ms |
+    | 共帧 Zstd L7 | 71,116,751（67.82 MiB） | vs Zstd L3 -2.60%；vs PaktLZ -3.47% | 741.5 ms（比基线 PaktLZ 与 Zstd L3 都快） | 3,715.3 ms | 74.3 / 73.4 ms |
+    | 基线 XZ Max（3 次中位） | 73,201,375（69.81 MiB） | 对照 | 2,616.6 ms | 3,720.6 ms | 94.8 / 92.8 ms |
+    | 共帧 XZ Max（3 次中位） | 69,219,871（66.01 MiB） | vs XZ Max -5.44%；vs 默认 PaktLZ -6.04% | 15,361.2 ms（基线 XZ Max 的 5.87 倍） | 3,696.5 ms | 103.7 / 104.9 ms |
+
+  - 纯二进制目录（本机系统目录挑选 30 个 >2 MiB 的 EXE/DLL，源共 466,251,168 B = 444.59 MiB；pack/extract 均 3 次中位，只测新版提取）：
+
+    | 配置 | 归档字节（MiB） | 相对各自基线 | pack 中位 | extract_new 中位 |
+    | --- | --- | --- | --- | --- |
+    | 基线 PaktLZ | 165,239,679（157.58 MiB） | 对照 | 17,660.0 ms | 2,751.8 ms |
+    | PaktLZ + `--auto-filter` | 156,199,807（148.96 MiB） | -5.47% | 17,257.3 ms（未变慢） | 3,106.7 ms（+12.9%） |
+    | 基线 Zstd L3 | 170,376,063（162.48 MiB） | 对照 | 1,559.7 ms | 3,187.8 ms |
+    | Zstd L3 + `--auto-filter` | 162,356,095（154.83 MiB） | -4.71% | 2,437.9 ms（+56.3%） | 3,454.5 ms（+8.4%） |
+
+- **结论与使用建议（基于以上实测，不改默认）**：
+  - **想要“免费”的全量解包提速**：无需任何新开关，新版直接对既有归档全量解包即提速 **2.0×–3.3×**（QQ PaktLZ 35.6s→10.8s、QQ Zstd 35.6s→17.7s、微信 PaktLZ 7.37s→3.62s）。剩余耗时主要是数千个小文件的原子临时文件创建/rename/fsync 与落盘，不再是重复砖解码。
+  - **混合目录/大量小文件首选共帧**：QQ 共帧 PaktLZ -6.46% 且打包更快；速度敏感时 `--coalesce --codec zstd --zstd-profile balanced` 在 QQ 比默认 PaktLZ 小 6.98%（220,545,663 vs 237,098,031 B）、打包约 3.18s，在微信也比默认 PaktLZ 小 3.47% 且打包相当。L13 在本语料不划算（QQ 共帧 L13 反而略大于 L7 且打包 1.55 倍慢）。
+  - **冷归档极限体积**：`--coalesce --codec xz --xz-profile max` 微信最小（69.22 MB，比默认 PaktLZ 小 6.04%），但打包时间是基线 XZ Max 的 5.87 倍（共帧跳过 64 KiB 前缀预检、满帧全部跑完整 preset 6），只适合“一次打包长期保存”场景。
+  - **自动滤器只对程序/二进制语料推荐**：在 EXE/DLL 上 PaktLZ 省 5.47% 且不增加打包时间；但在图片/数据库为主的 QQ/微信目录上收益为 0（或 -0.01%）而打包开销显著增加。因此明确保持 opt-in，不建议设为默认，也不建议在已知纯图片/多媒体/已压缩数据目录开启。
+  - **随机单文件读取代价**：上述中小成员（124–256 KiB）样本上共帧随机读仅慢 0–10 ms（单帧 4 MiB 解码快于每命令固定的清单/认证开销）；但理论上大文件跨帧且帧内无用字节多时仍需解码所在整帧（最坏放大数倍于文件大小），以随机抽取小文件为主的场景不建议开共帧。
+- **未验证项与边界**：本轮未测 Windows 冷缓存（清页缓存）、真实 HDD/网络盘/移动盘、非 Windows 平台、带口令 KDF（非 `--plaintext`）端到端时间、最坏大文件跨帧随机读放大、10 GiB 级大归档、WSL 与 coverage fuzz；`PackOptions` 未加字段，Opakt 仓库与其 `pakt-engine = "=1.0.0"` pin 本轮未改动。
+
 ## 未发布（v1.0.0 之后）：自动分条带 FEC 档位与自适应砖目标（不改 PAKT-1 字节格式）
 
 - **背景**：排查确认 Pakt 1.0 归档比源文件平均大约 20% 的根因不是 `--compete`，而是旧固定 FEC（尤其 4:2 在小/中等归档上写入约 50% 校验砖）。本次不改 PAKT-1 读取兼容性和冻结向量，仅新增自动分条带 FEC 档位、为 `light`/`balanced` 增加 FEC 感知的自适应砖目标，并调整 Opakt 界面档位。

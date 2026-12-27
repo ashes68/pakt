@@ -5,7 +5,7 @@
 //! Empty files use the documented 1-brick layout (manifest brick only), see
 //! `docs/Pakt-M0-勘误-v0.4.2.md`.
 
-use crate::codec::{effective_mem_limit, encode_frame_body_with_dict_profile, M1Codec, XzProfile};
+use crate::codec::{effective_mem_limit, M1Codec, XzProfile};
 use crate::codec_policy::encode_data_frame;
 #[cfg(test)]
 use crate::codec_policy::{
@@ -733,6 +733,29 @@ pub(crate) fn encode_m1_frame_with_dict_profile(
     dict_ref: u64,
     xz_profile: XzProfile,
 ) -> Result<Vec<u8>, PaktError> {
+    encode_m1_frame_with_strategy(
+        codec,
+        raw,
+        max_frame_raw,
+        filters,
+        dict,
+        dict_ref,
+        xz_profile,
+        crate::codec::ZstdProfile::Fast,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_m1_frame_with_strategy(
+    codec: M1Codec,
+    raw: &[u8],
+    max_frame_raw: u32,
+    filters: FilterChain,
+    dict: Option<&[u8]>,
+    dict_ref: u64,
+    xz_profile: XzProfile,
+    zstd_profile: crate::codec::ZstdProfile,
+) -> Result<Vec<u8>, PaktError> {
     let mut filtered = if filters.is_empty() {
         None
     } else {
@@ -742,8 +765,14 @@ pub(crate) fn encode_m1_frame_with_dict_profile(
         pakt_filters::apply_chain(&filters, buffer)?;
     }
     let body_input = filtered.as_deref().unwrap_or(raw);
-    let body =
-        encode_frame_body_with_dict_profile(codec, body_input, max_frame_raw, dict, xz_profile)?;
+    let body = crate::codec::encode_frame_body_with_strategy(
+        codec,
+        body_input,
+        max_frame_raw,
+        dict,
+        xz_profile,
+        zstd_profile,
+    )?;
     let raw_len = u64::try_from(raw.len()).map_err(|_| format_err("frame raw length overflow"))?;
     let body_len =
         u64::try_from(body.len()).map_err(|_| format_err("frame body length overflow"))?;

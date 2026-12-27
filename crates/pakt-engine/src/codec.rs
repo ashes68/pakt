@@ -23,6 +23,51 @@ use structured_zstd::decoding::{
 };
 use structured_zstd::encoding::{CompressionLevel, FrameCompressor};
 
+/// Opt-in Zstd encoder profile for `0x10 ZSTD-PASSTHRU` frames.
+///
+/// All three profiles emit the exact same standard single-frame Zstandard
+/// stream; readers, frame headers, and memory budgets are unchanged.
+/// `Fast` keeps the historical level 3 output byte-for-byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZstdProfile {
+    /// Historical level 3 output (byte-identical default).
+    #[default]
+    Fast,
+    /// Level 7: balanced speed and ratio.
+    Balanced,
+    /// Level 13: higher compression ratio, same fast Zstd decoding.
+    Max,
+}
+
+impl ZstdProfile {
+    /// CLI spelling (`fast`, `balanced`, `max`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Max => "max",
+        }
+    }
+
+    /// Parse a CLI spelling (`fast`, `balanced`, `max`).
+    pub fn parse_cli(value: &str) -> Option<Self> {
+        match value {
+            "fast" => Some(Self::Fast),
+            "balanced" => Some(Self::Balanced),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn level(self) -> i32 {
+        match self {
+            Self::Fast => 3,
+            Self::Balanced => 7,
+            Self::Max => 13,
+        }
+    }
+}
+
 /// Local decoder workspace ceiling declared by the M1 profile (KiB).
 pub const M1_LOCAL_DECODER_MEM_KIB: u32 = 24_576;
 /// Conservative non-codec decoder workspace overhead included in the precheck.
@@ -254,6 +299,27 @@ pub(crate) fn encode_frame_body_with_dict_profile(
     dict: Option<&[u8]>,
     xz_profile: XzProfile,
 ) -> Result<Vec<u8>, PaktError> {
+    encode_frame_body_with_strategy(
+        codec,
+        raw,
+        max_frame_raw,
+        dict,
+        xz_profile,
+        ZstdProfile::Fast,
+    )
+}
+
+/// Encode one frame body with explicit XZ and Zstd profiles. With
+/// `zstd_profile == ZstdProfile::Fast` the Zstd bytes are identical to the
+/// historical level-3 output.
+pub(crate) fn encode_frame_body_with_strategy(
+    codec: M1Codec,
+    raw: &[u8],
+    max_frame_raw: u32,
+    dict: Option<&[u8]>,
+    xz_profile: XzProfile,
+    zstd_profile: ZstdProfile,
+) -> Result<Vec<u8>, PaktError> {
     let limit = u64::from(max_frame_raw.min(MAX_FRAME_RAW));
     if raw.is_empty() || raw.len() as u64 > limit {
         return Err(PaktError::new(
@@ -279,13 +345,19 @@ pub(crate) fn encode_frame_body_with_dict_profile(
             crate::paktlz::encode_fast_with_dict(raw, dict.unwrap_or(&[]))
         }
         M1Codec::PaktLzHc => crate::paktlz::encode_hc_with_dict(raw, dict.unwrap_or(&[])),
-        M1Codec::Zstd => encode_zstd(raw, max_frame_raw, dict),
+        M1Codec::Zstd => encode_zstd(raw, max_frame_raw, dict, zstd_profile),
         M1Codec::Xz => encode_xz(raw, max_frame_raw, xz_profile),
     }
 }
 
-fn encode_zstd(raw: &[u8], max_frame_raw: u32, dict: Option<&[u8]>) -> Result<Vec<u8>, PaktError> {
-    let mut compressor: FrameCompressor = FrameCompressor::new(CompressionLevel::Level(3));
+fn encode_zstd(
+    raw: &[u8],
+    max_frame_raw: u32,
+    dict: Option<&[u8]>,
+    zstd_profile: ZstdProfile,
+) -> Result<Vec<u8>, PaktError> {
+    let mut compressor: FrameCompressor =
+        FrameCompressor::new(CompressionLevel::Level(zstd_profile.level()));
     if let Some(dict) = dict.filter(|d| !d.is_empty()) {
         compressor
             .set_dictionary_from_bytes(dict)

@@ -203,7 +203,8 @@ mod seal_window;
 pub mod testutil;
 
 pub use archive::{InspectInfo, Secret};
-pub use codec::{M1Codec as Codec, XzProfile};
+pub use codec::{M1Codec as Codec, XzProfile, ZstdProfile};
+pub use codec_policy::FrameStrategy;
 pub use control::{
     CancelToken, OperationContext, OperationControl, ProgressEvent, ProgressObserver, ProgressPhase,
 };
@@ -225,7 +226,8 @@ pub use keys::{
 pub use pack::{
     pack_paths, pack_paths_with_context, pack_paths_with_context_and_fec_profile,
     pack_paths_with_control, pack_paths_with_control_and_write_options,
-    pack_paths_with_fec_profile, pack_paths_with_write_options, PackOptions, PackSummary,
+    pack_paths_with_fec_profile, pack_paths_with_strategy, pack_paths_with_write_options,
+    PackOptions, PackStrategy, PackSummary,
 };
 pub use pakt_crypto::identity::Identity;
 pub use pakt_crypto::signature::SigningKeyPair;

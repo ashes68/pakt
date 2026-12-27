@@ -2,7 +2,8 @@
 //! archive through the streaming writer and two-phase atomic output.
 
 use crate::archive::{M1PackOptions, Secret, M1_DIR_MODE, M1_FILE_MODE, M2_FAST_MAX_FRAME_RAW};
-use crate::codec::{M1Codec, XzProfile};
+use crate::codec::{M1Codec, XzProfile, ZstdProfile};
+use crate::codec_policy::FrameStrategy;
 use crate::error::EngineError;
 use crate::fec_writer::{FecAutoConfig, FecParams, FecProfile, FEC_DEFAULT_K, FEC_DEFAULT_R};
 use crate::host;
@@ -128,6 +129,38 @@ impl fmt::Debug for PackOptions {
                     .map(|key| crate::hexutil::encode(&key.fingerprint())),
             )
             .finish()
+    }
+}
+
+/// Opt-in packing strategy that keeps [`PackOptions`] source-compatible.
+///
+/// Every field defaults to the historical behavior (`PackStrategy::default()`
+/// produces byte-identical archives to the existing `pack_paths*` functions
+/// for the same `PackOptions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PackStrategy {
+    /// Continuously coalesce non-solid file bytes into shared frames described
+    /// by ordinary EXTENTS slices (no SOLID table, dictionary brick, or
+    /// `dict_ref`). Conflicts with `dict_auto` and `compete`.
+    pub coalesce: bool,
+    /// Automatically choose per-frame pre-compression filters from a 128 KiB
+    /// stratified sample with 2% hysteresis. Conflicts with explicit `filters`
+    /// and with `compete`.
+    pub auto_filter: bool,
+    /// Zstd encoder profile for `0x10` frames (`Fast` = historical L3).
+    pub zstd_profile: ZstdProfile,
+    /// Optional automatic FEC profile (`Strong` maps to fixed 16,2). Conflicts
+    /// with `PackOptions::fec`.
+    pub fec_profile: Option<FecProfile>,
+}
+
+impl PackStrategy {
+    pub(crate) const fn frame_strategy(self) -> FrameStrategy {
+        FrameStrategy {
+            coalesce: self.coalesce,
+            auto_filter: self.auto_filter,
+            zstd_profile: self.zstd_profile,
+        }
     }
 }
 
@@ -288,7 +321,31 @@ pub fn pack_paths_with_context(
         options,
         write_options,
         context,
-        None,
+        PackStrategy::default(),
+    )
+}
+
+/// Path-based packing with an explicit opt-in [`PackStrategy`].
+///
+/// Default `PackStrategy` output is byte-identical to
+/// [`pack_paths_with_context`] for the same `PackOptions` and `WriteOptions`.
+pub fn pack_paths_with_strategy(
+    out_path: &Path,
+    inputs: &[impl AsRef<Path>],
+    secret: Secret<'_>,
+    options: &PackOptions,
+    strategy: &PackStrategy,
+    write_options: WriteOptions,
+    control: crate::control::OperationControl<'_>,
+) -> Result<PackSummary, EngineError> {
+    pack_paths_impl(
+        out_path,
+        inputs,
+        secret,
+        options,
+        write_options,
+        crate::control::OperationContext::from_control(control),
+        *strategy,
     )
 }
 
@@ -318,7 +375,10 @@ pub fn pack_paths_with_fec_profile(
         options,
         WriteOptions::sequential(),
         crate::control::OperationContext::new(),
-        Some(fec_profile),
+        PackStrategy {
+            fec_profile: Some(fec_profile),
+            ..PackStrategy::default()
+        },
     )
 }
 
@@ -339,10 +399,14 @@ pub fn pack_paths_with_context_and_fec_profile(
         options,
         write_options,
         context,
-        Some(fec_profile),
+        PackStrategy {
+            fec_profile: Some(fec_profile),
+            ..PackStrategy::default()
+        },
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_paths_impl(
     out_path: &Path,
     inputs: &[impl AsRef<Path>],
@@ -350,8 +414,10 @@ fn pack_paths_impl(
     options: &PackOptions,
     write_options: WriteOptions,
     context: crate::control::OperationContext<'_>,
-    fec_profile: Option<FecProfile>,
+    strategy: PackStrategy,
 ) -> Result<PackSummary, EngineError> {
+    let fec_profile = strategy.fec_profile;
+    let frame_strategy = strategy.frame_strategy();
     let control = context.control();
     let recorder = context.recorder();
     use crate::control::ProgressPhase;
@@ -370,6 +436,20 @@ fn pack_paths_impl(
         return Err(EngineError::arg(
             "fec profile conflicts with explicit FEC parameters",
         ));
+    }
+    if frame_strategy.coalesce && options.dict_auto {
+        return Err(EngineError::arg("--coalesce conflicts with --dict auto"));
+    }
+    if frame_strategy.coalesce && options.compete {
+        return Err(EngineError::arg("--coalesce conflicts with --compete"));
+    }
+    if frame_strategy.auto_filter && !options.filters.is_empty() {
+        return Err(EngineError::arg(
+            "--auto-filter conflicts with explicit --filter",
+        ));
+    }
+    if frame_strategy.auto_filter && options.compete {
+        return Err(EngineError::arg("--auto-filter conflicts with --compete"));
     }
     options.codec.validate_pack_mode(options.compete)?;
     if let Some(fec) = options.fec {
@@ -486,11 +566,18 @@ fn pack_paths_impl(
                 base_frame_cap,
                 profile,
                 total_input_bytes,
+                frame_strategy.coalesce,
             );
             pack_options.max_frame_raw = frame_cap;
             Some(FecAutoConfig {
                 profile,
-                segment_bricks: auto_fec_segment_bricks(&entries, &feed_order, &plan, frame_cap),
+                segment_bricks: auto_fec_segment_bricks(
+                    &entries,
+                    &feed_order,
+                    &plan,
+                    frame_cap,
+                    frame_strategy.coalesce,
+                ),
             })
         }
         None => None,
@@ -515,6 +602,7 @@ fn pack_paths_impl(
                 recorder,
                 fec_auto,
             )?;
+        streaming.set_frame_strategy(frame_strategy)?;
         let mut buf = vec![0u8; STREAM_READ_BUF];
         let mut fed = 0u64;
         for idx in feed_order {
@@ -581,6 +669,7 @@ fn auto_fec_segment_bricks(
     feed_order: &[usize],
     plan: &M1ArchivePlan,
     max_frame_raw: u32,
+    coalesce: bool,
 ) -> Vec<u64> {
     let max_raw = u64::from(max_frame_raw);
     if max_raw == 0 {
@@ -602,26 +691,42 @@ fn auto_fec_segment_bricks(
 
     let mut file_bricks = 0u64;
     let mut brick_raw = 0u64;
-    for &idx in feed_order {
-        let Some(entry) = entries.get(idx) else {
-            continue;
-        };
-        if entry.kind != 1 || plan.solid_members.binary_search(&idx).is_ok() {
-            continue;
-        }
-        let mut remaining = entry.size;
-        while remaining > 0 {
-            let frame = remaining.min(max_raw);
-            if brick_raw > 0 && brick_raw.saturating_add(frame) > max_raw {
-                file_bricks = file_bricks.saturating_add(1);
-                brick_raw = 0;
+    if coalesce {
+        let mut non_solid_bytes = 0u64;
+        for &idx in feed_order {
+            let Some(entry) = entries.get(idx) else {
+                continue;
+            };
+            if entry.kind != 1 || plan.solid_members.binary_search(&idx).is_ok() {
+                continue;
             }
-            brick_raw = brick_raw.saturating_add(frame);
-            remaining -= frame;
+            non_solid_bytes = non_solid_bytes.saturating_add(entry.size);
         }
-    }
-    if brick_raw > 0 {
-        file_bricks = file_bricks.saturating_add(1);
+        // Coalesced frames cut continuously at max_raw, so every full frame
+        // occupies one brick and only the tail frame is partial.
+        file_bricks = non_solid_bytes.div_ceil(max_raw);
+    } else {
+        for &idx in feed_order {
+            let Some(entry) = entries.get(idx) else {
+                continue;
+            };
+            if entry.kind != 1 || plan.solid_members.binary_search(&idx).is_ok() {
+                continue;
+            }
+            let mut remaining = entry.size;
+            while remaining > 0 {
+                let frame = remaining.min(max_raw);
+                if brick_raw > 0 && brick_raw.saturating_add(frame) > max_raw {
+                    file_bricks = file_bricks.saturating_add(1);
+                    brick_raw = 0;
+                }
+                brick_raw = brick_raw.saturating_add(frame);
+                remaining -= frame;
+            }
+        }
+        if brick_raw > 0 {
+            file_bricks = file_bricks.saturating_add(1);
+        }
     }
 
     let mut segments = Vec::new();
@@ -691,6 +796,7 @@ fn choose_adaptive_fec_frame_cap(
     base_cap: u32,
     parity_count: u16,
     total_input_bytes: u64,
+    coalesce: bool,
 ) -> u32 {
     if base_cap == 0 {
         return base_cap;
@@ -709,7 +815,7 @@ fn choose_adaptive_fec_frame_cap(
 
     let mut best: Option<(u32, u128)> = None;
     for cap in candidates {
-        let segments = auto_fec_segment_bricks(entries, feed_order, plan, cap);
+        let segments = auto_fec_segment_bricks(entries, feed_order, plan, cap, coalesce);
         let (stripes, cost) = adaptive_fec_cost(&segments, parity_count, cap);
         if stripes == 0 {
             continue;
@@ -804,6 +910,7 @@ fn select_adaptive_fec_frame_cap(
     base_cap: u32,
     profile: FecProfile,
     total_input_bytes: u64,
+    coalesce: bool,
 ) -> u32 {
     let Some(parity_count) = profile.auto_parity_count() else {
         return base_cap;
@@ -820,6 +927,7 @@ fn select_adaptive_fec_frame_cap(
         base_cap,
         parity_count,
         total_input_bytes,
+        coalesce,
     );
     if chosen >= base_cap {
         return base_cap;

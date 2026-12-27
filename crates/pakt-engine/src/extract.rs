@@ -10,11 +10,13 @@ use crate::pipeline::ReadOptions;
 use crate::source::FileSource;
 use crate::stream::{
     verify_archive_source_with_options_prepared_control, ArchiveReader, ManifestFileMeta,
+    SharedExtractEvent,
 };
 use pakt_spec::error::{ErrorCode, PaktError};
 use pakt_spec::name_policy::{path_key, NAME_POLICY_LOOSE};
 use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Runtime options for [`extract_archive`].
@@ -251,88 +253,286 @@ fn extract_inner(
         })
         .fold(0u64, |acc, size| acc.saturating_add(size));
     let mut processed_bytes = 0u64;
-    for &entry_index in &selected {
-        control.check()?;
-        let entry = &reader.entries()[entry_index];
-        let dest = join_archive_path(&root, &entry.path)?;
-        match entry.kind {
-            2 => {
-                match fs::symlink_metadata(&dest) {
-                    Ok(meta) if meta.is_dir() => {}
-                    Ok(_) => {
+    let mut ran_shared_full_extract = false;
+
+    if members.is_empty() {
+        // Full extraction: create directory entries up front, then decode each
+        // referenced data brick once and fan out slices to all sharing files.
+        for &entry_index in &selected {
+            let entry = &reader.entries()[entry_index];
+            if entry.kind != 2 {
+                continue;
+            }
+            let dest = join_archive_path(&root, &entry.path)?;
+            match fs::symlink_metadata(&dest) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(EngineError::Pakt(PaktError::new(
+                        ErrorCode::Path,
+                        "destination directory path is occupied by a non-directory",
+                    )));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(EngineError::io("stat destination directory", err));
+                }
+            }
+            fs::create_dir_all(&dest)
+                .map_err(|err| EngineError::io("create extracted directory", err))?;
+            dir_entries.push(DirMetadata {
+                dest,
+                archive_path: entry.path.clone(),
+                mtime_ns: entry.mtime_ns,
+                depth: entry.path.split('/').count(),
+                mode: entry.mode,
+            });
+        }
+
+        let file_indices: Vec<usize> = selected
+            .iter()
+            .copied()
+            .filter(|&idx| reader.entries()[idx].kind == 1)
+            .collect();
+        let file_dests: std::collections::HashMap<usize, PathBuf> = file_indices
+            .iter()
+            .map(|&idx| {
+                join_archive_path(&root, &reader.entries()[idx].path).map(|dest| (idx, dest))
+            })
+            .collect::<Result<_, _>>()?;
+        let mut writers: std::collections::HashMap<usize, (host::AtomicFile, PathBuf)> =
+            std::collections::HashMap::new();
+        let mut file_bytes: std::collections::HashMap<usize, u64> =
+            std::collections::HashMap::new();
+        let mut committed: Vec<(usize, u64, Vec<ExtractWarning>)> = Vec::new();
+
+        let mut sink = |event: SharedExtractEvent<'_>| -> Result<(), EngineError> {
+            match event {
+                SharedExtractEvent::Start(entry_index) => {
+                    let dest = file_dests.get(&entry_index).ok_or_else(|| {
+                        EngineError::Pakt(PaktError::new(
+                            ErrorCode::Format,
+                            "shared extract referenced an unselected file",
+                        ))
+                    })?;
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent).map_err(|err| {
+                            EngineError::io("create extracted parent directory", err)
+                        })?;
+                    }
+                    let atomic = host::AtomicFile::create(dest)?;
+                    writers.insert(entry_index, (atomic, dest.clone()));
+                    file_bytes.insert(entry_index, 0);
+                }
+                SharedExtractEvent::Bytes(entry_index, bytes) => {
+                    let Some((atomic, _)) = writers.get_mut(&entry_index) else {
                         return Err(EngineError::Pakt(PaktError::new(
-                            ErrorCode::Path,
-                            "destination directory path is occupied by a non-directory",
+                            ErrorCode::Format,
+                            "shared extract bytes arrived before Start",
                         )));
+                    };
+                    atomic
+                        .file_mut()
+                        .write_all(bytes)
+                        .map_err(|err| EngineError::io("write extracted file", err))?;
+                    let acc = file_bytes.entry(entry_index).or_insert(0);
+                    *acc = acc.saturating_add(bytes.len() as u64);
+                }
+                SharedExtractEvent::Finish(entry_index) => {
+                    let (atomic, dest) = writers.remove(&entry_index).ok_or_else(|| {
+                        EngineError::Pakt(PaktError::new(
+                            ErrorCode::Format,
+                            "shared extract Finish arrived without Start",
+                        ))
+                    })?;
+                    let written = file_bytes.remove(&entry_index).unwrap_or(0);
+                    let entry = &reader.entries()[entry_index];
+                    let mut warnings = Vec::new();
+                    if let Some(err) = atomic.commit(&dest, Some(entry.mtime_ns))? {
+                        warnings.push(ExtractWarning {
+                            path: entry.path.clone(),
+                            kind: ExtractWarningKind::FileMtime,
+                            detail: err.to_string(),
+                        });
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        return Err(EngineError::io("stat destination directory", err));
+                    if let Err(err) = host::apply_archive_mode(&dest, entry.mode) {
+                        warnings.push(ExtractWarning {
+                            path: entry.path.clone(),
+                            kind: ExtractWarningKind::FileMode,
+                            detail: err.to_string(),
+                        });
+                    }
+                    committed.push((entry_index, written, warnings));
+                }
+            }
+            Ok(())
+        };
+
+        match reader.extract_files_shared(&file_indices, options.read, control, &mut sink) {
+            Ok(true) => {
+                ran_shared_full_extract = true;
+                let mut by_index: std::collections::HashMap<usize, (u64, Vec<ExtractWarning>)> =
+                    committed
+                        .into_iter()
+                        .map(|(idx, bytes, warnings)| (idx, (bytes, warnings)))
+                        .collect();
+                for &entry_index in &selected {
+                    let entry = &reader.entries()[entry_index];
+                    match entry.kind {
+                        2 => report.extracted.push(ExtractedEntry {
+                            path: entry.path.clone(),
+                            kind: ExtractedKind::Directory,
+                            bytes: 0,
+                        }),
+                        1 => {
+                            if let Some((written, warnings)) = by_index.remove(&entry_index) {
+                                report.warnings.extend(warnings);
+                                report.extracted.push(ExtractedEntry {
+                                    path: entry.path.clone(),
+                                    kind: ExtractedKind::File,
+                                    bytes: written,
+                                });
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                fs::create_dir_all(&dest)
-                    .map_err(|err| EngineError::io("create extracted directory", err))?;
-                dir_entries.push(DirMetadata {
-                    dest,
-                    archive_path: entry.path.clone(),
-                    mtime_ns: entry.mtime_ns,
-                    depth: entry.path.split('/').count(),
-                    mode: entry.mode,
-                });
-                report.extracted.push(ExtractedEntry {
-                    path: entry.path.clone(),
-                    kind: ExtractedKind::Directory,
-                    bytes: 0,
-                });
+                processed_bytes = total_bytes;
             }
-            1 => {
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|err| EngineError::io("create extracted parent directory", err))?;
-                }
-                let mut atomic = host::AtomicFile::create(&dest)?;
-                let written = reader.stream_file_with_control(
-                    entry_index,
-                    atomic.file_mut(),
-                    options.read,
-                    control,
-                )?;
-                let mtime_warning = atomic.commit(&dest, Some(entry.mtime_ns))?;
-                if let Some(err) = mtime_warning {
-                    report.warnings.push(ExtractWarning {
-                        path: entry.path.clone(),
-                        kind: ExtractWarningKind::FileMtime,
-                        detail: err.to_string(),
-                    });
-                }
-                if let Err(err) = host::apply_archive_mode(&dest, entry.mode) {
-                    report.warnings.push(ExtractWarning {
-                        path: entry.path.clone(),
-                        kind: ExtractWarningKind::FileMode,
-                        detail: err.to_string(),
-                    });
-                }
-                report.extracted.push(ExtractedEntry {
-                    path: entry.path.clone(),
-                    kind: ExtractedKind::File,
-                    bytes: written,
-                });
-                processed_bytes = processed_bytes.saturating_add(written);
+            Ok(false) => {
+                // Non-monotonic brick order: discard nothing committed yet
+                // (none was committed before the pre-scan returns false) and
+                // use the per-member fallback loop below.
+                drop(writers);
+                dir_entries.clear();
             }
-            _ => {
-                return Err(EngineError::Pakt(PaktError::new(
-                    ErrorCode::Format,
-                    "unexpected entry kind in archive",
-                )));
+            Err(error) => {
+                let committed_indices: std::collections::HashSet<usize> =
+                    committed.iter().map(|(idx, _, _)| *idx).collect();
+                // First selected file (by position) not committed; directories
+                // after that point had not been reached in legacy order.
+                let cutoff = selected
+                    .iter()
+                    .position(|idx| {
+                        reader.entries()[*idx].kind == 1 && !committed_indices.contains(idx)
+                    })
+                    .unwrap_or(selected.len());
+                let mut by_index: std::collections::HashMap<usize, (u64, Vec<ExtractWarning>)> =
+                    committed
+                        .into_iter()
+                        .map(|(idx, bytes, warnings)| (idx, (bytes, warnings)))
+                        .collect();
+                for (pos_in_selected, &entry_index) in selected.iter().enumerate() {
+                    if pos_in_selected >= cutoff {
+                        break;
+                    }
+                    let entry = &reader.entries()[entry_index];
+                    if entry.kind == 2 {
+                        report.extracted.push(ExtractedEntry {
+                            path: entry.path.clone(),
+                            kind: ExtractedKind::Directory,
+                            bytes: 0,
+                        });
+                    } else if committed_indices.contains(&entry_index) {
+                        if let Some((written, warnings)) = by_index.remove(&entry_index) {
+                            report.warnings.extend(warnings);
+                            report.extracted.push(ExtractedEntry {
+                                path: entry.path.clone(),
+                                kind: ExtractedKind::File,
+                                bytes: written,
+                            });
+                        }
+                    }
+                }
+                return Err(error);
             }
         }
-        control.emit(
-            ProgressPhase::Extract,
-            0,
-            None,
-            processed_bytes,
-            Some(total_bytes),
-        );
+    }
+
+    if !ran_shared_full_extract {
+        for &entry_index in &selected {
+            control.check()?;
+            let entry = &reader.entries()[entry_index];
+            let dest = join_archive_path(&root, &entry.path)?;
+            match entry.kind {
+                2 => {
+                    match fs::symlink_metadata(&dest) {
+                        Ok(meta) if meta.is_dir() => {}
+                        Ok(_) => {
+                            return Err(EngineError::Pakt(PaktError::new(
+                                ErrorCode::Path,
+                                "destination directory path is occupied by a non-directory",
+                            )));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(EngineError::io("stat destination directory", err));
+                        }
+                    }
+                    fs::create_dir_all(&dest)
+                        .map_err(|err| EngineError::io("create extracted directory", err))?;
+                    dir_entries.push(DirMetadata {
+                        dest,
+                        archive_path: entry.path.clone(),
+                        mtime_ns: entry.mtime_ns,
+                        depth: entry.path.split('/').count(),
+                        mode: entry.mode,
+                    });
+                    report.extracted.push(ExtractedEntry {
+                        path: entry.path.clone(),
+                        kind: ExtractedKind::Directory,
+                        bytes: 0,
+                    });
+                }
+                1 => {
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent).map_err(|err| {
+                            EngineError::io("create extracted parent directory", err)
+                        })?;
+                    }
+                    let mut atomic = host::AtomicFile::create(&dest)?;
+                    let written = reader.stream_file_with_control(
+                        entry_index,
+                        atomic.file_mut(),
+                        options.read,
+                        control,
+                    )?;
+                    let mtime_warning = atomic.commit(&dest, Some(entry.mtime_ns))?;
+                    if let Some(err) = mtime_warning {
+                        report.warnings.push(ExtractWarning {
+                            path: entry.path.clone(),
+                            kind: ExtractWarningKind::FileMtime,
+                            detail: err.to_string(),
+                        });
+                    }
+                    if let Err(err) = host::apply_archive_mode(&dest, entry.mode) {
+                        report.warnings.push(ExtractWarning {
+                            path: entry.path.clone(),
+                            kind: ExtractWarningKind::FileMode,
+                            detail: err.to_string(),
+                        });
+                    }
+                    report.extracted.push(ExtractedEntry {
+                        path: entry.path.clone(),
+                        kind: ExtractedKind::File,
+                        bytes: written,
+                    });
+                    processed_bytes = processed_bytes.saturating_add(written);
+                }
+                _ => {
+                    return Err(EngineError::Pakt(PaktError::new(
+                        ErrorCode::Format,
+                        "unexpected entry kind in archive",
+                    )));
+                }
+            }
+            control.emit(
+                ProgressPhase::Extract,
+                0,
+                None,
+                processed_bytes,
+                Some(total_bytes),
+            );
+        }
     }
 
     // Post-order metadata restoration: children first, parents last. Mtime is

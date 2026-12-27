@@ -7,9 +7,12 @@
 //! `archive.rs` (container assembly) and `codec.rs` (pure encode/decode) from
 //! accumulating mode-specific heuristics. The emitted bytes are unchanged.
 
-use crate::archive::{encode_m1_frame_with_dict_profile, M1PackOptions};
+use crate::archive::{
+    encode_m1_frame_with_dict_profile, encode_m1_frame_with_strategy, M1PackOptions,
+};
 use crate::codec::{
     decode_frame_body_with_dict, effective_mem_limit, encode_frame_body_with_dict_profile, M1Codec,
+    ZstdProfile,
 };
 use crate::layout::brick_mem_need_kib_for_encoded_frames;
 use pakt_spec::error::{ErrorCode, PaktError};
@@ -123,6 +126,54 @@ pub(crate) fn store_frame_encoded_len(raw_len: usize) -> Result<usize, PaktError
         .ok_or_else(|| format_err("encoded frame size overflow"))
 }
 
+/// Opt-in frame-level ratio strategy. `Default` preserves historical byte
+/// output on every existing packing entry point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FrameStrategy {
+    /// Coalesce non-solid file bytes continuously into shared frames with
+    /// ordinary EXTENTS slices (no SOLID groups or dictionary bricks).
+    pub coalesce: bool,
+    /// Select per-frame pre-compression filters from a 128 KiB stratified
+    /// sample with a 2% savings hysteresis threshold.
+    pub auto_filter: bool,
+    /// Zstd encoder profile for `0x10` frames (`Fast` = level 3 default).
+    pub zstd_profile: ZstdProfile,
+}
+
+pub(crate) fn encode_frame_strategy(
+    options: &M1PackOptions,
+    raw: &[u8],
+    dict: Option<&[u8]>,
+    dict_ref: u64,
+    max_brick_plain: usize,
+    strategy: FrameStrategy,
+) -> Result<Vec<u8>, PaktError> {
+    if strategy.coalesce {
+        return encode_coalesce_frame(options, raw, max_brick_plain, strategy);
+    }
+    if strategy.auto_filter && !options.compete {
+        let filters = pick_auto_filters(options.codec, raw)?;
+        let mut effective = *options;
+        effective.filters = filters;
+        return encode_data_frame_impl(
+            &effective,
+            raw,
+            dict,
+            dict_ref,
+            max_brick_plain,
+            strategy.zstd_profile,
+        );
+    }
+    encode_data_frame_impl(
+        options,
+        raw,
+        dict,
+        dict_ref,
+        max_brick_plain,
+        strategy.zstd_profile,
+    )
+}
+
 pub(crate) fn encode_data_frame(
     options: &M1PackOptions,
     raw: &[u8],
@@ -130,13 +181,31 @@ pub(crate) fn encode_data_frame(
     dict_ref: u64,
     max_brick_plain: usize,
 ) -> Result<Vec<u8>, PaktError> {
+    encode_data_frame_impl(
+        options,
+        raw,
+        dict,
+        dict_ref,
+        max_brick_plain,
+        ZstdProfile::Fast,
+    )
+}
+
+fn encode_data_frame_impl(
+    options: &M1PackOptions,
+    raw: &[u8],
+    dict: Option<&[u8]>,
+    dict_ref: u64,
+    max_brick_plain: usize,
+    zstd_profile: ZstdProfile,
+) -> Result<Vec<u8>, PaktError> {
     let encode = |candidate: FrameCandidate, bytes: &[u8]| {
         let (dict, dict_ref) = if candidate.codec == options.codec {
             (dict, dict_ref)
         } else {
             (None, 0)
         };
-        encode_m1_frame_with_dict_profile(
+        encode_m1_frame_with_strategy(
             candidate.codec,
             bytes,
             options.max_frame_raw,
@@ -144,6 +213,7 @@ pub(crate) fn encode_data_frame(
             dict,
             dict_ref,
             options.xz_profile,
+            zstd_profile,
         )
     };
     let selected = FrameCandidate {
@@ -287,4 +357,156 @@ pub(crate) fn encode_data_frame(
     }
     best.map(|(_, bytes)| bytes)
         .ok_or_else(|| PaktError::new(ErrorCode::Quota, "no competing frame fits a brick"))
+}
+
+/// Stratified sample across the whole frame: four evenly spaced chunks.
+fn stratified_sample(raw: &[u8], target: usize) -> Vec<u8> {
+    if raw.len() <= target {
+        return raw.to_vec();
+    }
+    const PIECES: usize = 4;
+    let chunk = target / PIECES;
+    let mut out = Vec::with_capacity(target);
+    for i in 0..PIECES {
+        let max_start = raw.len() - chunk;
+        let start = max_start * i / (PIECES - 1);
+        out.extend_from_slice(&raw[start..start + chunk]);
+    }
+    out
+}
+
+/// Low-cost automatic filter picker: scores a small fixed pool on a 128 KiB
+/// stratified sample with PaktLZ FAST and applies hysteresis of 2% before
+/// enabling any filter. Integer arithmetic avoids float rounding drift.
+/// STORE frames never receive filters (filters do not shrink STORE bytes).
+pub(crate) fn pick_auto_filters(codec: M1Codec, raw: &[u8]) -> Result<FilterChain, PaktError> {
+    if codec == M1Codec::Store || raw.len() < NONCOMPETE_STORE_PROBE_BYTES {
+        return Ok(FilterChain::empty());
+    }
+    use pakt_spec::consts::{FILTER_ID_BCJ_X86, FILTER_ID_DELTA, FILTER_ID_SHUFFLE};
+    let specs: [&[pakt_spec::frame::FilterSpec]; 5] = [
+        &[],
+        &[pakt_spec::frame::FilterSpec {
+            id: FILTER_ID_BCJ_X86,
+            param: 0,
+        }],
+        &[
+            pakt_spec::frame::FilterSpec {
+                id: FILTER_ID_DELTA,
+                param: 2,
+            },
+            pakt_spec::frame::FilterSpec {
+                id: FILTER_ID_SHUFFLE,
+                param: 2,
+            },
+        ],
+        &[pakt_spec::frame::FilterSpec {
+            id: FILTER_ID_DELTA,
+            param: 2,
+        }],
+        &[pakt_spec::frame::FilterSpec {
+            id: FILTER_ID_SHUFFLE,
+            param: 2,
+        }],
+    ];
+    let sample = stratified_sample(raw, 128 * 1024);
+    let sample_len_u32 = u32::try_from(sample.len())
+        .map_err(|_| format_err("auto filter sample length overflow"))?;
+    let mut sizes = Vec::with_capacity(specs.len());
+    for chain_specs in specs {
+        let chain = FilterChain::new(chain_specs)?;
+        let mut filtered = sample.clone();
+        if pakt_filters::apply_chain(&chain, &mut filtered).is_err() {
+            sizes.push(sample.len());
+            continue;
+        }
+        let size = crate::codec::encode_frame_body(M1Codec::PaktLz, &filtered, sample_len_u32)
+            .map(|body| body.len())
+            .unwrap_or(sample.len());
+        sizes.push(size);
+    }
+    let mut best = 0usize;
+    for i in 1..sizes.len() {
+        if sizes[i] < sizes[best] {
+            best = i;
+        }
+    }
+    // Require at least 2% sample savings over unfiltered: sizes[best] * 100 < sizes[0] * 98.
+    let best_u64 = u64::try_from(sizes[best]).unwrap_or(u64::MAX);
+    let base_u64 = u64::try_from(sizes[0]).unwrap_or(u64::MAX);
+    if best_u64.saturating_mul(100) >= base_u64.saturating_mul(98) {
+        best = 0;
+    }
+    FilterChain::new(specs[best])
+}
+
+fn coalesce_frame_fits_budget(
+    frame: &[u8],
+    options: &M1PackOptions,
+    max_brick_plain: usize,
+) -> Result<bool, PaktError> {
+    if crate::archive::padded_len(frame.len(), options.pad_unit as usize)? > max_brick_plain {
+        return Ok(false);
+    }
+    let need_kib = brick_mem_need_kib_for_encoded_frames(
+        std::iter::once(frame),
+        options.pad_unit,
+        options.max_frame_raw,
+        None,
+        0,
+    )?;
+    Ok(need_kib <= u64::from(effective_mem_limit(options.max_decoder_mem_kib)))
+}
+
+/// Coalesced frame encoder: encodes the complete frame with the chosen codec,
+/// optional auto/manual filter chain, and explicit Zstd profile, then compares
+/// against full unfiltered STORE without the 64 KiB prefix veto. This avoids
+/// throwing away cross-file matches when only the first 64 KiB is incompressible.
+fn encode_coalesce_frame(
+    options: &M1PackOptions,
+    raw: &[u8],
+    max_brick_plain: usize,
+    strategy: FrameStrategy,
+) -> Result<Vec<u8>, PaktError> {
+    let encode_with = |codec: M1Codec, filters: FilterChain| {
+        encode_m1_frame_with_strategy(
+            codec,
+            raw,
+            options.max_frame_raw,
+            filters,
+            None,
+            0,
+            options.xz_profile,
+            strategy.zstd_profile,
+        )
+    };
+    let store_len = store_frame_encoded_len(raw.len())?;
+    let beats_store = |frame_len: usize| match options.codec {
+        M1Codec::PaktLz => prefer_paktlz_over_store(frame_len, store_len),
+        M1Codec::Xz => prefer_xz_over_store(frame_len, store_len),
+        _ => frame_len < store_len,
+    };
+
+    let filters = if strategy.auto_filter {
+        pick_auto_filters(options.codec, raw)?
+    } else {
+        options.filters
+    };
+    if options.codec != M1Codec::Store {
+        let candidate = encode_with(options.codec, filters)?;
+        if beats_store(candidate.len())
+            && coalesce_frame_fits_budget(&candidate, options, max_brick_plain)?
+        {
+            return Ok(candidate);
+        }
+        if !filters.is_empty() {
+            let unfiltered = encode_with(options.codec, FilterChain::empty())?;
+            if beats_store(unfiltered.len())
+                && coalesce_frame_fits_budget(&unfiltered, options, max_brick_plain)?
+            {
+                return Ok(unfiltered);
+            }
+        }
+    }
+    encode_with(M1Codec::Store, FilterChain::empty())
 }

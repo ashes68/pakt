@@ -8,9 +8,9 @@ use crate::cmd::{parse_write_options, resolve_secret, set_once};
 use crate::error::CliError;
 use crate::progress::{set_progress_mode, ProgressMode, ProgressReporter};
 use pakt_engine::{
-    pack_paths_with_context_and_fec_profile, pack_paths_with_control_and_write_options,
-    read_signing_key, CancelToken, Codec, FecParams, FecProfile, FilterSpec, OperationContext,
-    PackOptions, XzProfile, FEC_DEFAULT_K, FEC_DEFAULT_R, NAME_POLICY_LOOSE, NAME_POLICY_PORTABLE,
+    pack_paths_with_strategy, read_signing_key, CancelToken, Codec, FecParams, FecProfile,
+    FilterSpec, PackOptions, PackStrategy, XzProfile, ZstdProfile, FEC_DEFAULT_K, FEC_DEFAULT_R,
+    NAME_POLICY_LOOSE, NAME_POLICY_PORTABLE,
 };
 use pakt_spec::consts::{
     FILTER_ID_BCJ_ARM64, FILTER_ID_BCJ_X86, FILTER_ID_DELTA, FILTER_ID_NONE, FILTER_ID_SHUFFLE,
@@ -18,7 +18,7 @@ use pakt_spec::consts::{
 };
 use std::path::Path;
 
-const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--sign-key FILE] [--loose-names] [--codec <store|paktlz|zstd|xz>] [--xz-profile <max|balanced|fast>] [--compete] [--threads N] [--content-hash | --no-content-hash] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] [--dict auto] [--isolate] [--dedupe] [--fec | --fec=K,R | --fec-profile <light|balanced|strong>] [--progress | --no-progress] INPUT...\nnote: --sign-key FILE emits an M3-S1 dual-algorithm SignatureBlock (Ed25519 + ML-DSA-65); --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --threads N uses up to N ordered frame-encoding workers within a bounded memory window (omitted or 1 keeps the original single-thread path; pure STORE parallelizes brick sealing/authentication instead of frame encoding; output is byte-identical for a fixed manifest/metadata); without --compete, --codec defaults to paktlz FAST (4 MiB frames, 8 MiB window; data frames >64 KiB probe 64 KiB and fall back to STORE when PaktLZ is not smaller, <=64 KiB frames unchanged); explicit --codec xz applies the same >64 KiB 64 KiB probe and STORE fallback (full XZ kept only when its complete frame is strictly smaller than STORE; <=64 KiB frames unchanged); use --codec store for no compression; with --compete the codec is selected per 4 MiB data frame; >64 KiB frames compare a 64 KiB sample and are written as STORE without whole-frame candidate encodes when no non-STORE candidate beats the STORE sample frame; --xz-profile selects the standard XZ encoder search effort for --codec xz or the XZ candidate under --compete (max=history preset 6 default (Normal BT4), balanced=Normal HC4 nice_len 32, fast=preset 1 (Fast HC4); all emit the same 0x11 XZ stream and remain readable); --content-hash is the default and --no-content-hash opts out; --filter may repeat up to 8 in frame-header order; --dict auto trains a shared dictionary and one solid group when >=64 small files, >=1 MiB eligible data and >=30% of manifest entries (paktlz/zstd only; otherwise one-line fallback); --isolate disables shared dictionary, solid groups and dedupe and conflicts with --dedupe; --dedupe is accepted as a no-op in M2; --fec enables Reed-Solomon FEC (bare --fec = 16,2; --fec=K,R requires k in 4..=64, r in 1..=8, k+r<=255; at least one complete stripe is required; fixed stripes leave trailing bricks uncovered); --fec-profile light|balanced auto-splits each contiguous data-brick segment into evenly sized stripes with k<=64, parity r=1 for light and r=2 for balanced, covering tail bricks (segments with fewer than 4 bricks cannot form a stripe), and adaptively selects a smaller frame/brick target when predicted parity savings outweigh metadata growth (compressible large-file samples and dictionary/solid plans keep the historical cap); --fec-profile strong is equivalent to fixed 16,2; --fec and --fec-profile are mutually exclusive";
+const USAGE: &str = "usage: pakt pack -o out.pakt (--plaintext | -p PASS | --password-file F | --recipient pakt1... [--recipient ...]) [--sign-key FILE] [--loose-names] [--codec <store|paktlz|zstd|xz>] [--xz-profile <max|balanced|fast>] [--zstd-profile <fast|balanced|max>] [--coalesce] [--auto-filter] [--compete] [--threads N] [--content-hash | --no-content-hash] [--filter <none|delta:0-3|shuffle:1-4|bcj-x86|bcj-arm64> ...] [--dict auto] [--isolate] [--dedupe] [--fec | --fec=K,R | --fec-profile <light|balanced|strong>] [--progress | --no-progress] INPUT...\nnote: --sign-key FILE emits an M3-S1 dual-algorithm SignatureBlock (Ed25519 + ML-DSA-65); --loose-names writes name_policy=0 (不承诺跨平台、Windows 默认拒绝解压); --threads N uses up to N ordered frame-encoding workers within a bounded memory window (omitted or 1 keeps the original single-thread path; pure STORE parallelizes brick sealing/authentication instead of frame encoding; output is byte-identical for a fixed manifest/metadata); without --compete, --codec defaults to paktlz FAST (4 MiB frames, 8 MiB window; data frames >64 KiB probe 64 KiB and fall back to STORE when PaktLZ is not smaller, <=64 KiB frames unchanged); explicit --codec xz applies the same >64 KiB 64 KiB probe and STORE fallback (full XZ kept only when its complete frame is strictly smaller than STORE; <=64 KiB frames unchanged); use --codec store for no compression; with --compete the codec is selected per 4 MiB data frame; >64 KiB frames compare a 64 KiB sample and are written as STORE without whole-frame candidate encodes when no non-STORE candidate beats the STORE sample frame; --xz-profile selects the standard XZ encoder search effort for --codec xz or the XZ candidate under --compete (max=history preset 6 default (Normal BT4), balanced=Normal HC4 nice_len 32, fast=preset 1 (Fast HC4); all emit the same 0x11 XZ stream and remain readable); --content-hash is the default and --no-content-hash opts out; --filter may repeat up to 8 in frame-header order; --dict auto trains a shared dictionary and one solid group when >=64 small files, >=1 MiB eligible data and >=30% of manifest entries (paktlz/zstd only; otherwise one-line fallback); --isolate disables shared dictionary, solid groups and dedupe and conflicts with --dedupe; --dedupe is accepted as a no-op in M2; --fec enables Reed-Solomon FEC (bare --fec = 16,2; --fec=K,R requires k in 4..=64, r in 1..=8, k+r<=255; at least one complete stripe is required; fixed stripes leave trailing bricks uncovered); --fec-profile light|balanced auto-splits each contiguous data-brick segment into evenly sized stripes with k<=64, parity r=1 for light and r=2 for balanced, covering tail bricks (segments with fewer than 4 bricks cannot form a stripe), and adaptively selects a smaller frame/brick target when predicted parity savings outweigh metadata growth (compressible large-file samples and dictionary/solid plans keep the historical cap); --fec-profile strong is equivalent to fixed 16,2; --fec and --fec-profile are mutually exclusive; --coalesce packs non-solid file bytes continuously into shared frames via ordinary EXTENTS slices (better ratio across small/mixed files and no SOLID table; random single-file reads must decode the containing frame; full extraction commits files and emits Extract progress in member order; conflicts with --compete and --dict auto); --auto-filter picks per-frame filters (bcj-x86/delta/shuffle) from a 128 KiB stratified sample with 2% hysteresis (conflicts with explicit --filter and --compete); --zstd-profile fast|balanced|max selects Zstd level 3/7/13 for --codec zstd (default fast keeps historical bytes)";
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
     run_with_cancel(args, &CancelToken::new())
@@ -32,6 +32,9 @@ pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliE
     let mut loose_names = false;
     let mut codec: Option<Codec> = None;
     let mut xz_profile: Option<XzProfile> = None;
+    let mut zstd_profile: Option<ZstdProfile> = None;
+    let mut coalesce = false;
+    let mut auto_filter = false;
     let mut compete = false;
     let mut content_hash: Option<bool> = None;
     let mut password: Option<String> = None;
@@ -105,6 +108,30 @@ pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliE
                 xz_profile = Some(XzProfile::parse_cli(value).ok_or_else(|| {
                     CliError::arg("invalid --xz-profile (expected max, balanced or fast)")
                 })?);
+            }
+            "--zstd-profile" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| CliError::arg("missing value for --zstd-profile"))?;
+                if zstd_profile.is_some() {
+                    return Err(CliError::arg("duplicate option --zstd-profile"));
+                }
+                zstd_profile = Some(ZstdProfile::parse_cli(value).ok_or_else(|| {
+                    CliError::arg("invalid --zstd-profile (expected fast, balanced or max)")
+                })?);
+            }
+            "--coalesce" => {
+                if coalesce {
+                    return Err(CliError::arg("duplicate option --coalesce"));
+                }
+                coalesce = true;
+            }
+            "--auto-filter" => {
+                if auto_filter {
+                    return Err(CliError::arg("duplicate option --auto-filter"));
+                }
+                auto_filter = true;
             }
             "--content-hash" => {
                 if content_hash == Some(true) {
@@ -261,6 +288,21 @@ pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliE
             "--xz-profile requires --codec xz or --compete",
         ));
     }
+    if coalesce && compete {
+        return Err(CliError::arg("--coalesce conflicts with --compete"));
+    }
+    if coalesce && dict_auto {
+        return Err(CliError::arg("--coalesce conflicts with --dict auto"));
+    }
+    if auto_filter && !filters.is_empty() {
+        return Err(CliError::arg("--auto-filter conflicts with --filter"));
+    }
+    if auto_filter && compete {
+        return Err(CliError::arg("--auto-filter conflicts with --compete"));
+    }
+    if zstd_profile.is_some() && codec != Codec::Zstd {
+        return Err(CliError::arg("--zstd-profile requires --codec zstd"));
+    }
     let xz_profile = xz_profile.unwrap_or(XzProfile::Max);
     let options = PackOptions {
         codec,
@@ -281,25 +323,21 @@ pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliE
     let out_path = Path::new(&output);
     let write_options = parse_write_options(threads)?;
     let progress = ProgressReporter::new(progress_mode);
-    let result = match fec_profile {
-        Some(profile) => pack_paths_with_context_and_fec_profile(
-            out_path,
-            &positionals,
-            secret.as_secret(),
-            &options,
-            write_options,
-            OperationContext::from_control(progress.control(cancel)),
-            profile,
-        ),
-        None => pack_paths_with_control_and_write_options(
-            out_path,
-            &positionals,
-            secret.as_secret(),
-            &options,
-            write_options,
-            progress.control(cancel),
-        ),
+    let strategy = PackStrategy {
+        coalesce,
+        auto_filter,
+        zstd_profile: zstd_profile.unwrap_or(ZstdProfile::Fast),
+        fec_profile,
     };
+    let result = pack_paths_with_strategy(
+        out_path,
+        &positionals,
+        secret.as_secret(),
+        &options,
+        &strategy,
+        write_options,
+        progress.control(cancel),
+    );
     progress.finish(result.is_ok());
     let summary = result?;
     if let Some(reason) = summary.dict_auto_fallback {
