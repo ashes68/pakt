@@ -18,16 +18,36 @@ enum Direction {
 }
 
 /// Apply one validated filter in place.
+///
+/// Transient heap memory: a SHUFFLE filter temporarily allocates one
+/// `data.len()`-byte scratch buffer for the blocked transpose (freed before
+/// returning); the other filters allocate nothing.
 pub fn apply(spec: FilterSpec, data: &mut [u8]) -> Result<(), pakt_spec::PaktError> {
     spec.validate()?;
-    apply_validated(spec, data, Direction::Apply);
+    apply_validated(spec, data, Direction::Apply, true);
     Ok(())
 }
 
 /// Invert one validated filter in place.
+///
+/// Transient heap memory: a SHUFFLE filter temporarily allocates one
+/// `data.len()`-byte scratch buffer for the blocked transpose (freed before
+/// returning). Callers with a strict transient-memory ceiling can use
+/// [`invert_bounded`], which keeps the historical in-place cycle transpose
+/// (visited bitmap of `data.len() / 8` bytes) at the cost of speed.
 pub fn invert(spec: FilterSpec, data: &mut [u8]) -> Result<(), pakt_spec::PaktError> {
     spec.validate()?;
-    apply_validated(spec, data, Direction::Invert);
+    apply_validated(spec, data, Direction::Invert, true);
+    Ok(())
+}
+
+/// Invert one validated filter in place without a frame-sized scratch buffer.
+///
+/// The result is identical to [`invert`]; a SHUFFLE filter uses the in-place
+/// cycle transpose with a `data.len() / 8`-byte visited bitmap.
+pub fn invert_bounded(spec: FilterSpec, data: &mut [u8]) -> Result<(), pakt_spec::PaktError> {
+    spec.validate()?;
+    apply_validated(spec, data, Direction::Invert, false);
     Ok(())
 }
 
@@ -35,7 +55,7 @@ pub fn invert(spec: FilterSpec, data: &mut [u8]) -> Result<(), pakt_spec::PaktEr
 pub fn apply_chain(chain: &FilterChain, data: &mut [u8]) -> Result<(), pakt_spec::PaktError> {
     chain.validate()?;
     for &spec in chain.as_slice() {
-        apply_validated(spec, data, Direction::Apply);
+        apply_validated(spec, data, Direction::Apply, true);
     }
     Ok(())
 }
@@ -44,17 +64,44 @@ pub fn apply_chain(chain: &FilterChain, data: &mut [u8]) -> Result<(), pakt_spec
 pub fn invert_chain(chain: &FilterChain, data: &mut [u8]) -> Result<(), pakt_spec::PaktError> {
     chain.validate()?;
     for &spec in chain.as_slice().iter().rev() {
-        apply_validated(spec, data, Direction::Invert);
+        apply_validated(spec, data, Direction::Invert, true);
     }
     Ok(())
 }
 
-fn apply_validated(spec: FilterSpec, data: &mut [u8], dir: Direction) {
+/// Validate the whole chain first, then invert filters in reverse header order
+/// without a frame-sized scratch buffer (see [`invert_bounded`]).
+pub fn invert_chain_bounded(
+    chain: &FilterChain,
+    data: &mut [u8],
+) -> Result<(), pakt_spec::PaktError> {
+    chain.validate()?;
+    for &spec in chain.as_slice().iter().rev() {
+        apply_validated(spec, data, Direction::Invert, false);
+    }
+    Ok(())
+}
+
+/// Extra heap bytes [`invert`] / [`invert_chain`] temporarily allocate beyond
+/// `data` itself: `data_len` when the chain contains SHUFFLE, otherwise 0.
+pub fn invert_scratch_bytes(chain: &FilterChain, data_len: usize) -> usize {
+    if chain
+        .as_slice()
+        .iter()
+        .any(|spec| spec.id == FILTER_ID_SHUFFLE)
+    {
+        data_len
+    } else {
+        0
+    }
+}
+
+fn apply_validated(spec: FilterSpec, data: &mut [u8], dir: Direction, blocked_transpose: bool) {
     let invert = dir == Direction::Invert;
     match spec.id {
         FILTER_ID_NONE => {}
         FILTER_ID_DELTA => delta(data, 1usize << spec.param, invert),
-        FILTER_ID_SHUFFLE => shuffle(data, 1usize << spec.param, invert),
+        FILTER_ID_SHUFFLE => shuffle(data, 1usize << spec.param, invert, blocked_transpose),
         FILTER_ID_BCJ_X86 => bcj_x86(data, invert),
         FILTER_ID_BCJ_ARM64 => bcj_arm64(data, invert),
         _ => {}
@@ -73,21 +120,52 @@ fn delta(data: &mut [u8], stride: usize, invert: bool) {
     }
 }
 
-fn shuffle(data: &mut [u8], width: usize, invert: bool) {
+fn shuffle(data: &mut [u8], width: usize, invert: bool, blocked: bool) {
     let q = data.len() / width;
     if q <= 1 {
         return;
     }
     let full = q * width;
-    if invert {
-        transpose_in_place(&mut data[..full], width, q);
-    } else {
-        transpose_in_place(&mut data[..full], q, width);
+    let (rows, cols) = if invert { (width, q) } else { (q, width) };
+    if !blocked {
+        transpose_in_place(&mut data[..full], rows, cols);
+        return;
+    }
+    let mut scratch = vec![0u8; full];
+    transpose_blocked(&data[..full], &mut scratch, rows, cols);
+    data[..full].copy_from_slice(&scratch);
+}
+
+/// Out-of-place blocked transpose from `rows x cols` row-major to
+/// `cols x rows` row-major: `dst[j * rows + i] = src[i * cols + j]`.
+///
+/// Tiling keeps the strided reads and writes inside a small set of cache lines
+/// instead of walking the permutation cycles of [`transpose_in_place`], and
+/// needs a `rows * cols`-byte scratch buffer.
+fn transpose_blocked(src: &[u8], dst: &mut [u8], rows: usize, cols: usize) {
+    const TILE: usize = 64;
+    debug_assert_eq!(src.len(), rows * cols);
+    debug_assert_eq!(dst.len(), rows * cols);
+    let mut i0 = 0usize;
+    while i0 < rows {
+        let i1 = (i0 + TILE).min(rows);
+        let mut j0 = 0usize;
+        while j0 < cols {
+            let j1 = (j0 + TILE).min(cols);
+            for j in j0..j1 {
+                let out_row = &mut dst[j * rows + i0..j * rows + i1];
+                for (offset, i) in (i0..i1).enumerate() {
+                    out_row[offset] = src[i * cols + j];
+                }
+            }
+            j0 = j1;
+        }
+        i0 = i1;
     }
 }
 
-/// In-place transpose from `rows x cols` row-major to `cols x rows` row-major:
-/// `new[j * rows + i] = old[i * cols + j]`.
+/// In-place (bounded-memory) transpose from `rows x cols` row-major to
+/// `cols x rows` row-major: `new[j * rows + i] = old[i * cols + j]`.
 fn transpose_in_place(data: &mut [u8], rows: usize, cols: usize) {
     let n = data.len();
     debug_assert_eq!(rows * cols, n);
@@ -296,6 +374,56 @@ mod tests {
                 assert_eq!(again, original);
             }
         }
+    }
+
+    #[test]
+    fn blocked_shuffle_matches_reference_across_tiles_and_bounded_inverse() {
+        let lengths = [
+            0usize,
+            1,
+            2,
+            3,
+            63,
+            64,
+            65,
+            127,
+            255,
+            1024,
+            4097,
+            8192,
+            65 * 64 + 7,
+            70 * 70 + 3,
+        ];
+        for param in 1..=4u8 {
+            let width = 1usize << param;
+            let sp = spec(0x02, param);
+            for &len in &lengths {
+                let original = lcg(len, 0x5eed_0000 ^ ((param as u32) << 8) ^ len as u32);
+                let mut blocked = original.clone();
+                apply(sp, &mut blocked).expect("blocked apply");
+                assert_eq!(
+                    blocked,
+                    shuffle_ref(&original, width, false),
+                    "apply param={param} len={len}"
+                );
+
+                let mut fast_inverse = blocked.clone();
+                invert(sp, &mut fast_inverse).expect("blocked invert");
+                assert_eq!(fast_inverse, original, "blocked invert len={len}");
+
+                let mut bounded = blocked.clone();
+                invert_bounded(sp, &mut bounded).expect("bounded invert");
+                assert_eq!(bounded, original, "bounded invert len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn invert_scratch_bytes_follows_shuffle_presence() {
+        let with_shuffle = FilterChain::new(&[spec(0x01, 1), spec(0x02, 2)]).expect("chain");
+        assert_eq!(invert_scratch_bytes(&with_shuffle, 4096), 4096);
+        let without = FilterChain::new(&[spec(0x01, 1), spec(0x10, 0)]).expect("chain");
+        assert_eq!(invert_scratch_bytes(&without, 4096), 0);
     }
 
     #[test]

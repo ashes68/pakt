@@ -180,7 +180,7 @@ fn pack_and_extract(
     )?;
     let _ = (summary.archive_len, summary.entry_count);
 
-    // 不选成员 = 先整档 verify 再触碰输出目录；已存在目标一律拒绝（E_PATH）。
+    // 不选成员 = 单遍校验并写入目标目录内临时文件，整档通过后才发布；已存在目标一律拒绝（E_PATH）。
     let report = extract_archive(
         out_archive,
         out_dir,
@@ -199,8 +199,8 @@ fn pack_and_extract(
 - `pack_paths` 的输出目标是"新建"：目标已存在返回 `E_PATH`；先写同目录 `.pakt-tmp-*` 临时文件，成功 fsync 后才原子 rename，失败自动清理临时文件。
 - 库默认 codec 是 `Store`（与 CLI `pack` 默认 PaktLz FAST 不同）；需要压缩时显式传 `Codec::PaktLz` 等。非 `compete` 且 `PaktLz`/`Zstd` 时自动用 4 MiB 帧上限（对齐 CLI FAST 语义）；`compete: true` 时无论所选 codec 都收敛到 4 MiB 帧上限（见 §9 #16）。
 - `ExtractOptions::default()` 是顺序读（`ReadOptions::sequential()`）；可用 `ReadOptions::with_threads(n)` 启用所选成员的并行读取。
-- 提取失败时 `extract_archive` 返回 `ExtractFailure { error, report }`：`report` 里包含失败前已完成的条目/告警；单个文件不会留下半成品（临时文件自动删除、目标未覆盖）。
-- 不选成员的全量提取先整档 verify（含 Merkle 根）；选成员只校验所选普通文件，不能把部分提取当整档认证。
+- 提取失败时 `extract_archive` 返回 `ExtractFailure { error, report }`：`report` 里包含失败前已发布的条目/告警；单个文件不会留下半成品（临时文件自动删除、目标未覆盖）。全量提取在整档校验通过前只写目标目录内临时文件、不发布最终文件，失败或取消会清理临时文件与本次新建目录；发布阶段取消时保留已发布条目。
+- 不选成员的全量提取用单遍融合扫描完成整档 verify（含 Merkle 根、FEC parity_mac、签名块/sb_mac、每文件 `content_hash` 与 EXTENTS/SOLID 规则）并把解码字节写入目标目录内临时文件，全部通过后才按清单顺序 rename 发布；选成员只校验所选普通文件，不能把部分提取当整档认证。
 
 ### 3.2 签名、修复与换钥最小流程（S3）
 
@@ -310,7 +310,7 @@ fn make_and_load_keys(dir: &Path) -> Result<(), EngineError> {
 **S2 写侧/提取语义（`pack_paths` / `extract_archive`）**：
 
 - **写侧原子性**：`pack_paths` 先检查目标不存在（`E_PATH`），在同目录创建唯一临时文件，写入完整归档并 `sync_all` 后原子 rename；任何失败都会删除临时文件且不触碰已有目标。路径遍历拒绝 symlink、非 UTF-8 名称、空名、深度 >256、成员/归档路径 >4096 B；portable 策略做 NFC 规范化。
-- **全量提取安全**：`members` 为空时先对整档做完整 `verify`（认证全部砖、Merkle 根、FEC parity_mac、签名块、sb_mac）再创建输出目录或写任何文件。
+- **全量提取安全**：`members` 为空时用单遍融合扫描完成整档校验（认证全部砖、Merkle 根、FEC parity_mac、签名块、sb_mac、每文件 `content_hash` 与 EXTENTS/SOLID/重叠规则）并把解码字节写入目标目录内的原子临时文件；只有全部校验通过后才按清单顺序 rename 发布最终文件并逐个发出 `Extract` 进度。校验通过前不发布任何最终文件；失败或取消会删除临时文件与本次新建目录（预存在条目不变）；发布阶段取消保留已发布条目并写入部分报告。逐文件 extent 砖号非单调（非官方写入布局）的归档回退为旧路径：先整档 verify 再创建输出目录逐成员提取。发布 rename 前会复查目标不存在（`E_PATH`），但不宣称跨进程原子排他。
 - **成员提取安全边界**：`members` 非空时只校验目录/清单/静态结构和所选普通文件；未选砖/未选成员损坏、整档截断或替换不会被发现（同 CLI 既有语义）；成员不存在、非普通文件、重复在创建输出目录前返回 `E_ARG`。
 - **不覆盖**：提取默认从不覆盖已存在目标（文件/目录占位冲突均为 `E_PATH`），不提供 overwrite 开关；需要覆盖策略由调用方在隔离目录完成。
 - **安全路径**：成员路径按 `/` 组件校验，拒绝空组件、`.`、`..` 与尾随空格/点；`name_policy=0`（loose）在 Windows 上检查大小写折叠/NFC 碰撞与文件/目录祖先碰撞（`E_PATH`）。
@@ -752,9 +752,9 @@ println!("{}", plan.explain());
 4. **`verify_archive_source_observed` 与 `VerifyPhase` 未进入 v0 承诺面**：旧的粗阶段探针仍为 `#[doc(hidden)]`；外部调用方应使用 §6.10 的 `ProgressObserver`/`ProgressEvent`（S4 新入口），它不是百分比墙钟/进度预测。
 5. **`ArchiveReader::open` 不做整档校验**、`stream_file` 只保证目标成员——调用方必须按 §4 四态展示，不能把 "open ok" 写为"完整校验通过"。
 6. **`Superblock` 等格式字段类型仍未全部 re-export**：`Identity` 已在 API 化补遗中根导出，其余需要显式命名的 `pakt-spec` / `pakt-crypto` 类型（如 `Superblock`、`Argon2Params`）仍按 §2.2 加同版本依赖。
-7. **取消是协作式、同步阻塞 API**：S4 只在砖/stripe/条目/64 KiB 边界检查取消；不会中断正在执行的单砖解码或系统调用，不提供墙钟超时。取消返回 `EngineError::Cancelled`（`code() == None`），不新增冻结错误码；已提交输出不回滚（提取保留已 rename 成员，流式读取可能已写部分 `out`），归档生成操作不发布半成品。核心仍无异步运行时依赖；可选 `async` feature（§6.13）只是 std-only 线程卸载适配层，不改变上述取消/提交语义。`pakt` CLI 已将该错误映射为退出码 130（`pakt: cancelled`）。
+7. **取消是协作式、同步阻塞 API**：S4 只在砖/stripe/条目/64 KiB 边界检查取消；不会中断正在执行的单砖解码或系统调用，不提供墙钟超时。取消返回 `EngineError::Cancelled`（`code() == None`），不新增冻结错误码；已提交输出不回滚（提取保留已 rename 成员，流式读取可能已写部分 `out`；全量融合提取在发布前取消会清理全部临时文件与本次新建目录），归档生成操作不发布半成品。核心仍无异步运行时依赖；可选 `async` feature（§6.13）只是 std-only 线程卸载适配层，不改变上述取消/提交语义。`pakt` CLI 已将该错误映射为退出码 130（`pakt: cancelled`）。
 8. **push 写入器的边界**：`PushArchiveWriter` 要求调用方预先声明完整清单且 path 已按字节排序，`dict_auto` 因需两遍训练被拒绝（`E_ARG`），`Secret::Identity` 只用于读侧；它不负责 sink 的原子发布/临时文件清理，也不内建进度/取消（调用方以停止 push 作为取消）。路径打包仍用 `pack_paths`。
-9. **提取只有"不覆盖"语义**：`extract_archive` 不提供 overwrite 开关；目标存在一律 `E_PATH`。按成员提取不做整档校验；全量提取先 verify 再创建输出目录，但提取过程中若后续条目失败，之前已完成的条目保留（不做输出目录级回滚），`ExtractFailure.report` 记录已完成部分。
+9. **提取只有"不覆盖"语义**：`extract_archive` 不提供 overwrite 开关；目标存在一律 `E_PATH`。按成员提取不做整档校验；全量提取为单遍融合：校验通过前只在目标目录内写原子临时文件，整档通过后按清单顺序 rename 发布，校验失败或取消会清理临时文件与本次新建目录（预存在条目不变），发布阶段取消保留已发布条目并写入 `ExtractFailure.report`；非单调 extent 布局回退为先 verify 再逐成员提取。文件目标存在性在发布 rename 前复查，但复查与 rename 之间仍是检查-使用窗口（与既有单文件提交同一边界，不宣称跨进程原子排他）。
 10. **`ExtractWarning.path` 使用归档路径**：文件/目录告警的 `path` 是归档内的 `/` 路径（不是宿主绝对路径）；需要展示宿主路径时由调用方拼 `dest_dir` + 安全组件。
 11. **`repair`/`rekey`/`sign` 的 S3 边界**：
     - `repair_keyed` 依赖 FEC 条带冗余：损坏砖/擦除计数超过纠删能力时失败，不能修复未启用 FEC 的归档；`repair_no_key` 只验无密钥结构，不能证明被信任；两者都原地覆盖，失败已写入的临时副本被删除，但成功覆盖后旧归档的磁盘残留不保证被擦除。
@@ -1006,3 +1006,6 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 | v1.31 | 2026-12-27 | 自动分条带 FEC 档位与自适应砖目标（未发版）：新增 `FecProfile`、`pack_paths_with_fec_profile`/`pack_paths_with_context_and_fec_profile`、CLI `--fec-profile light\|balanced\|strong`（与 `--fec` 互斥）；`light`/`balanced` 自动均分 k≤64 条带并搜索候选帧/砖目标，按校验上界+元数据代价选优，受输入大小下限、最多 4 个大文件 64 KiB 抽样可压保护与字典/固实组跳过约束；`strong`/旧 `--fec` 固定 16,2 不变。只改写侧分块与目录，不改 PAKT-1 格式/读取端/冻结向量。同步 §6.6 表、CLI `pack` 帮助、README、CHANGELOG；实测微信/QQ 轻量/均衡降幅与可压日志保护见 CHANGELOG。 |
 | v1.32 | 2026-12-27 | 压缩率正式化与全量共享解码提取（本地提交）：新增 `ZstdProfile`、`PackStrategy`、`pack_paths_with_strategy` 与 CLI `--coalesce`/`--auto-filter`/`--zstd-profile`；共帧写普通 EXTENTS 切片复用并行帧窗口，自动滤器为 128 KiB 分层抽样 PaktLZ 打分 + 2% 滞回，Zstd 档位 L3/L7/L13；全量提取按砖一次解码分发多成员原子临时文件并即时校验提交。同步 §6.6/§9 #31/README/CHANGELOG。 |
 | v1.33 | 2026-12-27 | 公开 API 对齐补齐（本地提交）：新增 `pack_paths_with_context_and_strategy`（支持 `ExecutionRecorder`）、`PushArchiveWriter::set_frame_strategy`（`FrameStrategy` 公开推式入口）、`async` feature 下 `pack_paths_with_strategy_async`；引擎层补齐非 Zstd 配非 `Fast` `zstd_profile` 的 `E_ARG` 校验；修正文档将未公开的 `M1StreamingArchive` 写作公开接收者的表述。同步 §6.6、#31 与 CHANGELOG。 |
+| v1.34 | 2026-12-27 | 全量解包第一批低风险收口（工作区未提交，未改 PAKT-1 格式/API/默认字节）：`extract_files_shared` 去掉每砖末尾 `StreamFile` 交错进度并统一尾部 `control.check()?`（`Extract` 事件序列与 S4 第 k 个取消契约不变）；引擎缓存已确认父目录跳过重复 `create_dir_all`，新增内部 `host::apply_new_file_archive_mode` 跳过 Windows 新建非只读文件恒为 no-op 的权限写；CLI `print_report` 改 `BufWriter` 输出文本不变。新增 1 项 `strategy_and_shared_extract` 回归测试（进度相位纯净/事件计数单调、隐式父目录与只读/可写 mode 恢复）。小文件（1,200×50 KB）热缓存解包 5 次中位 4,563→3,994 ms（-12.5%），stdout 1,231 行一致。未做第二/第三批（shuffle 分块转置、单遍融合提取）。 |
+| v1.35 | 2026-12-27 | 全量解包第二批：SHUFFLE 分块转置（工作区未提交，未改 PAKT-1 格式/API 签名/预算公式）：`pakt-filters` SHUFFLE apply/invert 默认改用 64×64 分块外置转置（临时 scratch = `data.len()`），新增 `invert_bounded`/`invert_chain_bounded`（原地位图环置换，`data.len()/8`）与 `invert_scratch_bytes`；`pakt-engine` 单帧与顺序多帧路径在 `need_kib + scratch ≤ effective_mem_limit` 时用快速转置，否则有界；并行帧 worker 保持有界；`filter_workspace_kib` 公式不变。实测 `--filter shuffle:2` 96 MiB 归档全量提取 839→398 ms、verify 416→179 ms。未做第三批单遍融合提取。 |
+| v1.36 | 2026-12-27 | 全量解包第三批：单遍融合提取（工作区未提交，未改 PAKT-1 格式/公开 API 签名/22 错误码/默认字节）：`host::AtomicFile` 新增 `pub(crate)` `seal`/`publish`/`create_pending`（发布 rename 前复查目标不存在，防扫描期间被占用后覆盖）；`stream/verify.rs` 抽出通用 `scan_archive_bricks` 与 `validate_manifest_ranges`，新增 `verify_and_extract_full`（解锁/清单准备一次、数据砖只解码一次；FEC PARITY 砖不整砖解码，仍按旧逻辑流式读两次：Merkle 叶与 `parity_mac`；装配器 `SharedFileAssembler` 在扫描中单遍投递 `Start/Bytes/Finish` 并校验 `size`/`content_hash`，保留 Verify 进度与 S4 取消）；`extract.rs` 新增 `FusedFullSink`/`CreatedDirs`：目标目录内同目录临时文件封存（mtime+fsync+关闭）等待发布，整档通过后按清单顺序 rename 发布并逐个发 `Extract`，失败/取消清理临时文件与本次新建目录、已发布目录条目不被回滚；目录条目占用预检 → `E_PATH`，文件占用由发布前复查捕获；非单调 extent 布局回退旧路径。契约更新：全量提取改为“校验通过前只写临时文件、通过后发布”。实测（Windows x64 release，热页缓存，`--plaintext --threads 4 --no-progress`，基线二进制打包，7 轮交替带 100 ms 间隔，最终二进制）：96 MiB 48×2 MiB `--filter shuffle:2` 提取墙钟中位 355.4→298.1 ms（-16.1%）；59.1 MiB 1,200×约 50 KiB `--codec paktlz --coalesce` 2,600.8→2,839.6 ms（+9.2%，每文件 create/fsync/rename 主导、I/O 波动大）；最终二进制复验输出树 SHA-256 均与源一致，进程 CPU 时间中位（3 轮）u32 578.1→343.8 ms、小文件 1,484.4→1,390.6 ms（均下降）。新增 `fused_extract.rs` 5 项集成测试与 2 项 stream 单元测试。 |

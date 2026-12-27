@@ -4,7 +4,7 @@
 use crate::codec::{decode_frame_body_with_dict, M1Codec};
 use crate::source::BrickSource;
 use pakt_crypto::brick::open_brick;
-use pakt_filters::invert_chain;
+use pakt_filters::{invert_chain, invert_chain_bounded};
 use pakt_spec::brick::{BrickHeader, BRICK_FLAG_PARITY};
 use pakt_spec::consts::{
     BRICK_DIR_ENTRY_LEN, BRICK_HEADER_LEN, FILTER_ID_SHUFFLE, FORMAT_VERSION, MAX_BRICK_STORED,
@@ -33,6 +33,12 @@ fn ceil_kib(bytes: u64) -> u64 {
     bytes.div_ceil(1024)
 }
 
+/// Filter workspace accounted by the brick decoder budget: the bounded
+/// in-place SHUFFLE transpose keeps one visited bit per byte
+/// (`raw_len / 8`). The faster blocked transpose needs a `raw_len`-byte
+/// scratch; `invert_frame_filters` only selects it when the remaining declared
+/// decoder budget headroom covers that scratch, so this formula (and with it
+/// brick sizing and old-archive acceptance) stays unchanged.
 pub(crate) fn filter_workspace_kib(raw_len: u64, filters: &FilterChain) -> u64 {
     if filters
         .as_slice()
@@ -51,7 +57,9 @@ pub(crate) fn filter_workspace_kib(raw_len: u64, filters: &FilterChain) -> u64 {
 /// Stages covered: sealed payload + opened plaintext coexist during AEAD open;
 /// decode holds the brick plaintext input, resident DICTS table, decoded output
 /// (for multi-frame bricks the exact-capacity logical buffer plus the current
-/// frame buffer), codec workspace; inverse filters add the SHUFFLE bitmap.
+/// frame buffer), codec workspace; inverse filters add the bounded SHUFFLE
+/// bitmap (a fast blocked transpose's frame-sized scratch is only used when
+/// extra headroom is proven, see `invert_frame_filters`).
 /// Manifest/archive-wide bookkeeping and process startup are out of scope per
 /// spec §6.5.
 pub(crate) fn brick_mem_need_kib_from_parts(
@@ -583,7 +591,15 @@ pub fn decode_single_frame_raw(opened: &[u8], sb: &Superblock) -> Result<Vec<u8>
         None,
         sb.max_decoder_mem_kib,
     )?;
-    invert_chain(&frame.filters, &mut decoded)?;
+    let limit_kib = u64::from(crate::codec::effective_mem_limit(sb.max_decoder_mem_kib));
+    let scratch_kib =
+        ceil_kib(pakt_filters::invert_scratch_bytes(&frame.filters, decoded.len()) as u64);
+    invert_frame_filters(
+        &frame.filters,
+        &mut decoded,
+        scratch_kib,
+        limit_kib.saturating_sub(need_kib),
+    )?;
     if decoded.len() != raw_len {
         return Err(err(ErrorCode::RawLen, "decoded frame length mismatch"));
     }
@@ -713,6 +729,40 @@ pub(crate) fn parallel_frame_decodes() -> usize {
 #[cfg(test)]
 fn note_parallel_frame_decode() {
     PARALLEL_FRAME_DECODES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAST_SHUFFLE_TRANSPOSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn fast_shuffle_transposes() -> usize {
+    FAST_SHUFFLE_TRANSPOSES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn note_fast_shuffle_transpose() {
+    FAST_SHUFFLE_TRANSPOSES.with(|count| count.set(count.get() + 1));
+}
+
+/// Invert one decoded frame's filter chain. The blocked SHUFFLE transpose
+/// (one frame-sized scratch buffer) is only used when the caller proved the
+/// transient scratch fits the remaining declared decoder budget; otherwise
+/// the bounded in-place cycle transpose keeps the historical memory peak.
+fn invert_frame_filters(
+    filters: &FilterChain,
+    data: &mut [u8],
+    scratch_kib: u64,
+    headroom_kib: u64,
+) -> Result<(), PaktError> {
+    if scratch_kib > 0 && scratch_kib <= headroom_kib {
+        #[cfg(test)]
+        note_fast_shuffle_transpose();
+        invert_chain(filters, data)
+    } else {
+        invert_chain_bounded(filters, data)
+    }
 }
 
 pub(crate) fn parse_brick_frames_observed(
@@ -866,6 +916,8 @@ fn parse_brick_frames_inner(
         need_kib,
         "brick decoding exceeds declared decoder budget",
     )?;
+    let limit_kib = u64::from(crate::codec::effective_mem_limit(sb.max_decoder_mem_kib));
+    let headroom_kib = limit_kib.saturating_sub(need_kib);
 
     let multi_frame = pending.len() > 1;
     let total_raw: usize = if multi_frame {
@@ -923,7 +975,10 @@ fn parse_brick_frames_inner(
                     dict,
                     sb.max_decoder_mem_kib,
                 )?;
-                invert_chain(&item.header.filters, &mut decoded)?;
+                // Concurrent frame workers keep the bounded in-place SHUFFLE
+                // transpose: select_frame_workers reserves one output per
+                // worker, not a second frame-sized scratch per worker.
+                invert_chain_bounded(&item.header.filters, &mut decoded)?;
                 if decoded.len() != raw_len {
                     return Err(PaktError::new(
                         ErrorCode::RawLen,
@@ -961,7 +1016,20 @@ fn parse_brick_frames_inner(
             sb.max_decoder_mem_kib,
         )?;
         observe(VerifyPhase::Filter);
-        invert_chain(&item.header.filters, &mut decoded)?;
+        let scratch_kib = ceil_kib(pakt_filters::invert_scratch_bytes(
+            &item.header.filters,
+            decoded.len(),
+        ) as u64);
+        // Both single- and multi-frame bricks need explicit headroom for the
+        // frame-sized scratch: the multi-frame reserve (`total_raw + max_raw`)
+        // covers the logical buffer plus one decoded frame, but during
+        // inversion the decoded frame and its scratch coexist on top of that.
+        invert_frame_filters(
+            &item.header.filters,
+            &mut decoded,
+            scratch_kib,
+            headroom_kib,
+        )?;
         observe(VerifyPhase::Aggregate);
         if decoded.len() != raw_len {
             return Err(PaktError::new(

@@ -52,6 +52,19 @@ pub fn archive_mode_readonly(mode: u16) -> bool {
     (mode & 0o200) == 0
 }
 
+/// Mode restoration for a regular file just created and published by this
+/// process (`AtomicFile` refuses pre-existing destinations). On Windows a
+/// newly created temp file is writable by construction, so only the read-only
+/// attribute (`mode & 0o200 == 0`) needs a metadata round-trip; skipping the
+/// no-op `metadata` + `set_permissions` saves syscalls and AV filter callbacks.
+pub fn apply_new_file_archive_mode(path: &Path, mode: u16) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if !archive_mode_readonly(mode) {
+        return Ok(());
+    }
+    apply_archive_mode(path, mode)
+}
+
 /// Best-effort metadata restoration after extraction. On Unix this applies the
 /// stored `mode & 0o777` directly (the project has no libc/umask dependency);
 /// on Windows only the read-only bit is mapped. Directories must be applied
@@ -163,8 +176,8 @@ pub(crate) fn create_temp_sibling(
 /// A same-directory temporary file that is atomically renamed into place.
 ///
 /// Creation refuses an existing destination (`E_PATH`). The temporary file is
-/// removed automatically unless [`AtomicFile::commit`] succeeds. Dropping the
-/// value without committing discards the temporary file.
+/// removed automatically unless publication succeeds. Dropping the value
+/// without publishing discards the temporary file.
 pub struct AtomicFile {
     file: Option<File>,
     guard: TempGuard,
@@ -184,6 +197,14 @@ impl AtomicFile {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(EngineError::io("stat destination", err)),
         }
+        Self::create_unique(dest)
+    }
+
+    /// Create a unique sibling temp file for `dest` without checking
+    /// destination occupancy first. Used by the fused full-extraction path
+    /// while verifying; destination occupancy is rechecked in
+    /// [`AtomicFile::publish`] immediately before the rename.
+    pub(crate) fn create_pending(dest: &Path) -> Result<Self, EngineError> {
         Self::create_unique(dest)
     }
 
@@ -215,6 +236,22 @@ impl AtomicFile {
         dest: &Path,
         mtime_ns: Option<i64>,
     ) -> Result<Option<std::io::Error>, EngineError> {
+        let mtime_warning = self.seal(mtime_ns)?;
+        self.publish(dest)?;
+        Ok(mtime_warning)
+    }
+
+    /// Apply optional mtime (best effort), fsync and close the temporary file
+    /// while keeping its cleanup guard armed for a later [`Self::publish`].
+    ///
+    /// Returns the best-effort mtime restoration error when applying `mtime_ns`
+    /// failed or was out of range. On failure the temporary file is removed
+    /// when the value is dropped. After sealing, [`Self::file_mut`] must not be
+    /// called again.
+    pub(crate) fn seal(
+        &mut self,
+        mtime_ns: Option<i64>,
+    ) -> Result<Option<std::io::Error>, EngineError> {
         let file = self.file.take().expect("atomic temp file is open");
         let mut mtime_warning = None;
         if let Some(ns) = mtime_ns {
@@ -235,10 +272,29 @@ impl AtomicFile {
         file.sync_all()
             .map_err(|err| EngineError::io("sync temporary file", err))?;
         drop(file);
+        Ok(mtime_warning)
+    }
+
+    /// Rename a sealed temporary file to `dest`.
+    ///
+    /// The destination is checked again immediately before the rename so a
+    /// destination created while the temporary file was open is never
+    /// replaced (`E_PATH`); the temporary file is removed on failure.
+    pub(crate) fn publish(mut self, dest: &Path) -> Result<(), EngineError> {
+        match fs::symlink_metadata(dest) {
+            Ok(_) => {
+                return Err(EngineError::Pakt(PaktError::new(
+                    ErrorCode::Path,
+                    "destination already exists",
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(EngineError::io("stat destination", err)),
+        }
         fs::rename(self.guard.path(), dest)
             .map_err(|err| EngineError::io("rename temporary file into place", err))?;
         self.guard.disarm();
-        Ok(mtime_warning)
+        Ok(())
     }
 }
 

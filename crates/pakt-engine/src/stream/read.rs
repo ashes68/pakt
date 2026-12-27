@@ -15,15 +15,29 @@ pub struct ArchiveReader<S: BrickSource> {
     dicts: Vec<(u8, Vec<u8>)>,
 }
 
-/// Lifecycle events emitted in deterministic assembly order by
-/// `ArchiveReader::extract_files_shared`.
+/// Lifecycle events emitted in deterministic assembly order by the fused
+/// full-extraction assembler.
 pub(crate) enum SharedExtractEvent<'a> {
     /// Open a fresh atomic temporary destination for `entry_index`.
     Start(usize),
     /// Append a contiguous byte slice of `entry_index`.
     Bytes(usize, &'a [u8]),
-    /// Size and `content_hash` already verified: commit the destination.
+    /// Size and `content_hash` already verified: seal the temporary destination
+    /// and hold it for publication after whole-archive verification completes.
     Finish(usize),
+}
+
+/// Destination sink for a fused verification + full extraction.
+///
+/// The archive core invokes [`FusedExtractSink::prepare`] once after unlock,
+/// manifest and dictionary preparation (before any brick is decoded), then
+/// forwards assembly lifecycle events on the coordinating thread in ascending
+/// brick order. Implementations own all filesystem side effects.
+pub(crate) trait FusedExtractSink {
+    /// Plan destination paths and validate occupancy for `manifest`.
+    fn prepare(&mut self, manifest: &OwnedManifest) -> Result<(), EngineError>;
+    /// Handle one lifecycle event from the shared-file assembler.
+    fn event(&mut self, event: SharedExtractEvent<'_>) -> Result<(), EngineError>;
 }
 
 impl<S: BrickSource> ArchiveReader<S> {
@@ -132,236 +146,6 @@ impl<S: BrickSource> ArchiveReader<S> {
             .map_err(crate::control::engine_from_stream)
     }
 
-    /// Stream several regular files while decoding each referenced brick at
-    /// most once, instead of decoding shared bricks once per member.
-    ///
-    /// Returns `Ok(false)` without emitting any event when an entry's extents
-    /// are not ordered by non-decreasing `brick_index`; the caller then falls
-    /// back to per-member streaming. Events for each individual file are
-    /// always emitted in manifest extent order so assembly is exact. Once a
-    /// file's last extent is delivered and its size/`content_hash` verified,
-    /// `Finish` is emitted immediately so the caller can commit and close it
-    /// (bounding concurrently open temporary files to active members).
-    pub(crate) fn extract_files_shared(
-        &self,
-        file_indices: &[usize],
-        options: ReadOptions,
-        control: OperationControl<'_>,
-        mut sink: impl FnMut(SharedExtractEvent<'_>) -> Result<(), EngineError>,
-    ) -> Result<bool, EngineError> {
-        options.validate()?;
-        let mut all_monotonic = true;
-        for &entry_index in file_indices {
-            let file = self
-                .manifest
-                .files
-                .get(entry_index)
-                .ok_or_else(|| EngineError::arg("file entry index out of range"))?;
-            if file.kind != 1 {
-                return Err(EngineError::arg("selected member is not a regular file"));
-            }
-            let extents = &self.manifest.extents_by_file[entry_index];
-            if extents
-                .windows(2)
-                .any(|w| w[0].brick_index > w[1].brick_index)
-            {
-                all_monotonic = false;
-                break;
-            }
-        }
-        if !all_monotonic {
-            return Ok(false);
-        }
-
-        let need_hash = |pos: usize| {
-            self.manifest.files[file_indices[pos]]
-                .content_hash
-                .is_some()
-        };
-        let mut hashers: Vec<Option<KeyedHasher>> = if file_indices
-            .iter()
-            .any(|&idx| self.manifest.files[idx].content_hash.is_some())
-        {
-            let mut key = derive::file_hash_key(&self.dek)?;
-            let built: Vec<Option<KeyedHasher>> = (0..file_indices.len())
-                .map(|pos| need_hash(pos).then(|| KeyedHasher::new(&key)))
-                .collect();
-            zeroize::Zeroize::zeroize(&mut key);
-            built
-        } else {
-            file_indices.iter().map(|_| None).collect()
-        };
-
-        let total_files_bytes: u64 = file_indices
-            .iter()
-            .map(|&idx| self.manifest.files[idx].size)
-            .fold(0u64, |acc, size| acc.saturating_add(size));
-        let mut written = vec![0u64; file_indices.len()];
-        let mut started = vec![false; file_indices.len()];
-        let mut remaining_extents = Vec::with_capacity(file_indices.len());
-        let mut ordered: Vec<(u64, usize, usize)> = Vec::new();
-        for (pos, &entry_index) in file_indices.iter().enumerate() {
-            let extents = &self.manifest.extents_by_file[entry_index];
-            remaining_extents.push(extents.len());
-            for (extent_pos, extent) in extents.iter().enumerate() {
-                ordered.push((extent.brick_index, pos, extent_pos));
-            }
-        }
-        ordered.sort_unstable_by_key(|&(brick, pos, extent_pos)| (brick, pos, extent_pos));
-
-        let mut runs: Vec<(u64, usize, usize)> = Vec::new();
-        for (idx, &(brick, _, _)) in ordered.iter().enumerate() {
-            match runs.last_mut() {
-                Some((run_brick, _, end)) if *run_brick == brick => *end = idx + 1,
-                _ => runs.push((brick, idx, idx + 1)),
-            }
-        }
-
-        let mut ready = vec![false; file_indices.len()];
-        for (pos, left) in remaining_extents.iter().enumerate() {
-            if *left == 0 {
-                ready[pos] = true;
-            }
-        }
-
-        let mut committed_bytes = 0u64;
-        let mut next_commit_pos = 0usize;
-        if !runs.is_empty() {
-            let dict_table_bytes = dicts_table_bytes(&self.dicts)?;
-            let reserve_kib = u64::from(effective_mem_limit(self.sb.max_decoder_mem_kib));
-            let read_schedule = plan_read(options, self.sb.total_bricks, reserve_kib, runs.len());
-            let read_context = BrickReadContext {
-                source: &self.source,
-                sb: &self.sb,
-                dek: &self.dek,
-                directory: &self.directory,
-                dicts: &self.dicts,
-                dict_table_bytes,
-            };
-            let total_bricks = runs.len() as u64;
-            let mut total_streamed = 0u64;
-            for_each_ordered::<ParsedBrick, _, _, EngineError>(
-                runs.len(),
-                read_schedule.brick_slots,
-                |job| {
-                    let (brick_index, _, _) = runs[job];
-                    let directory_entry = read_context
-                        .directory
-                        .get(to_usize(brick_index, "brick index overflow")?)
-                        .copied()
-                        .ok_or_else(|| format_err("brick index out of directory range"))?;
-                    decode_reader_brick(
-                        &read_context,
-                        brick_index,
-                        directory_entry,
-                        read_schedule.frame_workers,
-                    )
-                },
-                |job, parsed| {
-                    control.check()?;
-                    let (_, start, end) = runs[job];
-                    for &(_, pos, extent_pos) in &ordered[start..end] {
-                        let entry_index = file_indices[pos];
-                        if !started[pos] {
-                            sink(SharedExtractEvent::Start(entry_index))?;
-                            started[pos] = true;
-                        }
-                        let extent = &self.manifest.extents_by_file[entry_index][extent_pos];
-                        visit_extent_slice(&parsed, extent, &mut |bytes| {
-                            if let Some(hasher) = hashers[pos].as_mut() {
-                                hasher.update(bytes);
-                            }
-                            sink(SharedExtractEvent::Bytes(entry_index, bytes))?;
-                            written[pos] = written[pos]
-                                .checked_add(bytes.len() as u64)
-                                .ok_or_else(|| format_err("streamed file size overflow"))?;
-                            total_streamed = total_streamed.saturating_add(bytes.len() as u64);
-                            Ok::<(), EngineError>(())
-                        })?;
-                        if remaining_extents[pos] == 0 {
-                            return Err(format_err("unexpected extra extent for member").into());
-                        }
-                        remaining_extents[pos] -= 1;
-                        if remaining_extents[pos] == 0 {
-                            ready[pos] = true;
-                        }
-                    }
-                    // Commit and announce in the original file order, checking
-                    // cancellation around each Extract event so a cancel after
-                    // file k never commits file k+1 (legacy contract).
-                    while next_commit_pos < file_indices.len() && ready[next_commit_pos] {
-                        control.check()?;
-                        let pos = next_commit_pos;
-                        next_commit_pos += 1;
-                        let entry_index = file_indices[pos];
-                        if !started[pos] {
-                            sink(SharedExtractEvent::Start(entry_index))?;
-                            started[pos] = true;
-                        }
-                        let entry = &self.manifest.files[entry_index];
-                        finish_shared_file(
-                            entry_index,
-                            entry.size,
-                            entry.content_hash,
-                            written[pos],
-                            &mut hashers[pos],
-                            &mut sink,
-                        )?;
-                        committed_bytes = committed_bytes.saturating_add(entry.size);
-                        control.emit(
-                            ProgressPhase::Extract,
-                            0,
-                            None,
-                            committed_bytes,
-                            Some(total_files_bytes),
-                        );
-                        control.check()?;
-                    }
-                    control.emit(
-                        ProgressPhase::StreamFile,
-                        (job as u64).saturating_add(1),
-                        Some(total_bricks),
-                        total_streamed,
-                        Some(total_files_bytes),
-                    );
-                    Ok(())
-                },
-            )?;
-        }
-        while next_commit_pos < file_indices.len() && ready[next_commit_pos] {
-            control.check()?;
-            let pos = next_commit_pos;
-            next_commit_pos += 1;
-            let entry_index = file_indices[pos];
-            if !started[pos] {
-                sink(SharedExtractEvent::Start(entry_index))?;
-                started[pos] = true;
-            }
-            let entry = &self.manifest.files[entry_index];
-            finish_shared_file(
-                entry_index,
-                entry.size,
-                entry.content_hash,
-                written[pos],
-                &mut hashers[pos],
-                &mut sink,
-            )?;
-            committed_bytes = committed_bytes.saturating_add(entry.size);
-            control.emit(
-                ProgressPhase::Extract,
-                0,
-                None,
-                committed_bytes,
-                Some(total_files_bytes),
-            );
-            control.check_pakt()?;
-        }
-        if remaining_extents.iter().any(|&left| left != 0) {
-            return Err(format_err("member assembly incomplete").into());
-        }
-        Ok(true)
-    }
-
     fn stream_file_core<W: Write + ?Sized>(
         &self,
         entry_index: usize,
@@ -432,7 +216,7 @@ impl<S: BrickSource> ArchiveReader<S> {
                 control.check_pakt()?;
                 let (_, start, end) = runs[job];
                 for extent in &extents[start..end] {
-                    visit_extent_slice(&parsed, extent, &mut |bytes| {
+                    visit_extent_slice(&parsed.frames, &parsed.logical, extent, &mut |bytes| {
                         if let Some(hasher) = hasher.as_mut() {
                             hasher.update(bytes);
                         }
@@ -463,6 +247,207 @@ impl<S: BrickSource> ArchiveReader<S> {
             }
         }
         Ok(written)
+    }
+}
+
+/// Single-pass assembly state for fused full extraction: dispatches decoded
+/// brick bytes to every selected regular file in manifest extent order while
+/// checking each file's `size` and `content_hash` in the same pass.
+pub(super) struct SharedFileAssembler {
+    file_indices: Vec<usize>,
+    ordered: Vec<(u64, usize, usize)>,
+    runs: Vec<(u64, usize, usize)>,
+    next_run: usize,
+    written: Vec<u64>,
+    remaining_extents: Vec<usize>,
+    started: Vec<bool>,
+    finished: Vec<bool>,
+    hashers: Vec<Option<KeyedHasher>>,
+    content_key: Option<Zeroizing<[u8; 32]>>,
+}
+
+impl SharedFileAssembler {
+    /// Build the assembly plan for `file_indices` (regular files, in manifest
+    /// order). Returns `Ok(None)` when any file's extents are not ordered by
+    /// non-decreasing brick index; the caller then falls back to the legacy
+    /// verification + per-member extraction path.
+    pub(super) fn new(
+        manifest: &OwnedManifest,
+        dek: &[u8; 32],
+        file_indices: Vec<usize>,
+    ) -> Result<Option<Self>, PaktError> {
+        for &entry_index in &file_indices {
+            let file = manifest
+                .files
+                .get(entry_index)
+                .ok_or_else(|| format_err("file entry index out of range"))?;
+            if file.kind != 1 {
+                return Err(format_err("selected member is not a regular file"));
+            }
+            let extents = &manifest.extents_by_file[entry_index];
+            if extents
+                .windows(2)
+                .any(|w| w[0].brick_index > w[1].brick_index)
+            {
+                return Ok(None);
+            }
+        }
+        let mut ordered: Vec<(u64, usize, usize)> = Vec::new();
+        let mut remaining_extents = Vec::with_capacity(file_indices.len());
+        for (pos, &entry_index) in file_indices.iter().enumerate() {
+            let extents = &manifest.extents_by_file[entry_index];
+            remaining_extents.push(extents.len());
+            for (extent_pos, extent) in extents.iter().enumerate() {
+                ordered.push((extent.brick_index, pos, extent_pos));
+            }
+        }
+        ordered.sort_unstable_by_key(|&(brick, pos, extent_pos)| (brick, pos, extent_pos));
+        let mut runs: Vec<(u64, usize, usize)> = Vec::new();
+        for (idx, &(brick, _, _)) in ordered.iter().enumerate() {
+            match runs.last_mut() {
+                Some((run_brick, _, end)) if *run_brick == brick => *end = idx + 1,
+                _ => runs.push((brick, idx, idx + 1)),
+            }
+        }
+        let content_key = if file_indices
+            .iter()
+            .any(|&idx| manifest.files[idx].content_hash.is_some())
+        {
+            Some(Zeroizing::new(derive::file_hash_key(dek)?))
+        } else {
+            None
+        };
+        let count = file_indices.len();
+        Ok(Some(Self {
+            file_indices,
+            ordered,
+            runs,
+            next_run: 0,
+            written: vec![0; count],
+            remaining_extents,
+            started: vec![false; count],
+            finished: vec![false; count],
+            hashers: (0..count).map(|_| None).collect(),
+            content_key,
+        }))
+    }
+
+    /// Emit `Start` + `Finish` for zero-extent (empty) files, checking their
+    /// `content_hash` before any brick is decoded.
+    pub(super) fn emit_empty_files(
+        &mut self,
+        manifest: &OwnedManifest,
+        sink: &mut dyn FusedExtractSink,
+    ) -> Result<(), EngineError> {
+        for pos in 0..self.file_indices.len() {
+            if self.remaining_extents[pos] == 0 {
+                self.begin_file(pos, manifest, sink)?;
+                self.finish_file(pos, manifest, sink)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn begin_file(
+        &mut self,
+        pos: usize,
+        manifest: &OwnedManifest,
+        sink: &mut dyn FusedExtractSink,
+    ) -> Result<(), EngineError> {
+        let entry_index = self.file_indices[pos];
+        if manifest.files[entry_index].content_hash.is_some() {
+            let key = self
+                .content_key
+                .as_ref()
+                .ok_or_else(|| format_err("file hash key missing"))?;
+            self.hashers[pos] = Some(KeyedHasher::new(key));
+        }
+        self.started[pos] = true;
+        sink.event(SharedExtractEvent::Start(entry_index))
+    }
+
+    fn finish_file(
+        &mut self,
+        pos: usize,
+        manifest: &OwnedManifest,
+        sink: &mut dyn FusedExtractSink,
+    ) -> Result<(), EngineError> {
+        let entry_index = self.file_indices[pos];
+        let entry = &manifest.files[entry_index];
+        if self.written[pos] != entry.size {
+            return Err(format_err("assembled file size mismatch").into());
+        }
+        if let Some(expected) = entry.content_hash {
+            let hasher = self.hashers[pos]
+                .take()
+                .ok_or_else(|| format_err("file hash key missing"))?;
+            if hasher.finalize() != expected {
+                return Err(err(ErrorCode::HashMismatch, "file content hash mismatch").into());
+            }
+        }
+        self.finished[pos] = true;
+        sink.event(SharedExtractEvent::Finish(entry_index))
+    }
+
+    /// Deliver every extent assigned to `brick_index` from a verified data
+    /// brick's frame spans and logical bytes.
+    pub(super) fn on_brick(
+        &mut self,
+        manifest: &OwnedManifest,
+        brick_index: u64,
+        frames: &[FrameSpan],
+        logical: &[u8],
+        sink: &mut dyn FusedExtractSink,
+    ) -> Result<(), EngineError> {
+        while self.next_run < self.runs.len() {
+            let (run_brick, start, end) = self.runs[self.next_run];
+            if run_brick < brick_index {
+                return Err(format_err("member assembly incomplete").into());
+            }
+            if run_brick > brick_index {
+                break;
+            }
+            self.next_run += 1;
+            let mut index = start;
+            while index < end {
+                let (_, pos, extent_pos) = self.ordered[index];
+                index += 1;
+                let entry_index = self.file_indices[pos];
+                if !self.started[pos] {
+                    self.begin_file(pos, manifest, sink)?;
+                }
+                let extent = &manifest.extents_by_file[entry_index][extent_pos];
+                let hasher = &mut self.hashers[pos];
+                let written = &mut self.written[pos];
+                visit_extent_slice(frames, logical, extent, &mut |bytes| {
+                    if let Some(hasher) = hasher.as_mut() {
+                        hasher.update(bytes);
+                    }
+                    sink.event(SharedExtractEvent::Bytes(entry_index, bytes))?;
+                    *written = written
+                        .checked_add(bytes.len() as u64)
+                        .ok_or_else(|| format_err("streamed file size overflow"))?;
+                    Ok::<(), EngineError>(())
+                })?;
+                if self.remaining_extents[pos] == 0 {
+                    return Err(format_err("unexpected extra extent for member").into());
+                }
+                self.remaining_extents[pos] -= 1;
+                if self.remaining_extents[pos] == 0 {
+                    self.finish_file(pos, manifest, sink)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensure every selected file was assembled and finished.
+    pub(super) fn ensure_complete(&self) -> Result<(), EngineError> {
+        if self.finished.iter().all(|&done| done) && self.next_run == self.runs.len() {
+            Ok(())
+        } else {
+            Err(format_err("member assembly incomplete").into())
+        }
     }
 }
 
@@ -509,29 +494,12 @@ fn decode_reader_brick<S: BrickSource + ?Sized>(
     )
 }
 
-fn finish_shared_file(
-    entry_index: usize,
-    size: u64,
-    expected_hash: Option<[u8; 32]>,
-    written: u64,
-    hasher: &mut Option<KeyedHasher>,
-    sink: &mut dyn FnMut(SharedExtractEvent<'_>) -> Result<(), EngineError>,
-) -> Result<(), EngineError> {
-    if written != size {
-        return Err(format_err("assembled file size mismatch").into());
-    }
-    if let Some(expected) = expected_hash {
-        let hasher = hasher
-            .take()
-            .ok_or_else(|| format_err("file hash key missing"))?;
-        if hasher.finalize() != expected {
-            return Err(err(ErrorCode::HashMismatch, "file content hash mismatch").into());
-        }
-    }
-    sink(SharedExtractEvent::Finish(entry_index))
-}
-
-fn visit_extent_slice<F, E>(parsed: &ParsedBrick, extent: &Extent, visit: &mut F) -> Result<(), E>
+fn visit_extent_slice<F, E>(
+    frames: &[FrameSpan],
+    logical: &[u8],
+    extent: &Extent,
+    visit: &mut F,
+) -> Result<(), E>
 where
     E: From<PaktError>,
     F: FnMut(&[u8]) -> Result<(), E>,
@@ -540,11 +508,11 @@ where
         .raw_offset
         .checked_add(extent.length)
         .ok_or_else(|| format_err("extent range overflow"))?;
-    let logical_len = parsed.logical.len() as u64;
+    let logical_len = logical.len() as u64;
     if end > logical_len {
         return Err(format_err("extent exceeds brick logical byte stream").into());
     }
-    let inside_one_frame = parsed.frames.iter().any(|frame| {
+    let inside_one_frame = frames.iter().any(|frame| {
         let Some(frame_end) = frame.raw_start.checked_add(frame.raw_len) else {
             return false;
         };
@@ -555,8 +523,7 @@ where
     }
     let start = to_usize(extent.raw_offset, "extent raw_offset overflow")?;
     let end = to_usize(end, "extent end overflow")?;
-    let slice = parsed
-        .logical
+    let slice = logical
         .get(start..end)
         .ok_or_else(|| format_err("extent slice out of range"))?;
     visit(slice)?;
@@ -600,7 +567,7 @@ where
         let (_, parsed) = cache
             .as_ref()
             .ok_or_else(|| format_err("brick cache missing"))?;
-        visit_extent_slice(parsed, extent, &mut visit)?;
+        visit_extent_slice(&parsed.frames, &parsed.logical, extent, &mut visit)?;
     }
     Ok(())
 }

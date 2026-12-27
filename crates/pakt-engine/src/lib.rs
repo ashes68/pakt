@@ -92,11 +92,18 @@
 //!   public stability promise; new archives should use [`Codec::PaktLz`],
 //!   [`Codec::Zstd`], or [`Codec::Xz`].
 //! * [`extract_archive`] with no selected members verifies the whole archive
-//!   (including the Merkle root) before touching the destination; selected
-//!   member extraction verifies only the selected regular files. Existing
-//!   destination entries are never overwritten, archive paths are validated
-//!   component-by-component, and mtime/mode restoration failures are reported
-//!   as warnings in [`ExtractReport`] rather than failing the extraction.
+//!   (including the Merkle root, FEC parity MAC and per-file content hashes)
+//!   while writing same-directory temporary files inside the destination;
+//!   final files are published by rename in manifest order only after every
+//!   check passes, and a failure or cancellation before publication removes
+//!   the temporary files and directories created by the call. Archives whose
+//!   per-file extents are not ordered by brick index fall back to verifying
+//!   the whole archive before touching the destination. Selected member
+//!   extraction verifies only the selected regular files. Existing
+//!   destination entries are never overwritten (occupancy is rechecked before
+//!   each publish rename), archive paths are validated component-by-component,
+//!   and mtime/mode restoration failures are reported as warnings in
+//!   [`ExtractReport`] rather than failing the extraction.
 //! * [`sign_archive`] fully verifies the input with the supplied secret
 //!   before creating `out`; `out` must differ from the input and must not
 //!   exist (`E_ARG` for the same file, `E_PATH` for an existing destination).
@@ -133,9 +140,12 @@
 //!   signatures and archive bytes are unchanged. Cancellation is checked only
 //!   at brick/stripe/entry/64 KiB boundaries, returns [`EngineError::Cancelled`],
 //!   removes uncommitted temporary files, and never publishes a partial
-//!   archive. Directory extraction keeps members already renamed into place
-//!   and returns them in [`ExtractFailure::report`]; `ArchiveReader::
-//!   stream_file_with_control` may leave bytes already written to `out`.
+//!   archive. Full extraction cancelled before publication removes every
+//!   temporary file and directory it created; once publication has started,
+//!   entries already renamed into place are kept and returned in
+//!   [`ExtractFailure::report`]. Directory extraction keeps members already
+//!   renamed into place; `ArchiveReader::stream_file_with_control` may leave
+//!   bytes already written to `out`.
 //! * Opt-in execution accounting ([`OperationContext`], [`ExecutionRecorder`],
 //!   [`ExecutionReport`]) is available through `pack_paths_with_context`,
 //!   `PushArchiveWriter::new_with_context` and

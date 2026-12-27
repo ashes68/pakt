@@ -11,6 +11,7 @@ use pakt_engine::{
     extract_archive_with_control, CancelToken, ExtractOptions, ExtractReport, ExtractWarning,
     ExtractWarningKind, ExtractedKind,
 };
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str =
@@ -123,14 +124,28 @@ pub fn run_with_cancel(args: &[String], cancel: &CancelToken) -> Result<(), CliE
 }
 
 fn print_report(report: &ExtractReport, dest_root: &Path) {
-    for entry in &report.extracted {
-        match entry.kind {
-            ExtractedKind::Directory => println!("extracted {}/ (directory)", entry.path),
-            ExtractedKind::File => println!("extracted {} ({} bytes)", entry.path, entry.bytes),
+    {
+        let stdout = std::io::stdout();
+        let mut out = BufWriter::new(stdout.lock());
+        for entry in &report.extracted {
+            match entry.kind {
+                ExtractedKind::Directory => {
+                    let _ = writeln!(out, "extracted {}/ (directory)", entry.path);
+                }
+                ExtractedKind::File => {
+                    let _ = writeln!(out, "extracted {} ({} bytes)", entry.path, entry.bytes);
+                }
+            }
         }
+        let _ = out.flush();
     }
-    for warning in &report.warnings {
-        eprintln!("{}", format_warning(warning, dest_root));
+    {
+        let stderr = std::io::stderr();
+        let mut err = BufWriter::new(stderr.lock());
+        for warning in &report.warnings {
+            let _ = writeln!(err, "{}", format_warning(warning, dest_root));
+        }
+        let _ = err.flush();
     }
 }
 

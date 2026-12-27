@@ -65,8 +65,8 @@ mod verify;
 
 use manifest::{load_dictionary_table, parse_owned_manifest, validate_manifest_fec_cross_fields};
 pub use manifest::{validate_manifest_against_superblock, ManifestFileMeta, OwnedManifest};
-pub(crate) use read::SharedExtractEvent;
 pub use read::{inspect_archive_source, open_archive_path, ArchiveReader};
+pub(crate) use read::{FusedExtractSink, SharedExtractEvent};
 pub(crate) use unlock::unlock_for_repair;
 use unlock::unlock_source;
 use verify::verify_archive_core;
@@ -1625,9 +1625,12 @@ pub struct VerifiedSummary {
 }
 
 /// Internal state produced by a successful full verification and consumed by
-/// the full-extraction reader. It deliberately contains no brick payloads:
-/// data bricks are still authenticated and decoded again when files stream,
-/// while the verified directory, manifest and dictionaries are not reopened.
+/// the legacy full-extraction fallback reader (used only when a file's extents
+/// are not ordered by non-decreasing brick index). It deliberately contains no
+/// brick payloads: the fallback still authenticates and decodes data bricks
+/// again when files stream, while the verified directory, manifest and
+/// dictionaries are not reopened. The common monotonic layout uses the fused
+/// single-pass verification + delivery path instead.
 pub(crate) struct PreparedArchive {
     sb: Superblock,
     used_mirror: bool,
@@ -1773,6 +1776,26 @@ pub(crate) fn verify_archive_source_with_options_prepared_control<S: BrickSource
         |_| {},
         crate::control::OperationContext::from_control(control),
     )
+}
+
+/// Verify the whole archive while delivering decoded data bricks to `sink` in
+/// a single pass (crate internal, full extraction).
+///
+/// Returns `Ok(true)` when every verification check passed and every selected
+/// file was delivered (`Start`/`Bytes`/`Finish`) to `sink`; the caller then
+/// publishes the sealed temporary files. Returns `Ok(false)` without touching
+/// `sink` when the manifest layout is not eligible for fused delivery; the
+/// caller falls back to [`verify_archive_source_with_options_prepared_control`]
+/// plus per-member streaming.
+pub(crate) fn verify_archive_source_fused_extract_control<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+    options: ReadOptions,
+    control: OperationControl<'_>,
+    sink: &mut dyn FusedExtractSink,
+) -> Result<bool, crate::error::EngineError> {
+    verify::verify_and_extract_full(source, file_len, secret, options, control, sink)
 }
 
 /// Controlled variant of [`verify_archive_source_with_options_unlocked`].
@@ -3083,6 +3106,186 @@ mod tests {
         (payloads, bytes)
     }
 
+    #[test]
+    fn shuffle_transpose_uses_blocked_path_with_headroom_and_bounded_path_when_tight() {
+        let filters = FilterChain::new(&[
+            FilterSpec::new(0x01, 1).expect("delta"),
+            FilterSpec::new(0x02, 2).expect("shuffle"),
+        ])
+        .expect("chain");
+
+        // Roomy default budget: the frame-sized scratch fits the remaining
+        // decoder headroom, so SHUFFLE inversion uses the blocked transpose.
+        let roomy = M1PackOptions {
+            codec: M1Codec::Store,
+            filters,
+            max_frame_raw: 64 * 1024,
+            content_hash: true,
+            ..M1PackOptions::default()
+        };
+        let (payloads, archive) = build_multi_archive(2, 64 * 1024, &roomy);
+        let archive_len = archive.len() as u64;
+        let before = crate::layout::fast_shuffle_transposes();
+        let summary = verify_archive_source_full(
+            &MemorySource::new(&archive),
+            archive_len,
+            Secret::Plaintext,
+            None,
+        )
+        .expect("verify roomy archive");
+        assert_eq!(summary.entries.len(), 2);
+        assert!(
+            crate::layout::fast_shuffle_transposes() > before,
+            "roomy decoder budget must use the blocked SHUFFLE transpose"
+        );
+        let reader =
+            ArchiveReader::open(MemorySource::new(&archive), archive_len, Secret::Plaintext)
+                .expect("open roomy archive");
+        for (index, payload) in payloads.iter().enumerate() {
+            let mut out = Vec::new();
+            reader.stream_file(index, &mut out).expect("stream roomy");
+            assert_eq!(&out, payload);
+        }
+
+        // Tight budget: the legacy accounting (n/8 bitmap) still lets the
+        // writer produce the brick, but one frame-sized scratch no longer fits
+        // the declared decoder limit -> bounded in-place cycle transpose.
+        let tight = M1PackOptions {
+            codec: M1Codec::Store,
+            filters,
+            max_frame_raw: 64 * 1024,
+            max_decoder_mem_kib: 2200,
+            content_hash: true,
+            ..M1PackOptions::default()
+        };
+        let (tight_payloads, tight_archive) = build_multi_archive(2, 64 * 1024, &tight);
+        let tight_len = tight_archive.len() as u64;
+        let before = crate::layout::fast_shuffle_transposes();
+        let tight_summary = verify_archive_source_full(
+            &MemorySource::new(&tight_archive),
+            tight_len,
+            Secret::Plaintext,
+            None,
+        )
+        .expect("verify tight archive");
+        assert_eq!(tight_summary.entries.len(), 2);
+        assert_eq!(
+            crate::layout::fast_shuffle_transposes(),
+            before,
+            "tight decoder budget must fall back to the bounded SHUFFLE transpose"
+        );
+        let tight_reader = ArchiveReader::open(
+            MemorySource::new(&tight_archive),
+            tight_len,
+            Secret::Plaintext,
+        )
+        .expect("open tight archive");
+        for (index, payload) in tight_payloads.iter().enumerate() {
+            let mut out = Vec::new();
+            tight_reader
+                .stream_file(index, &mut out)
+                .expect("stream tight");
+            assert_eq!(&out, payload);
+        }
+
+        // Tight multi-frame brick: brick raw capacity equals `max_frame_raw`, so
+        // keeping the default 8 MiB cap lets two 64 KiB file frames share one
+        // brick (need 2380 KiB), while a 2400 KiB budget leaves only 20 KiB
+        // headroom (no room for the 64 KiB scratch). The preallocated logical
+        // buffer plus the decoded frame plus the scratch exceed the declared
+        // budget, so the sequential multi-frame path must fall back to the
+        // bounded transpose.
+        let tight_multi = M1PackOptions {
+            codec: M1Codec::Store,
+            filters,
+            max_decoder_mem_kib: 2400,
+            content_hash: true,
+            ..M1PackOptions::default()
+        };
+        let (multi_payloads, multi_archive) = build_multi_archive(2, 64 * 1024, &tight_multi);
+        let multi_len = multi_archive.len() as u64;
+        let before = crate::layout::fast_shuffle_transposes();
+        let multi_summary = verify_archive_source_full(
+            &MemorySource::new(&multi_archive),
+            multi_len,
+            Secret::Plaintext,
+            None,
+        )
+        .expect("verify tight multi-frame archive");
+        assert_eq!(
+            multi_summary.superblock.total_bricks, 2,
+            "one two-frame data brick plus one manifest brick"
+        );
+        assert_eq!(
+            crate::layout::fast_shuffle_transposes(),
+            before,
+            "tight multi-frame brick must fall back to the bounded SHUFFLE transpose"
+        );
+        let multi_reader = ArchiveReader::open(
+            MemorySource::new(&multi_archive),
+            multi_len,
+            Secret::Plaintext,
+        )
+        .expect("open tight multi-frame archive");
+        for (index, payload) in multi_payloads.iter().enumerate() {
+            let mut out = Vec::new();
+            multi_reader
+                .stream_file(index, &mut out)
+                .expect("stream tight multi-frame");
+            assert_eq!(&out, payload);
+        }
+
+        // Legacy default-budget STORE archive with an 8 MiB SHUFFLE frame:
+        // accepted under the n/8 bitmap accounting, but a frame-sized scratch
+        // no longer fits the 24 MiB declared budget -> bounded transpose.
+        let legacy = M1PackOptions {
+            codec: M1Codec::Store,
+            filters,
+            max_frame_raw: 8 * 1024 * 1024,
+            content_hash: true,
+            ..M1PackOptions::default()
+        };
+        let legacy_payload = vec![0x5au8; 8 * 1024 * 1024];
+        let legacy_entries = vec![M1StreamEntry {
+            path: "legacy.bin".to_string(),
+            kind: 1,
+            size: legacy_payload.len() as u64,
+            mode: M1_FILE_MODE,
+            mtime_ns: TS,
+        }];
+        let legacy_archive = stream_build(
+            &legacy_entries,
+            &[&legacy_payload],
+            &legacy,
+            Secret::Plaintext,
+        );
+        let legacy_len = legacy_archive.len() as u64;
+        let before = crate::layout::fast_shuffle_transposes();
+        verify_archive_source_full(
+            &MemorySource::new(&legacy_archive),
+            legacy_len,
+            Secret::Plaintext,
+            None,
+        )
+        .expect("verify legacy 8 MiB STORE shuffle archive");
+        assert_eq!(
+            crate::layout::fast_shuffle_transposes(),
+            before,
+            "legacy 8 MiB STORE SHUFFLE frame fits only the bounded transpose inside 24 MiB"
+        );
+        let legacy_reader = ArchiveReader::open(
+            MemorySource::new(&legacy_archive),
+            legacy_len,
+            Secret::Plaintext,
+        )
+        .expect("open legacy archive");
+        let mut legacy_out = Vec::new();
+        legacy_reader
+            .stream_file(0, &mut legacy_out)
+            .expect("stream legacy archive");
+        assert_eq!(legacy_out, legacy_payload);
+    }
+
     fn assert_summary_eq(left: &VerifiedSummary, right: &VerifiedSummary) {
         assert_eq!(left.merkle_root, right.merkle_root);
         assert_eq!(left.name_policy, right.name_policy);
@@ -3536,6 +3739,203 @@ mod tests {
             expected_prefix.extend_from_slice(&chunks[original_pos]);
         }
         assert_eq!(partial, expected_prefix);
+    }
+
+    #[test]
+    fn fused_full_extract_reads_each_data_brick_once_and_delivers_files() {
+        use crate::error::EngineError;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        let options = M1PackOptions {
+            max_frame_raw: 1024 * 1024,
+            content_hash: true,
+            ..M1PackOptions::default()
+        };
+        let payload_a = vec![0x5Au8; 1_500_000];
+        let payload_b: Vec<u8> = (0..2_000_000usize).map(|i| (i % 251) as u8).collect();
+        let entries = vec![
+            M1StreamEntry {
+                path: "a.bin".to_string(),
+                kind: 1,
+                size: payload_a.len() as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+            M1StreamEntry {
+                path: "b.bin".to_string(),
+                kind: 1,
+                size: payload_b.len() as u64,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+            M1StreamEntry {
+                path: "empty.txt".to_string(),
+                kind: 1,
+                size: 0,
+                mode: M1_FILE_MODE,
+                mtime_ns: TS,
+            },
+        ];
+        let archive = stream_build(
+            &entries,
+            &[payload_a.as_slice(), payload_b.as_slice(), &[]],
+            &options,
+            Secret::Plaintext,
+        );
+        let archive_len = archive.len() as u64;
+        let info = inspect_archive_source(&MemorySource::new(&archive), archive_len).unwrap();
+        assert!(
+            info.superblock.total_bricks >= 5,
+            "fixture must span several data bricks plus the manifest brick"
+        );
+
+        struct CountingSource<'a> {
+            bytes: &'a [u8],
+            calls: AtomicUsize,
+            bytes_read: AtomicU64,
+        }
+        impl BrickSource for CountingSource<'_> {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), PaktError> {
+                let start = offset as usize;
+                let end = start + buf.len();
+                buf.copy_from_slice(&self.bytes[start..end]);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.bytes_read
+                    .fetch_add(buf.len() as u64, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        // Reference: whole-archive verification reads every brick once.
+        let verify_source = CountingSource {
+            bytes: &archive,
+            calls: AtomicUsize::new(0),
+            bytes_read: AtomicU64::new(0),
+        };
+        let (_summary, _prepared) = verify_archive_source_with_options_prepared_control(
+            &verify_source,
+            archive_len,
+            Secret::Plaintext,
+            None,
+            ReadOptions::sequential(),
+            OperationControl::default(),
+        )
+        .unwrap();
+        let verify_calls = verify_source.calls.load(Ordering::SeqCst);
+        let verify_bytes = verify_source.bytes_read.load(Ordering::SeqCst);
+
+        struct CollectingSink {
+            buffers: std::collections::HashMap<usize, Vec<u8>>,
+            started: Vec<usize>,
+            finished: Vec<usize>,
+        }
+        impl FusedExtractSink for CollectingSink {
+            fn prepare(&mut self, _manifest: &OwnedManifest) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn event(&mut self, event: SharedExtractEvent<'_>) -> Result<(), EngineError> {
+                match event {
+                    SharedExtractEvent::Start(index) => {
+                        assert!(self.buffers.insert(index, Vec::new()).is_none());
+                        self.started.push(index);
+                    }
+                    SharedExtractEvent::Bytes(index, bytes) => self
+                        .buffers
+                        .get_mut(&index)
+                        .expect("Start before Bytes")
+                        .extend_from_slice(bytes),
+                    SharedExtractEvent::Finish(index) => {
+                        assert!(self.buffers.contains_key(&index));
+                        self.finished.push(index);
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut sink = CollectingSink {
+            buffers: std::collections::HashMap::new(),
+            started: Vec::new(),
+            finished: Vec::new(),
+        };
+        let fused_source = CountingSource {
+            bytes: &archive,
+            calls: AtomicUsize::new(0),
+            bytes_read: AtomicU64::new(0),
+        };
+        let delivered = verify_archive_source_fused_extract_control(
+            &fused_source,
+            archive_len,
+            Secret::Plaintext,
+            ReadOptions::sequential(),
+            OperationControl::default(),
+            &mut sink,
+        )
+        .unwrap();
+        assert!(delivered, "consecutive extents must use the fused path");
+        assert_eq!(
+            fused_source.bytes_read.load(Ordering::SeqCst),
+            verify_bytes,
+            "fused extraction must read the archive exactly once like verification"
+        );
+        assert_eq!(
+            fused_source.calls.load(Ordering::SeqCst),
+            verify_calls,
+            "fused extraction must issue the same positional reads as verification"
+        );
+
+        sink.started.sort_unstable();
+        sink.finished.sort_unstable();
+        assert_eq!(sink.started, vec![0, 1, 2]);
+        assert_eq!(sink.finished, vec![0, 1, 2]);
+        assert_eq!(sink.buffers[&0], payload_a);
+        assert_eq!(sink.buffers[&1], payload_b);
+        assert!(sink.buffers[&2].is_empty());
+    }
+
+    #[test]
+    fn shared_file_assembler_reports_non_monotonic_extent_order_for_fallback() {
+        use crate::stream::read::SharedFileAssembler;
+
+        let file = ManifestFileMeta {
+            kind: 1,
+            path: "a.bin".to_string(),
+            mode: M1_FILE_MODE,
+            mtime_ns: TS,
+            size: 2,
+            content_hash: None,
+        };
+        let monotonic = vec![
+            Extent {
+                entry_index: 0,
+                brick_index: 1,
+                raw_offset: 0,
+                length: 1,
+            },
+            Extent {
+                entry_index: 0,
+                brick_index: 2,
+                raw_offset: 0,
+                length: 1,
+            },
+        ];
+        let manifest = |extents: Vec<Extent>| OwnedManifest {
+            name_policy: 1,
+            files: vec![file.clone()],
+            extents: extents.clone(),
+            extents_by_file: vec![extents],
+            solid_groups: Vec::new(),
+            dicts: Vec::new(),
+        };
+        let fusible =
+            SharedFileAssembler::new(&manifest(monotonic.clone()), &DEK, vec![0]).unwrap();
+        assert!(fusible.is_some());
+        let mut reversed = monotonic;
+        reversed.reverse();
+        let fallback = SharedFileAssembler::new(&manifest(reversed), &DEK, vec![0]).unwrap();
+        assert!(
+            fallback.is_none(),
+            "non-monotonic extents must request the legacy verify+stream fallback"
+        );
     }
 
     fn parallel_stream_bytes(

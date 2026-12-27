@@ -469,8 +469,18 @@ fn coalesce_with_fec_password_and_full_extract_refuses_overwrite() {
         &ExtractOptions::default(),
     )
     .unwrap_err();
+    // Full extraction validates destination occupancy up front and cleans up
+    // everything it created, so nothing is published or left behind.
+    assert_eq!(failure.error.code(), Some(ErrorCode::Path));
     assert_eq!(fs::read(&victim_dest).unwrap(), b"KEEP ME");
-    assert!(!failure.report.extracted.is_empty());
+    assert!(failure.report.extracted.is_empty());
+    assert!(failure.report.warnings.is_empty());
+    let mut names: Vec<String> = fs::read_dir(&occupied)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["src".to_string()]);
 }
 
 #[test]
@@ -609,4 +619,115 @@ fn api_alignment_context_strategy_push_writer_and_zstd_validation() {
         })
         .unwrap_err();
     assert_eq!(push_err.code(), Some(ErrorCode::Arg));
+}
+
+#[test]
+fn shared_full_extract_progress_stays_in_extract_and_preserves_new_file_modes() {
+    use pakt_engine::{
+        extract_archive_with_control, OperationControl, PackEntry, ProgressEvent, ProgressPhase,
+        PushArchiveWriter,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let entries = vec![
+        PackEntry::file("implicit/deep/a.bin", 70_000, 1_700_000_000_000_000_000).with_mode(0o666),
+        PackEntry::file("implicit/deep/b.bin", 90_000, 1_700_000_000_000_000_000).with_mode(0o444),
+        PackEntry::file("top.bin", 5_000, 1_700_000_000_000_000_000).with_mode(0o644),
+    ];
+    let payloads = [
+        pseudo_bytes(70_000, 1),
+        pseudo_bytes(90_000, 2),
+        pseudo_bytes(5_000, 3),
+    ];
+    let mut writer = PushArchiveWriter::new(
+        Vec::new(),
+        &entries,
+        Secret::Plaintext,
+        &PackOptions::default(),
+    )
+    .unwrap();
+    for (i, bytes) in payloads.iter().enumerate() {
+        writer.push_file(i, &mut &bytes[..]).unwrap();
+    }
+    let (archive_bytes, _) = writer.finish().unwrap();
+
+    let dir = TestDir::new("extract-polish");
+    let archive_path = dir.path().join("input.pakt");
+    fs::write(&archive_path, &archive_bytes).unwrap();
+    let dest = dir.path().join("out");
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink_events = Arc::clone(&events);
+    let observer = move |event: ProgressEvent| {
+        sink_events.lock().unwrap().push(event);
+    };
+    let report = extract_archive_with_control(
+        &archive_path,
+        &dest,
+        Secret::Plaintext,
+        &[],
+        &ExtractOptions::default(),
+        OperationControl {
+            progress: Some(&observer),
+            cancel: None,
+        },
+    )
+    .expect("extract succeeds");
+
+    assert_eq!(report.extracted.len(), 3);
+    assert!(
+        report.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        report.warnings
+    );
+    assert_eq!(
+        fs::read(dest.join("implicit/deep/a.bin")).unwrap(),
+        payloads[0]
+    );
+    assert_eq!(
+        fs::read(dest.join("implicit/deep/b.bin")).unwrap(),
+        payloads[1]
+    );
+    assert_eq!(fs::read(dest.join("top.bin")).unwrap(), payloads[2]);
+
+    #[cfg(windows)]
+    {
+        assert!(!fs::metadata(dest.join("implicit/deep/a.bin"))
+            .unwrap()
+            .permissions()
+            .readonly());
+        assert!(fs::metadata(dest.join("implicit/deep/b.bin"))
+            .unwrap()
+            .permissions()
+            .readonly());
+        assert!(!fs::metadata(dest.join("top.bin"))
+            .unwrap()
+            .permissions()
+            .readonly());
+    }
+
+    let events = events.lock().unwrap();
+    let extract_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.phase != ProgressPhase::Verify)
+        .collect();
+    assert!(
+        extract_events
+            .iter()
+            .all(|e| e.phase == ProgressPhase::Extract),
+        "unexpected non-Extract phases: {:?}",
+        extract_events.iter().map(|e| e.phase).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        extract_events.len(),
+        3,
+        "expected exactly one Extract event per committed file"
+    );
+    let total = 70_000 + 90_000 + 5_000;
+    let mut prev = 0u64;
+    for event in &extract_events {
+        assert!(event.processed_bytes >= prev);
+        prev = event.processed_bytes;
+    }
+    assert_eq!(prev, total);
 }

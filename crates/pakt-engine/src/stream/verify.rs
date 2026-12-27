@@ -2,10 +2,13 @@
 
 //! Uses parent stream imports; no archive state is mutated here.
 
-use super::read::{dicts_table_bytes, visit_extents, BrickReadContext};
+use super::read::{
+    dicts_table_bytes, visit_extents, BrickReadContext, FusedExtractSink, SharedFileAssembler,
+};
 use super::unlock::FEC_STREAM_CHUNK;
 use super::*;
 use crate::control::OperationContext;
+use crate::error::EngineError;
 use crate::report::OwnedTaskGuard;
 
 pub(super) struct BrickJobOutput {
@@ -272,69 +275,88 @@ pub(super) fn decode_brick_verified<S: BrickSource + ?Sized>(
     }
 }
 
-pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
-    source: &S,
-    file_len: u64,
-    secret: Secret<'_>,
-    expect_root: Option<[u8; 32]>,
-    options: ReadOptions,
-    mut observe: impl FnMut(crate::layout::VerifyPhase),
-    context: OperationContext<'_>,
-) -> Result<(VerifiedSummary, PreparedArchive), PaktError> {
-    use crate::layout::VerifyPhase;
+struct ScanOutcome {
+    shapes: Vec<BrickShape>,
+    leaves: Vec<[u8; 32]>,
+    hash_mismatch: bool,
+    hash_single_pass: bool,
+    content_key: Option<Zeroizing<[u8; 32]>>,
+}
 
-    let control = context.control();
-    let recorder = context.recorder();
-    control.check_pakt()?;
-    observe(VerifyPhase::Other);
-    let unlocked = unlock_source(source, file_len, secret)?;
-    let signature_fingerprint = unlocked.signature_fingerprint;
-    let used_mirror = unlocked.used_mirror;
-    let sb = unlocked.sb;
-    let directory = unlocked.directory;
-    let fec_table = unlocked.fec_table;
-    let dek = unlocked.dek;
-    let manifest_raw = read_manifest_bytes_with_directory(source, &sb, &dek, &directory)?;
-    let manifest = parse_owned_manifest(&manifest_raw, &sb)?;
-    validate_manifest_fec_cross_fields(&directory, fec_table.as_ref(), &manifest)?;
-    let dicts = load_dictionary_table(source, &sb, &dek, &directory, &manifest.dicts)?;
-    let dict_table_bytes = dicts.iter().try_fold(0u64, |acc, (_, bytes)| {
-        acc.checked_add(u64::try_from(bytes.len()).map_err(|_| format_err("dict table overflow"))?)
-            .ok_or_else(|| format_err("dict table overflow"))
-    })?;
+fn manifest_brick_end(sb: &Superblock) -> Result<u64, PaktError> {
+    sb.manifest_brick
+        .checked_add(u64::from(sb.manifest_brick_count))
+        .ok_or_else(|| format_err("manifest brick range overflow"))
+}
+
+/// Decode and verify every brick in ascending index order while emitting
+/// `Verify` progress. `on_brick` runs on the coordinating thread with each
+/// verified brick before its frame spans are folded into the scan result.
+///
+/// With `hash_content` the scan also verifies each file's `content_hash` in a
+/// single pass when extents are laid out consecutively (and reports the
+/// residual mismatch flag for the caller's fallback pass); fused extraction
+/// hashes files itself while delivering bytes and passes `false`.
+#[allow(clippy::too_many_arguments)]
+fn scan_archive_bricks<S, E, F>(
+    source: &S,
+    sb: &Superblock,
+    dek: &[u8; 32],
+    directory: &[DirectoryEntry],
+    dicts: &[(u8, Vec<u8>)],
+    dict_table_bytes: u64,
+    manifest_end: u64,
+    manifest: &OwnedManifest,
+    file_len: u64,
+    options: ReadOptions,
+    control: OperationControl<'_>,
+    recorder: Option<&ExecutionRecorder>,
+    observe: &mut impl FnMut(crate::layout::VerifyPhase),
+    hash_content: bool,
+    mut on_brick: F,
+) -> Result<ScanOutcome, E>
+where
+    S: BrickSource + ?Sized,
+    E: From<PaktError>,
+    F: FnMut(u64, &BrickJobOutput) -> Result<(), E>,
+{
+    use crate::layout::VerifyPhase;
 
     // Official writers lay out each file's extents consecutively in physical
     // order, including when multiple solid members share a frame. Hash that
     // common case during the verification scan, with only one active hasher.
     // Keep the existing file-order reader for valid interleaved layouts.
-    let mut hash_extents: Vec<_> = manifest
-        .extents
-        .iter()
-        .filter(|extent| {
-            manifest.files[extent.entry_index as usize]
-                .content_hash
-                .is_some()
-        })
-        .collect();
-    hash_extents.sort_unstable_by_key(|extent| (extent.brick_index, extent.raw_offset));
-    let hash_single_pass = hash_extents
-        .chunk_by(|a, b| a.entry_index == b.entry_index)
-        .all(|group| group.len() == manifest.extents_by_file[group[0].entry_index as usize].len());
-    let content_key = if manifest
-        .files
-        .iter()
-        .any(|file| file.content_hash.is_some())
-    {
-        Some(Zeroizing::new(derive::file_hash_key(&dek)?))
+    let (hash_extents, hash_single_pass, content_key) = if hash_content {
+        let mut hash_extents: Vec<_> = manifest
+            .extents
+            .iter()
+            .filter(|extent| {
+                manifest.files[extent.entry_index as usize]
+                    .content_hash
+                    .is_some()
+            })
+            .collect();
+        hash_extents.sort_unstable_by_key(|extent| (extent.brick_index, extent.raw_offset));
+        let hash_single_pass = hash_extents
+            .chunk_by(|a, b| a.entry_index == b.entry_index)
+            .all(|group| {
+                group.len() == manifest.extents_by_file[group[0].entry_index as usize].len()
+            });
+        let content_key = if manifest
+            .files
+            .iter()
+            .any(|file| file.content_hash.is_some())
+        {
+            Some(Zeroizing::new(derive::file_hash_key(dek)?))
+        } else {
+            None
+        };
+        (hash_extents, hash_single_pass, content_key)
     } else {
-        None
+        (Vec::new(), false, None)
     };
 
     let brick_count = to_usize(sb.total_bricks, "total_bricks overflow")?;
-    let manifest_end = sb
-        .manifest_brick
-        .checked_add(u64::from(sb.manifest_brick_count))
-        .ok_or_else(|| format_err("manifest brick range overflow"))?;
     let reserve_kib = u64::from(effective_mem_limit(sb.max_decoder_mem_kib));
     let heavy_brick_count = directory
         .iter()
@@ -354,7 +376,7 @@ pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
         recorder.begin_verify(read_schedule, options, reserve_kib);
     }
     let mut scan = VerifyScan::new(
-        &manifest,
+        manifest,
         hash_extents,
         hash_single_pass,
         content_key.as_ref(),
@@ -362,10 +384,10 @@ pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
     );
     let verify_context = BrickVerifyContext {
         source,
-        sb: &sb,
-        dek: &dek,
-        directory: &directory,
-        dicts: &dicts,
+        sb,
+        dek,
+        directory,
+        dicts,
         dict_table_bytes,
         manifest_end,
     };
@@ -374,13 +396,10 @@ pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
         for i in 0..sb.total_bricks {
             control.check_pakt()?;
             let _guard = recorder.map(|recorder| recorder.begin_owned_task());
-            let decoded = decode_brick_verified(
-                &verify_context,
-                i,
-                &mut observe,
-                read_schedule.frame_workers,
-            )?;
+            let decoded =
+                decode_brick_verified(&verify_context, i, observe, read_schedule.frame_workers)?;
             processed_bytes = processed_bytes.saturating_add(decoded.shape.logical_len);
+            on_brick(i, &decoded)?;
             scan.consume(i, decoded);
             if let Some(recorder) = recorder {
                 recorder.note_completed();
@@ -394,7 +413,7 @@ pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
             );
         }
     } else {
-        for_each_ordered::<(BrickJobOutput, Option<OwnedTaskGuard>), _, _, PaktError>(
+        for_each_ordered::<(BrickJobOutput, Option<OwnedTaskGuard>), _, _, E>(
             brick_count,
             read_schedule.brick_slots,
             |job| {
@@ -406,6 +425,7 @@ pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
             |job, (decoded, _guard)| {
                 control.check_pakt()?;
                 processed_bytes = processed_bytes.saturating_add(decoded.shape.logical_len);
+                on_brick(job as u64, &decoded)?;
                 scan.consume(job as u64, decoded);
                 if let Some(recorder) = recorder {
                     recorder.note_completed();
@@ -421,13 +441,22 @@ pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
             },
         )?;
     }
-    let (shapes, leaves, mut hash_mismatch) = scan.finish();
-    verify_fec_parity_macs(source, &directory, fec_table.as_ref(), &dek)?;
-    let root = merkle_root(&leaves)?;
-    if root != sb.merkle_root {
-        return Err(err(ErrorCode::Merkle, "Merkle root mismatch"));
-    }
+    let (shapes, leaves, hash_mismatch) = scan.finish();
+    Ok(ScanOutcome {
+        shapes,
+        leaves,
+        hash_mismatch,
+        hash_single_pass,
+        content_key,
+    })
+}
 
+/// Validate every manifest extent against decoded brick frame spans, SOLID
+/// single-frame rules and intra-brick non-overlap.
+fn validate_manifest_ranges(
+    manifest: &OwnedManifest,
+    shapes: &[BrickShape],
+) -> Result<(), PaktError> {
     for extent in &manifest.extents {
         let brick_index = to_usize(extent.brick_index, "extent brick index overflow")?;
         let shape = shapes
@@ -523,25 +552,81 @@ pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
             return Err(format_err("extents overlap within a brick"));
         }
     }
+    Ok(())
+}
 
-    if let Some(key) = content_key {
+pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+    expect_root: Option<[u8; 32]>,
+    options: ReadOptions,
+    mut observe: impl FnMut(crate::layout::VerifyPhase),
+    context: OperationContext<'_>,
+) -> Result<(VerifiedSummary, PreparedArchive), PaktError> {
+    use crate::layout::VerifyPhase;
+
+    let control = context.control();
+    let recorder = context.recorder();
+    control.check_pakt()?;
+    observe(VerifyPhase::Other);
+    let unlocked = unlock_source(source, file_len, secret)?;
+    let signature_fingerprint = unlocked.signature_fingerprint;
+    let used_mirror = unlocked.used_mirror;
+    let sb = unlocked.sb;
+    let directory = unlocked.directory;
+    let fec_table = unlocked.fec_table;
+    let dek = unlocked.dek;
+    let manifest_raw = read_manifest_bytes_with_directory(source, &sb, &dek, &directory)?;
+    let manifest = parse_owned_manifest(&manifest_raw, &sb)?;
+    validate_manifest_fec_cross_fields(&directory, fec_table.as_ref(), &manifest)?;
+    let dicts = load_dictionary_table(source, &sb, &dek, &directory, &manifest.dicts)?;
+    let dict_table_bytes = dicts_table_bytes(&dicts)?;
+    let manifest_end = manifest_brick_end(&sb)?;
+
+    let scan = scan_archive_bricks(
+        source,
+        &sb,
+        &dek,
+        &directory,
+        &dicts,
+        dict_table_bytes,
+        manifest_end,
+        &manifest,
+        file_len,
+        options,
+        control,
+        recorder,
+        &mut observe,
+        true,
+        |_, _| Ok::<(), PaktError>(()),
+    )?;
+    let mut hash_mismatch = scan.hash_mismatch;
+    verify_fec_parity_macs(source, &directory, fec_table.as_ref(), &dek)?;
+    let root = merkle_root(&scan.leaves)?;
+    if root != sb.merkle_root {
+        return Err(err(ErrorCode::Merkle, "Merkle root mismatch"));
+    }
+    validate_manifest_ranges(&manifest, &scan.shapes)?;
+
+    if let Some(key) = scan.content_key.as_ref() {
         let read_context = BrickReadContext {
             source,
             sb: &sb,
             dek: &dek,
             directory: &directory,
             dicts: &dicts,
-            dict_table_bytes: dicts_table_bytes(&dicts)?,
+            dict_table_bytes,
         };
         let mut cache = None;
         for (entry_index, file) in manifest.files.iter().enumerate() {
             let Some(expected_hash) = file.content_hash else {
                 continue;
             };
-            if hash_single_pass && file.size != 0 {
+            if scan.hash_single_pass && file.size != 0 {
                 continue;
             }
-            let mut hasher = KeyedHasher::new(&key);
+            let mut hasher = KeyedHasher::new(key);
             visit_extents(
                 &read_context,
                 &manifest.extents_by_file[entry_index],
@@ -594,4 +679,109 @@ pub(super) fn verify_archive_core<S: BrickSource + ?Sized>(
         dicts,
     };
     Ok((summary, prepared))
+}
+
+fn fused_pakt(err: PaktError) -> EngineError {
+    crate::control::engine_from_pakt(err)
+}
+
+/// Map the internal cancellation sentinel that travelled through a generic
+/// `From<PaktError>` conversion back to [`EngineError::Cancelled`]; every other
+/// error passes through unchanged.
+fn normalize_fused_error(err: EngineError) -> EngineError {
+    match err {
+        EngineError::Pakt(ref pakt) if crate::control::is_cancelled_pakt(pakt) => {
+            EngineError::Cancelled
+        }
+        other => other,
+    }
+}
+
+/// Single-pass fused whole-archive verification and full extraction.
+///
+/// Unlocks and prepares the archive once, then scans every brick exactly once.
+/// While the verification scan walks bricks in ascending index order, every
+/// decoded data brick is also dispatched to the selected regular files so the
+/// sink can write temporary files and check each file's `size` and
+/// `content_hash` in the same pass. Nothing is published here: if any check
+/// fails the caller discards the temporary files.
+///
+/// Returns `Ok(false)` without calling `sink.prepare` when a file's extents are
+/// not ordered by non-decreasing brick index; the caller then falls back to the
+/// legacy verification + per-member extraction path.
+pub(super) fn verify_and_extract_full<S: BrickSource + ?Sized>(
+    source: &S,
+    file_len: u64,
+    secret: Secret<'_>,
+    options: ReadOptions,
+    control: OperationControl<'_>,
+    sink: &mut dyn FusedExtractSink,
+) -> Result<bool, EngineError> {
+    control.check()?;
+    options.validate().map_err(fused_pakt)?;
+    let unlocked = unlock_source(source, file_len, secret).map_err(fused_pakt)?;
+    let sb = unlocked.sb;
+    let directory = unlocked.directory;
+    let fec_table = unlocked.fec_table;
+    let dek = unlocked.dek;
+    let manifest_raw =
+        read_manifest_bytes_with_directory(source, &sb, &dek, &directory).map_err(fused_pakt)?;
+    let manifest = parse_owned_manifest(&manifest_raw, &sb).map_err(fused_pakt)?;
+    validate_manifest_fec_cross_fields(&directory, fec_table.as_ref(), &manifest)
+        .map_err(fused_pakt)?;
+    let dicts = load_dictionary_table(source, &sb, &dek, &directory, &manifest.dicts)
+        .map_err(fused_pakt)?;
+    let dict_table_bytes = dicts_table_bytes(&dicts).map_err(fused_pakt)?;
+    let manifest_end = manifest_brick_end(&sb).map_err(fused_pakt)?;
+
+    let file_indices: Vec<usize> = manifest
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| file.kind == 1)
+        .map(|(index, _)| index)
+        .collect();
+    let Some(mut assembler) =
+        SharedFileAssembler::new(&manifest, &dek, file_indices).map_err(fused_pakt)?
+    else {
+        return Ok(false);
+    };
+    sink.prepare(&manifest)?;
+    assembler.emit_empty_files(&manifest, sink)?;
+
+    let mut observe = |_phase: crate::layout::VerifyPhase| {};
+    let scan = scan_archive_bricks::<S, EngineError, _>(
+        source,
+        &sb,
+        &dek,
+        &directory,
+        &dicts,
+        dict_table_bytes,
+        manifest_end,
+        &manifest,
+        file_len,
+        options,
+        control,
+        None,
+        &mut observe,
+        false,
+        |index, output| {
+            assembler.on_brick(
+                &manifest,
+                index,
+                &output.shape.frames,
+                &output.logical,
+                sink,
+            )
+        },
+    )
+    .map_err(normalize_fused_error)?;
+    verify_fec_parity_macs(source, &directory, fec_table.as_ref(), &dek).map_err(fused_pakt)?;
+    let root = merkle_root(&scan.leaves).map_err(fused_pakt)?;
+    if root != sb.merkle_root {
+        return Err(fused_pakt(err(ErrorCode::Merkle, "Merkle root mismatch")));
+    }
+    validate_manifest_ranges(&manifest, &scan.shapes).map_err(fused_pakt)?;
+    assembler.ensure_complete()?;
+    Ok(true)
 }
