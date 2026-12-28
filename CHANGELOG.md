@@ -17,6 +17,9 @@
 - **全量提取并行写入 A/B（Windows x64 release，本机热页缓存，`--plaintext --no-progress`，基线二进制 `34eb797`，最终二进制复测 5 轮中位，同轮先基线后新版）**：
   - QQ 归档（`qq-paktlz-nofec.pakt`，237,098,031 B，2,197 文件）`--threads 4` 提取 **6,446.9→3,352.3 ms（-48.0%，1.92×）**；默认线程 **7,415.4→3,336.3 ms（-55.0%，2.22×）**；微信归档（74,878,723 B，437 文件）`--threads 4` **1,315.1→604.1 ms（-54.1%，2.18×）**；1,200 个文本文件（源 39,937,219 B）`--coalesce` 归档 `--threads 4` **2,548.7→1,280.2 ms（-49.8%，1.99×）**。新二进制单轮波动明显（QQ t4 3,014–3,834 ms、小文件 1,128.9–2,313.2 ms，前一轮复测 QQ t4 中位 3,567.4 ms），基线单轮相对稳定（QQ 6,324–6,598 ms、默认线程 7,370.6–7,742.7 ms）；`verify` 路径未改（QQ t4 482.9→514.1 ms 为噪声）。输出树逐文件内容 SHA-256/size/mtime/只读属性与基线及源一致，CLI stdout 1,231 行与基线逐行一致。
   - 说明：严格按清单顺序的发布 rename 仍是主要串行成本（本机 Windows 约 0.52 ms/文件）；并行写入与并行目录准备消除了其余大部分墙钟；并行 I/O 在本机对系统负载敏感，因此以同轮 A/B 为准并如实记录波动。默认单线程 CLI 提取也启用内部 I/O 写线程（不改变 `threads=1` 的 pack 逐字节一致与读解码 worker 语义）。
+- **全量提取写线程池旋钮 `PAKT_EXTRACT_WRITE_THREADS`（`crates/pakt-engine/src/extract.rs`，2026-12-28）**：
+  - 新增进程级环境变量覆盖写线程数（每次全量提取在 `FusedFullSink::prepare()` 读取一次）：未设/空/`auto` 保持 `logical*2` clamp 2..=16 自动；`off`/`0`/`1` 关闭写线程池，由协调线程内联写临时文件且不派生辅助线程（原先不可达的非池路径正式生效）；`2..=16` 指定 worker 数（仍受常规文件数限制，超过 16 截到 16）；无法识别的值回退 `auto`，不会让提取失败。规则统一为 `workers <= 1` 不建池：仅 0/1 个常规文件的归档不再派生单 worker，改为协调线程直写。只改变解码字节落盘的调度方式，不改公开 API、`ExtractOptions` 字段、归档字节、校验与发布结果。
+  - 回归测试：`extract.rs` 单元测试 6→7 项（新增解析保守性用例，`writer_worker_count` 用例改为按模式断言），新增 `tests/extract_writer_threads.rs` 1 项（默认/`1`/`off`/`0`/`2`/`3`/`24`/`auto`/`banana` 各取值的输出树、报告顺序与字节内容一致，且无 `.pakt-tmp-*` 残留）。
 - **门禁与边界**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo test --workspace --offline`、`python tools/check_architecture_guards.py`、`cargo build --release -p pakt-cli --offline` 均通过。未测 WSL、Windows 冷缓存、真实 HDD/网络盘/移动盘、带口令 KDF 的提取与跨进程并发写入；Opakt 仓库未改动（`pakt-engine = "=1.0.0"` pin 未变），未 bump 版本、未 push。
 
 ## 未发布（v1.0.0 之后）：压缩率 opt-in 开关与全量提取按砖共享解码（不改 PAKT-1 字节格式）

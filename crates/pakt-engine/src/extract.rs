@@ -302,7 +302,7 @@ struct SealedTemp {
 /// filesystem calls rather than burn CPU, so the pool oversubscribes logical
 /// CPUs a little to hide per-file latency.
 const WRITER_MAX_WORKERS: usize = 16;
-/// Lower clamp for the writer worker count when files exist.
+/// Lower clamp for the automatic writer worker count when files exist.
 const WRITER_MIN_WORKERS: usize = 2;
 /// Per-worker job queue depth (queued byte volume is bounded separately by
 /// [`WRITER_BYTE_BUDGET`]).
@@ -311,20 +311,79 @@ const WRITER_QUEUE_DEPTH: usize = 8;
 /// workers. Backpressure keeps queued writer memory bounded regardless of
 /// worker count.
 const WRITER_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+/// Environment variable overriding the fused full-extraction writer worker
+/// count (process-wide; read once per full extraction in
+/// [`FusedFullSink::prepare`]).
+///
+/// * unset, empty or `auto`: automatic policy (`logical CPUs × 2`, clamped to
+///   [`WRITER_MIN_WORKERS`]..=[`WRITER_MAX_WORKERS`], capped by regular files);
+/// * `off`, `0` or `1`: no writer pool and no helper threads; decoded bytes are
+///   written inline on the coordinating thread;
+/// * `2`..=[`WRITER_MAX_WORKERS`]: use that many writer workers (still capped
+///   by the number of regular files; values above 16 are clamped to 16).
+///
+/// Unrecognized values fall back to `auto`. The knob only changes how decoded
+/// bytes reach the destination; archive bytes, verification and published
+/// results are identical.
+const WRITER_THREADS_ENV: &str = "PAKT_EXTRACT_WRITE_THREADS";
 
-/// Default writer worker count for `regular_files` members.
-fn writer_worker_count(regular_files: usize) -> usize {
+/// Writer concurrency policy resolved from [`WRITER_THREADS_ENV`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriterConcurrency {
+    /// Automatic policy (`logical × 2`, clamped to 2..=16).
+    Auto,
+    /// Explicit worker count; `1` means write inline on the coordinating
+    /// thread without spawning writer workers.
+    Fixed(usize),
+}
+
+/// Parse a raw [`WRITER_THREADS_ENV`] value. Unrecognized inputs map to
+/// [`WriterConcurrency::Auto`] so a typo never fails an extraction.
+fn parse_writer_concurrency(raw: &str) -> WriterConcurrency {
+    let value = raw.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("auto") {
+        return WriterConcurrency::Auto;
+    }
+    if value.eq_ignore_ascii_case("off") {
+        return WriterConcurrency::Fixed(1);
+    }
+    match value.parse::<usize>() {
+        Ok(0) | Ok(1) => WriterConcurrency::Fixed(1),
+        Ok(count) => WriterConcurrency::Fixed(count.min(WRITER_MAX_WORKERS)),
+        Err(_) => WriterConcurrency::Auto,
+    }
+}
+
+/// Writer policy from [`WRITER_THREADS_ENV`]; unset (or non-Unicode) is auto.
+fn writer_concurrency_from_env() -> WriterConcurrency {
+    match std::env::var(WRITER_THREADS_ENV) {
+        Ok(raw) => parse_writer_concurrency(&raw),
+        Err(_) => WriterConcurrency::Auto,
+    }
+}
+
+/// Writer worker count for `regular_files` members under `mode`.
+///
+/// A result of `1` means "write inline on the coordinating thread": no writer
+/// workers are spawned when there is nothing to parallelize (zero or one
+/// regular file, or an explicit `off`/`1` override). `0` means there are no
+/// regular files at all.
+fn writer_worker_count(mode: WriterConcurrency, regular_files: usize) -> usize {
     if regular_files == 0 {
         return 0;
     }
-    let logical = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    logical
-        .saturating_mul(2)
-        .clamp(WRITER_MIN_WORKERS, WRITER_MAX_WORKERS)
-        .min(regular_files)
-        .max(1)
+    let requested = match mode {
+        WriterConcurrency::Auto => {
+            let logical = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            logical
+                .saturating_mul(2)
+                .clamp(WRITER_MIN_WORKERS, WRITER_MAX_WORKERS)
+        }
+        WriterConcurrency::Fixed(count) => count,
+    };
+    requested.min(regular_files)
 }
 
 /// Global in-flight byte budget for queued writer chunks.
@@ -1053,7 +1112,7 @@ impl FusedExtractSink for FusedFullSink {
             .iter()
             .filter(|entry| entry.kind == 1)
             .count();
-        let workers = writer_worker_count(regular_files);
+        let workers = writer_worker_count(writer_concurrency_from_env(), regular_files);
         self.workers = workers;
         // Occupancy checks are independent per entry; run them in parallel
         // and fold the results in manifest order so the reported error stays
@@ -1093,7 +1152,10 @@ impl FusedExtractSink for FusedFullSink {
         // verification + publication path; created directories are recorded
         // for rollback and pre-existing ones are left untouched.
         self.create_archive_dirs(&root, &manifest.files, workers)?;
-        if regular_files > 0 {
+        // `workers == 1` means there is nothing to parallelize (a single
+        // regular file, or an explicit `off`/`1` override): the coordinating
+        // thread writes temporary files inline and no writer threads spawn.
+        if workers > 1 {
             self.pool = Some(WriterPool::spawn(workers)?);
         }
         Ok(())
@@ -1587,13 +1649,51 @@ mod tests {
     }
 
     #[test]
-    fn writer_worker_count_is_bounded_by_files_and_cap() {
-        assert_eq!(writer_worker_count(0), 0);
-        assert_eq!(writer_worker_count(1), 1);
-        let cap = writer_worker_count(1000);
+    fn writer_concurrency_env_values_are_parsed_conservatively() {
+        use WriterConcurrency::{Auto, Fixed};
+        for raw in ["", "  ", "auto", "AUTO", " auto\n", "banana", "-4", "2.5"] {
+            assert_eq!(parse_writer_concurrency(raw), Auto, "input: {raw:?}");
+        }
+        for raw in ["off", " OFF ", "0", "1", " 1 "] {
+            assert_eq!(parse_writer_concurrency(raw), Fixed(1), "input: {raw:?}");
+        }
+        assert_eq!(parse_writer_concurrency("2"), Fixed(2));
+        assert_eq!(parse_writer_concurrency("7"), Fixed(7));
+        assert_eq!(
+            parse_writer_concurrency(&WRITER_MAX_WORKERS.to_string()),
+            Fixed(WRITER_MAX_WORKERS)
+        );
+        assert_eq!(parse_writer_concurrency("999"), Fixed(WRITER_MAX_WORKERS));
+    }
+
+    #[test]
+    fn writer_worker_count_is_bounded_by_files_cap_and_mode() {
+        use WriterConcurrency::{Auto, Fixed};
+        assert_eq!(writer_worker_count(Auto, 0), 0);
+        assert_eq!(writer_worker_count(Fixed(8), 0), 0);
+        // Zero or one regular file never spawns writer workers.
+        assert_eq!(writer_worker_count(Auto, 1), 1);
+        for mode in [Fixed(1), Fixed(2), Fixed(8), Fixed(WRITER_MAX_WORKERS)] {
+            assert_eq!(writer_worker_count(mode, 1), 1, "mode={mode:?}");
+        }
+        // Explicit off/1 stays inline regardless of file count.
+        for files in [2usize, 3, 17, 1000] {
+            assert_eq!(writer_worker_count(Fixed(1), files), 1, "files={files}");
+            assert_eq!(
+                writer_worker_count(Fixed(4), files),
+                4.min(files),
+                "files={files}"
+            );
+            assert_eq!(
+                writer_worker_count(Fixed(WRITER_MAX_WORKERS), files),
+                WRITER_MAX_WORKERS.min(files),
+                "files={files}"
+            );
+        }
+        let cap = writer_worker_count(Auto, 1000);
         assert!((WRITER_MIN_WORKERS..=WRITER_MAX_WORKERS).contains(&cap));
         for files in [2usize, 3, 7, 16, 31, 64, 1000] {
-            let n = writer_worker_count(files);
+            let n = writer_worker_count(Auto, files);
             assert!((1..=WRITER_MAX_WORKERS).contains(&n), "files={files} n={n}");
             assert!(n <= files, "files={files} n={n}");
             assert_eq!(n, cap.min(files));
