@@ -10,4 +10,4 @@
 
 ## 报告范围
 
-接受关于本仓库源码以及稳定版 `v1.0.0`（含 crates.io 上同版本的 `pakt-spec` / `pakt-crypto` / `pakt-filters` / `pakt-engine`）的安全报告。`v1.0.0` 由预览线直接转正：`ml-dsa 0.1.3` 集成未完成独立安全审查、coverage-guided / 24h fuzz 未完成、`A5-WIN-STARTUP` 未修复等已知未完成项见 [功能、风险与验证状态报告](docs/预览版功能与风险报告-v1.md)，不表述为已通过。`1.x` 线内的安全修复按维护者能力在 CHANGELOG 与本文件中披露，不构成 SLA；请仅用可丢弃数据试用并保留独立备份。
+接受关于本仓库源码以及稳定版 `v1.0.1`（以及 `v1.0.0`；含 crates.io 上对应版本的 `pakt-spec` / `pakt-crypto` / `pakt-filters` / `pakt-engine`）的安全报告。`v1.0.0` 由预览线直接转正：`ml-dsa 0.1.3` 集成未完成独立安全审查、coverage-guided / 24h fuzz 未完成、`A5-WIN-STARTUP` 未修复等已知未完成项见 [功能、风险与验证状态报告](docs/预览版功能与风险报告-v1.md)，不表述为已通过。`1.x` 线内的安全修复按维护者能力在 CHANGELOG 与本文件中披露，不构成 SLA；请仅用可丢弃数据试用并保留独立备份。

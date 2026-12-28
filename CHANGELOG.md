@@ -2,8 +2,9 @@
 
 本项目从 M0 起按小步记录；冻结字节变更必须同步勘误与 `vector_set`。
 
-## 未发布（v1.0.0 之后）：全量提取并行写入与 PaktLZ FAST v3 编码器（不改 PAKT-1 字节格式）
+## v1.0.1（2026-12-28，维护版：压缩率开关、自适应 FEC、全量提取并行写入与 PaktLZ FAST v3；不改 PAKT-1 字节格式）
 
+- **版本与发布目标**：workspace 版本 `1.0.0` → `1.0.1`（内部依赖精确 pin 同步）；四个库 crate 按序发布 `1.0.1` 到 crates.io：`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`；GitHub tag/Release `v1.0.1`（源码发行，不附二进制）。PAKT-1 字节格式、冻结向量 `vectors/v0..v9`、22 个错误码与 `1.x` 向后兼容承诺不变。
 - **范围与兼容性**：本轮只改提取写侧 I/O 调度与 PaktLZ FAST 编码器匹配查找。PAKT-1 字节格式、冻结黄金向量（`vectors/v0..v9`）、22 个错误码、公开 API 签名、默认 `threads=1`、默认 CLI `paktlz` 与默认库 `Store` 均不变；全量提取“校验通过前只写临时文件、通过后按清单顺序发布；失败/取消清理临时文件与本次新建目录”的安全契约不变。PAKT-1 冻结向量与解码器未动，但 PaktLZ FAST 默认输出字节因匹配策略变化而改变（PZL1 位流语法与解码器不变，属 E-M2-11 允许范围），oracle 摘要更新为 `348165ba5fd4725793cca9ea1fe7ca40bac88bc4aed85b314b7c1e79d0e30369`（旧 `3fdf1938…00abd6`）。
 - **全量提取第四批：并行临时文件写入线程池（`crates/pakt-engine/src/extract.rs`）**：
   - 融合扫描把每个成员的 `Start/Bytes/Finish` 事件交给新增内部 `WriterPool`：`FusedFullSink` 按常规文件数启动 `logical*2`（`available_parallelism` 缺省 4）并 clamp 到 2..=16、且不超过文件数的写线程（纯目录/空归档不建池），每线程独立有界队列深度 `WRITER_QUEUE_DEPTH=8`，按 `entry_index % workers` 分片保序执行同目录 `.pakt-tmp-*` 临时文件 create → write → mtime → fsync → close（`AtomicFile::seal`），不 rename、不校验、不写报告；发布 rename、目标占用复查、mode/报告、`Extract` 进度事件与 `control.check()` 仍全部由协调线程严格按清单顺序执行（S4 第 k 个 `Extract` 取消前缀语义不变）。
@@ -20,9 +21,9 @@
 - **全量提取写线程池旋钮 `PAKT_EXTRACT_WRITE_THREADS`（`crates/pakt-engine/src/extract.rs`，2026-12-28）**：
   - 新增进程级环境变量覆盖写线程数（每次全量提取在 `FusedFullSink::prepare()` 读取一次）：未设/空/`auto` 保持 `logical*2` clamp 2..=16 自动；`off`/`0`/`1` 关闭写线程池，由协调线程内联写临时文件且不派生辅助线程（原先不可达的非池路径正式生效）；`2..=16` 指定 worker 数（仍受常规文件数限制，超过 16 截到 16）；无法识别的值回退 `auto`，不会让提取失败。规则统一为 `workers <= 1` 不建池：仅 0/1 个常规文件的归档不再派生单 worker，改为协调线程直写。只改变解码字节落盘的调度方式，不改公开 API、`ExtractOptions` 字段、归档字节、校验与发布结果。
   - 回归测试：`extract.rs` 单元测试 6→7 项（新增解析保守性用例，`writer_worker_count` 用例改为按模式断言），新增 `tests/extract_writer_threads.rs` 1 项（默认/`1`/`off`/`0`/`2`/`3`/`24`/`auto`/`banana` 各取值的输出树、报告顺序与字节内容一致，且无 `.pakt-tmp-*` 残留）。
-- **门禁与边界**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo test --workspace --offline`、`python tools/check_architecture_guards.py`、`cargo build --release -p pakt-cli --offline` 均通过。未测 WSL、Windows 冷缓存、真实 HDD/网络盘/移动盘、带口令 KDF 的提取与跨进程并发写入；Opakt 仓库未改动（`pakt-engine = "=1.0.0"` pin 未变），未 bump 版本、未 push。
+- **门禁与边界**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo test --workspace --offline`、`python tools/check_architecture_guards.py`、`cargo build --release -p pakt-cli --offline` 均通过。未测 WSL、Windows 冷缓存、真实 HDD/网络盘/移动盘、带口令 KDF 的提取与跨进程并发写入。
 
-## 未发布（v1.0.0 之后）：压缩率 opt-in 开关与全量提取按砖共享解码（不改 PAKT-1 字节格式）
+## v1.0.1（续）：压缩率 opt-in 开关与全量提取按砖共享解码（不改 PAKT-1 字节格式）
 
 - **范围与兼容性**：正式化压缩率探索方案中可无损落地的三项 opt-in 写侧开关与全量提取共享解码。PAKT-1 字节格式、冻结黄金向量（`vectors/v0..v9`）、22 个错误码、`PackOptions` 字段、默认 `PackStrategy`（默认打包字节与未改动基线完全一致，固定 meta/DEK/salt 单测证明）、默认 `threads=1` 与默认 `paktlz` 均不变。所有新开关输出的都是标准 PAKT-1 帧、普通 EXTENTS 与标准 `0x11` XZ/Zstd/PaktLZ 码流，官方旧 1.0 二进制可直接 `verify` 与 `extract`。
 - **引擎 API 与 CLI**：
@@ -101,7 +102,7 @@
   - **随机单文件读取代价**：上述中小成员（124–256 KiB）样本上共帧随机读仅慢 0–10 ms（单帧 4 MiB 解码快于每命令固定的清单/认证开销）；但理论上大文件跨帧且帧内无用字节多时仍需解码所在整帧（最坏放大数倍于文件大小），以随机抽取小文件为主的场景不建议开共帧。
 - **未验证项与边界**：本轮未测 Windows 冷缓存（清页缓存）、真实 HDD/网络盘/移动盘、非 Windows 平台、带口令 KDF（非 `--plaintext`）端到端时间、最坏大文件跨帧随机读放大、10 GiB 级大归档、WSL 与 coverage fuzz；`PackOptions` 未加字段，Opakt 仓库与其 `pakt-engine = "=1.0.0"` pin 本轮未改动。
 
-## 未发布（v1.0.0 之后）：自动分条带 FEC 档位与自适应砖目标（不改 PAKT-1 字节格式）
+## v1.0.1（续）：自动分条带 FEC 档位与自适应砖目标（不改 PAKT-1 字节格式）
 
 - **背景**：排查确认 Pakt 1.0 归档比源文件平均大约 20% 的根因不是 `--compete`，而是旧固定 FEC（尤其 4:2 在小/中等归档上写入约 50% 校验砖）。本次不改 PAKT-1 读取兼容性和冻结向量，仅新增自动分条带 FEC 档位、为 `light`/`balanced` 增加 FEC 感知的自适应砖目标，并调整 Opakt 界面档位。
 - **引擎与 CLI**：

@@ -1,7 +1,7 @@
 # `pakt-engine` 开发指南 v1
 
-> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）+ S4 进度/协作式取消 + 公开 push 式流写入器 + CLI 进度条与 Ctrl+C 取消接入 + PaktLZ FAST v2 及后续编解码热路径优化（位流未变）已落地；D-1 已定为 crates.io 方案 A：`v0.0.0-preview.3` 曾发布五个库 crate（`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-scheduler` → `pakt-engine`），发布后已将调度内核合并回 `pakt-engine` 内部 `scheduler` 模块，当前 `main` 的发布集合恢复为四个库 crate（`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`；历史 `pakt-scheduler 0.0.0-preview.3` 保留不 yank，下一预览版不再发布）**，随 workspace `1.0.0` 稳定版线维护（`v1.0.0` 由预览线直接转正：规范字节、公共 API 与默认行为相对 `v0.0.0-preview.3` 之后的 `main` 不变，已知未完成项见 `docs/预览版功能与风险报告-v1.md` 与 `docs/路线图与预览版退出条件-v1.md#v100-exit`）；`main` 已合入原 `experiment/xz-tuning` 的 XZ 档位/预检回退、写侧并发 P1、P0 预留冻结、P2 `tuning` 规划 API、P3 短时阶段剖析与纯 STORE 封砖流水线、P4 单砖多帧并行解码与冷盘/慢存储读并发上限、历史 `pakt-scheduler` 独立 crate 抽取（已合并回内部 `scheduler` 模块）、资源/编码策略收口（`resources.rs`/`codec_policy.rs`）、`ExecutionPlan` 路线/预留/预算报告与 `stream` 子模块拆分、可选 `ExecutionReport`/`OperationContext` 执行记账与多帧峰值校准矩阵（`report.rs`、`pack_peak_probe`，P5/P5b：19 用例 × 3 平台 3 轮，PaktLZ/PaktLZ-HC 预留重校准）、可选 `async` feature 异步卸载接口（`future.rs`，P6）（架构边界见 `docs/ADR-0001-长期架构边界.md`）。
-> 日期：2026-12-27（v1.31 修订于 2026-12-27）
+> 状态：**v0 读侧 API（S1）+ S2 写侧/提取与 host + S3 签名写入/repair/rekey + 密钥与密钥文件 API（API 化补遗）+ S4 进度/协作式取消 + 公开 push 式流写入器 + CLI 进度条与 Ctrl+C 取消接入 + PaktLZ FAST v2 及后续编解码热路径优化（位流未变）已落地；D-1 已定为 crates.io 方案 A：`v0.0.0-preview.3` 曾发布五个库 crate（`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-scheduler` → `pakt-engine`），发布后已将调度内核合并回 `pakt-engine` 内部 `scheduler` 模块，当前 `main` 的发布集合恢复为四个库 crate（`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`；历史 `pakt-scheduler 0.0.0-preview.3` 保留不 yank，下一预览版不再发布）**，随 workspace `1.0.1` 稳定版线维护（`v1.0.0` 由预览线直接转正：规范字节、公共 API 与默认行为相对 `v0.0.0-preview.3` 之后的 `main` 不变，已知未完成项见 `docs/预览版功能与风险报告-v1.md` 与 `docs/路线图与预览版退出条件-v1.md#v100-exit`；`v1.0.1` 为维护版本，包含压缩率 opt-in 开关、自动分条带 FEC 与自适应砖目标、全量提取单遍融合/并行写入、PaktLZ FAST v3 与 `PAKT_EXTRACT_WRITE_THREADS` 旋钮，不改 PAKT-1 字节格式与 `1.x` 兼容承诺）；`main` 已合入原 `experiment/xz-tuning` 的 XZ 档位/预检回退、写侧并发 P1、P0 预留冻结、P2 `tuning` 规划 API、P3 短时阶段剖析与纯 STORE 封砖流水线、P4 单砖多帧并行解码与冷盘/慢存储读并发上限、历史 `pakt-scheduler` 独立 crate 抽取（已合并回内部 `scheduler` 模块）、资源/编码策略收口（`resources.rs`/`codec_policy.rs`）、`ExecutionPlan` 路线/预留/预算报告与 `stream` 子模块拆分、可选 `ExecutionReport`/`OperationContext` 执行记账与多帧峰值校准矩阵（`report.rs`、`pack_peak_probe`，P5/P5b：19 用例 × 3 平台 3 轮，PaktLZ/PaktLZ-HC 预留重校准）、可选 `async` feature 异步卸载接口（`future.rs`，P6）（架构边界见 `docs/ADR-0001-长期架构边界.md`）。
+> 日期：2026-12-28（v1.39 修订于 2026-12-28）
 > 适用对象：`pakt-engine` 内部维护者、`pakt-cli` 维护者、Opakt（`opakt-bridge`）及其他外部 Rust 消费者
 > 参考：`docs/spec-pakt-1.md`、`docs/Pakt-M1-勘误-v0.1.md` / `docs/Pakt-M2-勘误-v0.2.md` / `docs/Pakt-M3-勘误-v0.3.md`、`docs/预览版功能与风险报告-v1.md`、`docs/路线图与预览版退出条件-v1.md`
 
@@ -50,11 +50,11 @@
 
 ### 2.2 Cargo 依赖
 
-已发布到 crates.io（D-1 方案 A，2026-12-26；`v0.0.0-preview.3` 发布时为五个库 crate，含历史 `pakt-scheduler`；当前 `main` 的发布集合为四个库 crate `pakt-spec`/`pakt-crypto`/`pakt-filters`/`pakt-engine`）：
+已发布到 crates.io（D-1 方案 A，2026-12-26 起；`v0.0.0-preview.3` 发布时为五个库 crate，含历史 `pakt-scheduler`；当前 `main` 的发布集合为四个库 crate `pakt-spec`/`pakt-crypto`/`pakt-filters`/`pakt-engine`；最新稳定版 `1.0.1`）：
 
 ```toml
 [dependencies]
-pakt-engine = { version = "=0.0.0-preview.3" }
+pakt-engine = { version = "=1.0.1" }
 ```
 
 workspace 内联调或原型期（本地 path，被依赖 commit 需在 Opakt 侧记录）：
@@ -64,10 +64,10 @@ workspace 内联调或原型期（本地 path，被依赖 commit 需在 Opakt �
 pakt-engine = { path = "../pakt/crates/pakt-engine" }
 ```
 
-可选异步接口（P6，默认关闭，不新增第三方依赖；已随 `0.0.0-preview.3` 发布）：
+可选异步接口（P6，默认关闭，不新增第三方依赖；已随 `1.0.1` 发布）：
 
 ```toml
-pakt-engine = { version = "=0.0.0-preview.3", features = ["async"] }
+pakt-engine = { version = "=1.0.1", features = ["async"] }
 ```
 
 启用后从 crate 根导出 `spawn_blocking`、`BlockingTask`、`JoinError`、`AsyncError`、`OwnedSecret`、`AsyncOperationControl`、`pack_paths_async`、`verify_archive_file_async`、`extract_archive_async`（见 §6.13）。
@@ -707,14 +707,16 @@ println!("{}", plan.explain());
 
 **发布状态（2026-12-26）**：`v0.0.0-preview.3` 已按历史顺序实际发布五个 crate 到 crates.io，发布命令均完成打包 verify 并 `Published`；`pakt-scheduler` 为首次发布。发布后已将调度内核合并回 `pakt-engine` 内部 `scheduler` 模块，`pakt-scheduler 0.0.0-preview.3` 保留在 crates.io、不 yank（避免破坏 `pakt-engine 0.0.0-preview.3` 的精确依赖解析），下一预览版起发布集合恢复为四个 crate。发布提交与 GitHub `v0.0.0-preview.3` tag/Release 同步。发布与剩余边界见 [`CHANGELOG.md`](../CHANGELOG.md) 与 [`预览版功能与风险报告-v1.md`](预览版功能与风险报告-v1.md)。
 
+**发布状态（2026-12-27 / 2026-12-28）**：`v1.0.0` 已发布四个库 crate（`1.0.0`）与 GitHub tag/Release；`v1.0.1`（2026-12-28）为维护版本，workspace 与四个库 crate 同步升至 `1.0.1` 并按序发布到 crates.io，GitHub tag/Release `v1.0.1` 同步。
+
 **发布集合与顺序**（必须自底向上，前一个发布成功后才能发布下一个）：
 
 | 顺序 | crate | 版本 | 状态 | 说明 |
 |---|---|---|---|---|
-| 1 | `pakt-spec` | `0.0.0-preview.3` | 2026-12-26 已发布 | 格式基础类型、常量、错误、布局校验；无内部依赖 |
-| 2 | `pakt-crypto` | `0.0.0-preview.3` | 2026-12-26 已发布 | 密钥槽、AEAD、签名、FEC MAC；精确依赖 `pakt-spec` |
-| 3 | `pakt-filters` | `0.0.0-preview.3` | 2026-12-26 已发布 | 强制预压缩过滤器；精确依赖 `pakt-spec` |
-| 4 | `pakt-engine` | `0.0.0-preview.3` | 2026-12-26 已发布 | 归档引擎；精确依赖 `pakt-spec` / `pakt-crypto` / `pakt-filters`；内部模块含 `scheduler` |
+| 1 | `pakt-spec` | `1.0.1` | 2026-12-28 已发布 | 格式基础类型、常量、错误、布局校验；无内部依赖 |
+| 2 | `pakt-crypto` | `1.0.1` | 2026-12-28 已发布 | 密钥槽、AEAD、签名、FEC MAC；精确依赖 `pakt-spec` |
+| 3 | `pakt-filters` | `1.0.1` | 2026-12-28 已发布 | 强制预压缩过滤器；精确依赖 `pakt-spec` |
+| 4 | `pakt-engine` | `1.0.1` | 2026-12-28 已发布 | 归档引擎；精确依赖 `pakt-spec` / `pakt-crypto` / `pakt-filters`；内部模块含 `scheduler` |
 
 > 历史说明：`v0.0.0-preview.3` 发布时曾有第 4 个 crate `pakt-scheduler 0.0.0-preview.3`（有界有序窗口内核、`for_each_ordered` 并行原语与槽位收敛公式，精确依赖 `pakt-spec`），`pakt-engine` 当时也精确依赖它。它在发布后已合并回 `pakt-engine` 内部 `scheduler` 模块，不再列入当前发布集合；已有包保留在 crates.io、不 yank。
 
@@ -722,14 +724,14 @@ println!("{}", plan.explain());
 - **已补齐的发布元数据**：
   - workspace 继承 `repository`（`https://github.com/ashes68/pakt`）与 `readme`（根 `README.md`，打包时复制到各 crate 根）；
   - 四个库 crate 均有 `description`、`documentation = "https://docs.rs/<crate>"`、`keywords`、`categories`，`pakt-engine` 描述已去掉 `(in progress)`；
-  - 内部依赖同时写 `version = "=0.0.0-preview.3"` 与 `path = "../..."`：workspace 内走 path，打包/发布时 Cargo 去掉 path、按锁定版本解析；
+  - 内部依赖同时写 `version = "=1.0.1"` 与 `path = "../..."`：workspace 内走 path，打包/发布时 Cargo 去掉 path、按锁定版本解析；
   - 每个库 crate 根目录附带与仓库根字节一致的 `LICENSE-MIT`、`LICENSE-APACHE`、`NOTICE`，确保 `.crate` 包内含许可证文本。
 - **本地/CI 发布预检**：
   ```powershell
   .venv\Scripts\python.exe tools\check_publish_metadata.py --allow-dirty
   ```
   脚本校验 manifest 字段、关键词长度、精确版本依赖、许可证副本一致性，并对每个库 crate 执行 `cargo package --list --locked --offline --registry crates-io`，断言包含 `Cargo.toml`/`README.md`/`LICENSE-MIT`/`LICENSE-APACHE`/`NOTICE`/`src/lib.rs` 且不含 `vectors/`、`target/` 等目录。CI 已增加 "Publish metadata preflight (library crates)" 步骤（不带 `--allow-dirty`）。
-- **发布命令（`v0.0.0-preview.3` 发布时已执行；当前 `main` 的发布集合为前四条，历史 preview.3 还额外执行过 `-p pakt-scheduler`）**：
+- **发布命令（`v0.0.0-preview.3`、`v1.0.0`、`v1.0.1` 发布时已执行；当前 `main` 的发布集合为前四条，历史 preview.3 还额外执行过 `-p pakt-scheduler`）**：
   ```powershell
   $env:CARGO_REGISTRY_TOKEN = '<crates.io token>'   # 仅进程环境变量，不写入仓库或文档
   cargo publish --locked --registry crates-io -p pakt-spec
@@ -1008,8 +1010,9 @@ CI 的 **"Engine consumer smoke (pakt-engine only, no pakt-cli)"** step（在 CL
 | v1.31 | 2026-12-27 | 自动分条带 FEC 档位与自适应砖目标（未发版）：新增 `FecProfile`、`pack_paths_with_fec_profile`/`pack_paths_with_context_and_fec_profile`、CLI `--fec-profile light\|balanced\|strong`（与 `--fec` 互斥）；`light`/`balanced` 自动均分 k≤64 条带并搜索候选帧/砖目标，按校验上界+元数据代价选优，受输入大小下限、最多 4 个大文件 64 KiB 抽样可压保护与字典/固实组跳过约束；`strong`/旧 `--fec` 固定 16,2 不变。只改写侧分块与目录，不改 PAKT-1 格式/读取端/冻结向量。同步 §6.6 表、CLI `pack` 帮助、README、CHANGELOG；实测微信/QQ 轻量/均衡降幅与可压日志保护见 CHANGELOG。 |
 | v1.32 | 2026-12-27 | 压缩率正式化与全量共享解码提取（本地提交）：新增 `ZstdProfile`、`PackStrategy`、`pack_paths_with_strategy` 与 CLI `--coalesce`/`--auto-filter`/`--zstd-profile`；共帧写普通 EXTENTS 切片复用并行帧窗口，自动滤器为 128 KiB 分层抽样 PaktLZ 打分 + 2% 滞回，Zstd 档位 L3/L7/L13；全量提取按砖一次解码分发多成员原子临时文件并即时校验提交。同步 §6.6/§9 #31/README/CHANGELOG。 |
 | v1.33 | 2026-12-27 | 公开 API 对齐补齐（本地提交）：新增 `pack_paths_with_context_and_strategy`（支持 `ExecutionRecorder`）、`PushArchiveWriter::set_frame_strategy`（`FrameStrategy` 公开推式入口）、`async` feature 下 `pack_paths_with_strategy_async`；引擎层补齐非 Zstd 配非 `Fast` `zstd_profile` 的 `E_ARG` 校验；修正文档将未公开的 `M1StreamingArchive` 写作公开接收者的表述。同步 §6.6、#31 与 CHANGELOG。 |
-| v1.34 | 2026-12-27 | 全量解包第一批低风险收口（本地提交 `34eb797`，未推送，未改 PAKT-1 格式/API/默认字节）：`extract_files_shared` 去掉每砖末尾 `StreamFile` 交错进度并统一尾部 `control.check()?`（`Extract` 事件序列与 S4 第 k 个取消契约不变）；引擎缓存已确认父目录跳过重复 `create_dir_all`，新增内部 `host::apply_new_file_archive_mode` 跳过 Windows 新建非只读文件恒为 no-op 的权限写；CLI `print_report` 改 `BufWriter` 输出文本不变。新增 1 项 `strategy_and_shared_extract` 回归测试（进度相位纯净/事件计数单调、隐式父目录与只读/可写 mode 恢复）。小文件（1,200×50 KB）热缓存解包 5 次中位 4,563→3,994 ms（-12.5%），stdout 1,231 行一致。未做第二/第三批（shuffle 分块转置、单遍融合提取）。 |
-| v1.35 | 2026-12-27 | 全量解包第二批：SHUFFLE 分块转置（本地提交 `34eb797`，未推送，未改 PAKT-1 格式/API 签名/预算公式）：`pakt-filters` SHUFFLE apply/invert 默认改用 64×64 分块外置转置（临时 scratch = `data.len()`），新增 `invert_bounded`/`invert_chain_bounded`（原地位图环置换，`data.len()/8`）与 `invert_scratch_bytes`；`pakt-engine` 单帧与顺序多帧路径在 `need_kib + scratch ≤ effective_mem_limit` 时用快速转置，否则有界；并行帧 worker 保持有界；`filter_workspace_kib` 公式不变。实测 `--filter shuffle:2` 96 MiB 归档全量提取 839→398 ms、verify 416→179 ms。未做第三批单遍融合提取。 |
-| v1.36 | 2026-12-27 | 全量解包第三批：单遍融合提取（本地提交 `34eb797`，未推送，未改 PAKT-1 格式/公开 API 签名/22 错误码/默认字节）：`host::AtomicFile` 新增 `pub(crate)` `seal`/`publish`/`create_pending`（发布 rename 前复查目标不存在，防扫描期间被占用后覆盖）；`stream/verify.rs` 抽出通用 `scan_archive_bricks` 与 `validate_manifest_ranges`，新增 `verify_and_extract_full`（解锁/清单准备一次、数据砖只解码一次；FEC PARITY 砖不整砖解码，仍按旧逻辑流式读两次：Merkle 叶与 `parity_mac`；装配器 `SharedFileAssembler` 在扫描中单遍投递 `Start/Bytes/Finish` 并校验 `size`/`content_hash`，保留 Verify 进度与 S4 取消）；`extract.rs` 新增 `FusedFullSink`/`CreatedDirs`：目标目录内同目录临时文件封存（mtime+fsync+关闭）等待发布，整档通过后按清单顺序 rename 发布并逐个发 `Extract`，失败/取消清理临时文件与本次新建目录、已发布目录条目不被回滚；目录条目占用预检 → `E_PATH`，文件占用由发布前复查捕获；非单调 extent 布局回退旧路径。契约更新：全量提取改为“校验通过前只写临时文件、通过后发布”。实测（Windows x64 release，热页缓存，`--plaintext --threads 4 --no-progress`，基线二进制打包，7 轮交替带 100 ms 间隔，最终二进制）：96 MiB 48×2 MiB `--filter shuffle:2` 提取墙钟中位 355.4→298.1 ms（-16.1%）；59.1 MiB 1,200×约 50 KiB `--codec paktlz --coalesce` 2,600.8→2,839.6 ms（+9.2%，每文件 create/fsync/rename 主导、I/O 波动大）；最终二进制复验输出树 SHA-256 均与源一致，进程 CPU 时间中位（3 轮）u32 578.1→343.8 ms、小文件 1,484.4→1,390.6 ms（均下降）。新增 `fused_extract.rs` 5 项集成测试与 2 项 stream 单元测试。 |
-| v1.37 | 2026-12-27 | 全量提取并行写入与 PaktLZ FAST v3（本地提交 `952b0a5`，未推送，未改 PAKT-1 格式/冻结向量/22 错误码/公开 API 签名/默认 `threads=1`/默认 CLI `paktlz`）：`extract.rs` 新增分片写线程池（`logical*2` clamp 2..=16、队列深度 8、全局 32 MiB `ByteBudget` 背压）、并行占用预检与按 `(深度, 路径)` 目录预创建及并行目录元数据回填，发布 rename 仍严格按清单顺序（S4 取消前缀语义不变）；`paktlz.rs` FAST 改用 5 字节哈希链 + 浅链 lazy（`PAKTLZ_FAST_LAZY_CHAIN=4`、lazy 阈值 16），HC/PZL1 位流/解码器不变，oracle 更新为 `348165ba5fd4725793cca9ea1fe7ca40bac88bc4aed85b314b7c1e79d0e30369`。实测 QQ 归档提取 t4 6,446.9→3,352.3 ms（-48.0%）、默认线程 -55.0%、微信 -54.1%、1,200 文本文件 coalesce -49.8%（新二进制并行 I/O 单轮波动较大）；wmp.dll 编码 1,632.9→942.6 ms（-42.3%）/ratio 0.4260→0.4250；315.5 MB 二进制 pack t4 -39.2%/归档 -0.12%（QQ 打包 +0.03%）。同步 §3.1/§4/§9 #32/README/CHANGELOG。 |
-| v1.38 | 2026-12-28 | 全量提取写线程池环境变量旋钮（工作区改动未提交，未改 PAKT-1 格式/公开 API/默认行为）：新增进程级环境变量 `PAKT_EXTRACT_WRITE_THREADS`（每次全量提取在 `FusedFullSink::prepare()` 读取一次）：未设/空/`auto` 保持 `logical*2` clamp 2..=16 自动；`off`/`0`/`1` 关闭写线程池、由协调线程内联写临时文件且不派生辅助线程（原先不可达的非池路径正式生效）；`2..=16` 指定 worker 数（受常规文件数限制、>16 截断）；无法识别的值回退 `auto`。规则统一为 `workers <= 1` 不建池：仅 0/1 个常规文件的归档不再派生单 worker，改为协调线程直写。新增 `extract::tests` 2 项（解析保守性、按模式计数）与 `tests/extract_writer_threads.rs` 1 项（默认/`1`/`off`/`0`/`2`/`3`/`24`/`auto`/`banana` 各取值输出树、报告顺序与字节内容一致且无 `.pakt-tmp-*` 残留）。 |
+| v1.34 | 2026-12-27 | 全量解包第一批低风险收口（本地提交 `34eb797`，已随 v1.0.1 推送，未改 PAKT-1 格式/API/默认字节）：`extract_files_shared` 去掉每砖末尾 `StreamFile` 交错进度并统一尾部 `control.check()?`（`Extract` 事件序列与 S4 第 k 个取消契约不变）；引擎缓存已确认父目录跳过重复 `create_dir_all`，新增内部 `host::apply_new_file_archive_mode` 跳过 Windows 新建非只读文件恒为 no-op 的权限写；CLI `print_report` 改 `BufWriter` 输出文本不变。新增 1 项 `strategy_and_shared_extract` 回归测试（进度相位纯净/事件计数单调、隐式父目录与只读/可写 mode 恢复）。小文件（1,200×50 KB）热缓存解包 5 次中位 4,563→3,994 ms（-12.5%），stdout 1,231 行一致。未做第二/第三批（shuffle 分块转置、单遍融合提取）。 |
+| v1.35 | 2026-12-27 | 全量解包第二批：SHUFFLE 分块转置（本地提交 `34eb797`，已随 v1.0.1 推送，未改 PAKT-1 格式/API 签名/预算公式）：`pakt-filters` SHUFFLE apply/invert 默认改用 64×64 分块外置转置（临时 scratch = `data.len()`），新增 `invert_bounded`/`invert_chain_bounded`（原地位图环置换，`data.len()/8`）与 `invert_scratch_bytes`；`pakt-engine` 单帧与顺序多帧路径在 `need_kib + scratch ≤ effective_mem_limit` 时用快速转置，否则有界；并行帧 worker 保持有界；`filter_workspace_kib` 公式不变。实测 `--filter shuffle:2` 96 MiB 归档全量提取 839→398 ms、verify 416→179 ms。未做第三批单遍融合提取。 |
+| v1.36 | 2026-12-27 | 全量解包第三批：单遍融合提取（本地提交 `34eb797`，已随 v1.0.1 推送，未改 PAKT-1 格式/公开 API 签名/22 错误码/默认字节）：`host::AtomicFile` 新增 `pub(crate)` `seal`/`publish`/`create_pending`（发布 rename 前复查目标不存在，防扫描期间被占用后覆盖）；`stream/verify.rs` 抽出通用 `scan_archive_bricks` 与 `validate_manifest_ranges`，新增 `verify_and_extract_full`（解锁/清单准备一次、数据砖只解码一次；FEC PARITY 砖不整砖解码，仍按旧逻辑流式读两次：Merkle 叶与 `parity_mac`；装配器 `SharedFileAssembler` 在扫描中单遍投递 `Start/Bytes/Finish` 并校验 `size`/`content_hash`，保留 Verify 进度与 S4 取消）；`extract.rs` 新增 `FusedFullSink`/`CreatedDirs`：目标目录内同目录临时文件封存（mtime+fsync+关闭）等待发布，整档通过后按清单顺序 rename 发布并逐个发 `Extract`，失败/取消清理临时文件与本次新建目录、已发布目录条目不被回滚；目录条目占用预检 → `E_PATH`，文件占用由发布前复查捕获；非单调 extent 布局回退旧路径。契约更新：全量提取改为“校验通过前只写临时文件、通过后发布”。实测（Windows x64 release，热页缓存，`--plaintext --threads 4 --no-progress`，基线二进制打包，7 轮交替带 100 ms 间隔，最终二进制）：96 MiB 48×2 MiB `--filter shuffle:2` 提取墙钟中位 355.4→298.1 ms（-16.1%）；59.1 MiB 1,200×约 50 KiB `--codec paktlz --coalesce` 2,600.8→2,839.6 ms（+9.2%，每文件 create/fsync/rename 主导、I/O 波动大）；最终二进制复验输出树 SHA-256 均与源一致，进程 CPU 时间中位（3 轮）u32 578.1→343.8 ms、小文件 1,484.4→1,390.6 ms（均下降）。新增 `fused_extract.rs` 5 项集成测试与 2 项 stream 单元测试。 |
+| v1.37 | 2026-12-27 | 全量提取并行写入与 PaktLZ FAST v3（本地提交 `952b0a5`，已随 v1.0.1 推送，未改 PAKT-1 格式/冻结向量/22 错误码/公开 API 签名/默认 `threads=1`/默认 CLI `paktlz`）：`extract.rs` 新增分片写线程池（`logical*2` clamp 2..=16、队列深度 8、全局 32 MiB `ByteBudget` 背压）、并行占用预检与按 `(深度, 路径)` 目录预创建及并行目录元数据回填，发布 rename 仍严格按清单顺序（S4 取消前缀语义不变）；`paktlz.rs` FAST 改用 5 字节哈希链 + 浅链 lazy（`PAKTLZ_FAST_LAZY_CHAIN=4`、lazy 阈值 16），HC/PZL1 位流/解码器不变，oracle 更新为 `348165ba5fd4725793cca9ea1fe7ca40bac88bc4aed85b314b7c1e79d0e30369`。实测 QQ 归档提取 t4 6,446.9→3,352.3 ms（-48.0%）、默认线程 -55.0%、微信 -54.1%、1,200 文本文件 coalesce -49.8%（新二进制并行 I/O 单轮波动较大）；wmp.dll 编码 1,632.9→942.6 ms（-42.3%）/ratio 0.4260→0.4250；315.5 MB 二进制 pack t4 -39.2%/归档 -0.12%（QQ 打包 +0.03%）。同步 §3.1/§4/§9 #32/README/CHANGELOG。 |
+| v1.38 | 2026-12-28 | 全量提取写线程池环境变量旋钮（本地提交 `e3b1bad`，已随 v1.0.1 推送，未改 PAKT-1 格式/公开 API/默认行为）：新增进程级环境变量 `PAKT_EXTRACT_WRITE_THREADS`（每次全量提取在 `FusedFullSink::prepare()` 读取一次）：未设/空/`auto` 保持 `logical*2` clamp 2..=16 自动；`off`/`0`/`1` 关闭写线程池、由协调线程内联写临时文件且不派生辅助线程（原先不可达的非池路径正式生效）；`2..=16` 指定 worker 数（受常规文件数限制、>16 截断）；无法识别的值回退 `auto`。规则统一为 `workers <= 1` 不建池：仅 0/1 个常规文件的归档不再派生单 worker，改为协调线程直写。新增 `extract::tests` 2 项（解析保守性、按模式计数）与 `tests/extract_writer_threads.rs` 1 项（默认/`1`/`off`/`0`/`2`/`3`/`24`/`auto`/`banana` 各取值输出树、报告顺序与字节内容一致且无 `.pakt-tmp-*` 残留）。 |
+| v1.39 | 2026-12-28 | 发布 `v1.0.1`：workspace 与四个库 crate 版本升至 `1.0.1`（内部依赖精确 pin 同步），`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine` 按序发布到 crates.io，GitHub tag/Release `v1.0.1`；README/SECURITY/§2.2/§8/版本表同步为 `v1.0.1`，`v1.31`–`v1.38` 的未发版内容随本版发布（PAKT-1 字节格式、冻结向量、22 错误码与 `1.x` 兼容不变）。 |
