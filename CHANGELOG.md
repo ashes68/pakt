@@ -5,6 +5,7 @@
 ## v1.0.1（2026-12-28，维护版：压缩率开关、自适应 FEC、全量提取并行写入与 PaktLZ FAST v3；不改 PAKT-1 字节格式）
 
 - **版本与发布目标**：workspace 版本 `1.0.0` → `1.0.1`（内部依赖精确 pin 同步）；四个库 crate 按序发布 `1.0.1` 到 crates.io：`pakt-spec` → `pakt-crypto` → `pakt-filters` → `pakt-engine`；GitHub tag/Release `v1.0.1`（源码发行，不附二进制）。PAKT-1 字节格式、冻结向量 `vectors/v0..v9`、22 个错误码与 `1.x` 向后兼容承诺不变。
+- **发布后状态（2026-12-28 已回读）**：git 提交 `99a1873`（`release: prepare v1.0.1 maintenance release`）已推送 `origin/main`；附注 tag `v1.0.1` 已推送；GitHub Release `v1.0.1` 已创建（Latest，非 pre-release）。crates.io 四库 `1.0.1` 按序发布成功并回读均未 yank：`pakt-spec`（07:22:34 UTC）→ `pakt-crypto`（07:22:53 UTC）→ `pakt-filters`（07:23:02 UTC）→ `pakt-engine`（07:23:22 UTC）。
 - **范围与兼容性**：本轮只改提取写侧 I/O 调度与 PaktLZ FAST 编码器匹配查找。PAKT-1 字节格式、冻结黄金向量（`vectors/v0..v9`）、22 个错误码、公开 API 签名、默认 `threads=1`、默认 CLI `paktlz` 与默认库 `Store` 均不变；全量提取“校验通过前只写临时文件、通过后按清单顺序发布；失败/取消清理临时文件与本次新建目录”的安全契约不变。PAKT-1 冻结向量与解码器未动，但 PaktLZ FAST 默认输出字节因匹配策略变化而改变（PZL1 位流语法与解码器不变，属 E-M2-11 允许范围），oracle 摘要更新为 `348165ba5fd4725793cca9ea1fe7ca40bac88bc4aed85b314b7c1e79d0e30369`（旧 `3fdf1938…00abd6`）。
 - **全量提取第四批：并行临时文件写入线程池（`crates/pakt-engine/src/extract.rs`）**：
   - 融合扫描把每个成员的 `Start/Bytes/Finish` 事件交给新增内部 `WriterPool`：`FusedFullSink` 按常规文件数启动 `logical*2`（`available_parallelism` 缺省 4）并 clamp 到 2..=16、且不超过文件数的写线程（纯目录/空归档不建池），每线程独立有界队列深度 `WRITER_QUEUE_DEPTH=8`，按 `entry_index % workers` 分片保序执行同目录 `.pakt-tmp-*` 临时文件 create → write → mtime → fsync → close（`AtomicFile::seal`），不 rename、不校验、不写报告；发布 rename、目标占用复查、mode/报告、`Extract` 进度事件与 `control.check()` 仍全部由协调线程严格按清单顺序执行（S4 第 k 个 `Extract` 取消前缀语义不变）。
